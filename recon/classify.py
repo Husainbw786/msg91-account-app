@@ -21,6 +21,7 @@ VTYPE_MAP = [
     (re.compile(r"^\s*kg\s*$", re.I), DN),
     (re.compile(r"^\s*dg\s*$", re.I), CN),
     (re.compile(r"^\s*(sa|ab)\s*$", re.I), JOURNAL),
+    (re.compile(r"\btds\b|withholding|tax deducted", re.I), TDS),         # "TDS Journal", "TDS Entry"
     (re.compile(r"credit\s*(note|memo)|^cn$", re.I), CN),
     (re.compile(r"debit\s*(note|memo)|^dn$", re.I), DN),
     # "Bill Payment" (Zoho), "Vendor Payment", "Payment Received" are payments, whatever word comes first
@@ -108,6 +109,16 @@ def prefix_of(ref: str) -> str:
 
 PAYABLE_RE = re.compile(r"creditor|payable|vendor|supplier", re.I)
 RECEIVABLE_RE = re.compile(r"debtor|receivable|customer", re.I)
+
+
+def _is_tds_of(gross: int, amount: int) -> bool:
+    """amount (paise) is a TDS rate (0.1/1/2/5/10%) of the gross or of its taxable value (GST 5/12/18/28%)."""
+    for pct in (0.1, 1, 2, 5, 10):
+        for div in (1.0, 1.05, 1.12, 1.18, 1.28):
+            t = gross / div * pct / 100
+            if abs(amount - t) <= 100 or abs(amount - round(t / 100) * 100) <= 100:
+                return amount > 100
+    return False
 
 
 def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict | None = None) -> dict:
@@ -235,5 +246,47 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
                 if 1 <= int(mm) <= 12 and k != e.inv_key:
                     found.append(k)
             e.refs_to = list(dict.fromkeys(found))
+    # A deduction booked against the counterparty's own entry of our bill ("TDS Journal", ref CKW-SER-00406-05-25,
+    # "Auto generated from Entry No. CKW-SER-00406-05-25") belongs to that bill, so to our invoice number on it.
+    own_no: dict[str, str] = {}
+    for e in entries:
+        if e.kind == INVOICE and e.inv_key:
+            for r in (e.ref, e.ref2):
+                if r and norm_key(r) and norm_key(r) != e.inv_key:
+                    own_no[norm_key(r)] = e.inv_key
+    if own_no:
+        for e in entries:
+            if e.kind in (TDS, JOURNAL) and not e.inv_key:
+                cands = [e.ref, e.ref2] + re.findall(r"[A-Za-z0-9][A-Za-z0-9/_.\-]{4,}", e.narration or "")
+                hit = next((own_no[norm_key(c)] for c in cands if c and norm_key(c) in own_no), None)
+                if hit:
+                    e.inv_key = hit
+                    e.keys = [k for k in dict.fromkeys([hit] + e.keys) if k]
+                    e.kind_why = (e.kind_why + f"; booked against the entry of invoice {hit}").lstrip("; ")
+    # A row with no type that points at one of the bills (our invoice number, or the customer's own entry number
+    # of the bill), moves against it and is EXACTLY a TDS rate of it, is the TDS deducted on that bill: a payment
+    # against a bill is the bill less TDS, never the TDS alone. ("Auto generated from Entry No. CKW-SER-00406")
+    bills: dict[str, Entry] = {}
+    for e in entries:
+        if e.kind == INVOICE and e.inv_key:
+            bills.setdefault(e.inv_key, e)
+            for r in (e.ref, e.ref2):
+                if r and norm_key(r):
+                    bills.setdefault(norm_key(r), e)
+    if bills:
+        for e in entries:
+            if e.kind not in (PAYMENT, JOURNAL) or e.utrs or (e.vtype and VTYPE_MAP and any(
+                    rx.search(e.vtype) for rx, k in VTYPE_MAP if k == PAYMENT)):
+                continue
+            cands = [e.inv_key, e.ref, e.ref2] + re.findall(r"[A-Za-z0-9][A-Za-z0-9/_.\-]{4,}", e.narration or "")
+            bill = next((bills[norm_key(c) if c != e.inv_key else c] for c in cands
+                         if c and (norm_key(c) if c != e.inv_key else c) in bills), None)
+            if bill is None or bill is e or (bill.dr - bill.cr) * (e.dr - e.cr) >= 0:
+                continue
+            if _is_tds_of(abs(bill.dr - bill.cr), abs(e.dr - e.cr)):
+                e.kind = TDS
+                e.inv_key = bill.inv_key
+                e.keys = [k for k in dict.fromkeys([bill.inv_key] + e.keys) if k]
+                e.kind_why = (e.kind_why + f"; exactly a TDS rate of invoice {bill.inv_key}").lstrip("; ")
     return {"invoice_side": inv_side, "learned_prefixes": learned,
             "kinds": dict(Counter(e.kind for e in entries))}

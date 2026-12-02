@@ -404,7 +404,8 @@ def extract_ledger(path: str, side: str, ai, stats: AIStats, store=None, sheet_n
     """AI-driven extraction of one workbook into the standard ledger format."""
     from .profiles import fingerprint
 
-    p = str(path).split("#", 1)[0]
+    from .parser import split_sheet
+    p = split_sheet(path)[0]
     sheets = load(p)
     led: Optional[Ledger] = None
     if role_overrides and sheet_name:

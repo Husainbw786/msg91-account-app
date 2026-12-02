@@ -41,7 +41,7 @@ SYNONYMS: dict[str, list[str]] = {
                "amount (inr)", "amount inr", "amount in inr"],
     "drcr": ["dr/cr", "dr cr", "debit/credit", "d/c", "sign"],
     "tds": ["tds", "tds amount", "tds deducted", "withholding", "tds amt"],
-    "balance": ["balance", "running balance", "closing balance", "bal", "net balance"],
+    "balance": ["balance", "running balance", "closing balance", "bal", "net balance", "closing", "closing bal"],
     "voucher_total": ["voucher amount", "voucher total", "bill total"],
     "base": ["base amount", "taxable value", "taxable amount", "base", "basic amount", "net amount"],
     "gst": ["gst", "igst", "tax amount", "gst amount", "tax"],

@@ -95,14 +95,18 @@ def _extract(path, side, customer, mode, fmt):
 
 def _find(entries, b, side):
     """The entry for a booking: by its document number, else by date and amount."""
+    amt = b.dr - b.cr
     if b.no:
         for e in entries:
-            if b.no in (e.ref, e.ref2) or (b.no and b.no in (e.narration or "")):
+            if b.no in (e.ref, e.ref2):
                 return e
-    amt = b.dr - b.cr
     for e in entries:
         if e.date == b.date and (e.dr - e.cr) == amt:
             return e
+    if b.no:                                    # the number only in the narration: same amount too
+        for e in entries:
+            if b.no in (e.narration or "") and abs((e.dr - e.cr) - amt) <= TOL:
+                return e
     return None
 
 

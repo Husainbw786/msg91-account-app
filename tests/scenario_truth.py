@@ -262,5 +262,33 @@ def s_no_references() -> Scenario:
     return s
 
 
+def s_tds_on_own_entry() -> Scenario:
+    """An ERP customer (seen in a real file): books each bill gross a few weeks late quoting our number, then a TDS
+    journal that quotes ITS OWN entry number of that bill, pays the net; one opening difference; a 0.30 write-off."""
+    s = Scenario("tds_own_entry", "TDS journal on the customer's own entry", "Credence Retail Ltd", R(17213), -R(17593))
+    s.events.append(Event("pay opening", rcpt_w("RCPT-250404-133", D(2025, 4, 4), R(17593), "NEFT-UTIBN62025040470058480"),
+                          pay_c("PV0000005-04-25", D(2025, 4, 4), R(17593), "Messaging Feb 25"), "matched"))
+    d = D(2025, 4, 4)
+    for i, base in enumerate([R(18995.76), R(24412.71), R(18376.27), R(455614.41), R(1333209.86)]):
+        no = f"{d:%y%m%d}-{113 + i * 11}"
+        booked = d + dt.timedelta(days=25)
+        own = f"CKW-SER-{406 + i:05d}-{booked:%m-%y}"
+        t = round(base * 0.02 / 100) * 100
+        s.events += [
+            Event(f"inv {no}", inv_w(no, d, base, "Messaging Wallet"),
+                  Book(booked, own, "Purchase Service", "Being messaging service expense accounted", cr=gross(base), ref=no), "matched"),
+            Event(f"tds {no}", None, Book(booked, f"CKW-NTDS-{74 + i:05d}", "TDS Journal",
+                                          f"Auto generated from Entry No. {own}", dr=t, ref=no), "tds", pair=False),
+            Event(f"pay {no}", rcpt_w(f"RCPT-{no}", booked + dt.timedelta(days=4), gross(base) - t),
+                  pay_c(f"PV{1049 + i:07d}", booked + dt.timedelta(days=4), gross(base) - t, "Messaging service"), "matched"),
+        ]
+        d = D(d.year + (d.month // 12), d.month % 12 + 1, 4)
+    s.events.append(Event("write-off", None, Book(D(2025, 12, 31), "DN-CKW0136-12-25", "Debit Journal", "Write off", dr=30),
+                          "rounding", pair=False))
+    s.events.append(Event("26AS", Book(D(2025, 12, 31), "JV-251231-120", "Journal", "26AS Q3 Recording", cr=R(2665.70)),
+                          None, "tds", pair=False))
+    return s
+
+
 SCENARIOS = [s_standard, s_tds_journals_10pct, s_own_numbers, s_opening_difference, s_part_payments, s_cancel_rebill,
-             s_volume, s_no_references]
+             s_volume, s_no_references, s_tds_on_own_entry]

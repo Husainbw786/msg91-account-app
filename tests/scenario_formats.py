@@ -166,7 +166,7 @@ def tally_pdf(s: Scenario, side: str, folder: Path) -> str:
     c = canvas.Canvas(str(p), pagesize=A4)
     W, H = A4
     rows, tail = _tally_rows(s, side)
-    cols = [(30, "l"), (90, "l"), (300, "l"), (365, "l"), (505, "r"), (575, "r")]
+    cols = [(25, "l"), (72, "l"), (245, "l"), (330, "l"), (480, "r"), (570, "r")]   # Tally's fixed columns
 
     def header(page):
         c.setFont("Helvetica-Bold", 10)
@@ -178,7 +178,7 @@ def tally_pdf(s: Scenario, side: str, folder: Path) -> str:
         c.setFont("Helvetica-Bold", 8)
         for (x, a), t in zip(cols, ["Date", "Particulars", "Vch Type", "Vch No.", "Debit", "Credit"]):
             (c.drawRightString if a == "r" else c.drawString)(x, H - 86, t)
-        c.setFont("Helvetica", 8)
+        c.setFont("Helvetica", 7.5)
 
     page, y = 1, H - 102
     header(page)
@@ -189,7 +189,7 @@ def tally_pdf(s: Scenario, side: str, folder: Path) -> str:
             page += 1
             header(page)
             y = H - 102
-        vals = [d.strftime("%-d-%b-%y") if d else "", part[:48], vt, no, indian(dr) if dr else "", indian(cr) if cr else ""]
+        vals = [d.strftime("%-d-%b-%y") if d else "", part[:40], vt, no, indian(dr) if dr else "", indian(cr) if cr else ""]
         for (x, a), t in zip(cols, vals):
             if t:
                 (c.drawRightString if a == "r" else c.drawString)(x, y, t)
@@ -413,6 +413,31 @@ def simple_csv(s: Scenario, side: str, folder: Path) -> str:
     return str(p)
 
 
+def erp_subledger_xlsx(s: Scenario, side: str, folder: Path) -> str:
+    """An ERP 'Sub Ledger Detail' export (seen in a real file): one row per entry with the balance before ('Opening')
+    and after ('Closing'), signed (payable negative); types 'Purchase Service', 'TDS Journal', 'Voucher (AR/AP)',
+    'Debit Journal'; a first 'OP' row; a TDS journal quotes the customer's OWN entry number of the bill."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "#Sub Ledger Detail#"
+    ws.append(["Owner Site", "Sub Ledger", "Ledger", "Type", "Entry No", "Entry Date", "Ref No", "Ref Date",
+               "Narration", "Opening", "Debit", "Credit", "Closing"])
+    sub, led = f"{party(s, side).upper()}|N/OTH/CRS/001353", "Sundry Creditors -Others"
+    bal = opening(s, side)
+    ws.append([None, sub, led, "OP", None, s.period[0], None, None, None, rs(bal), 0, 0, rs(bal)])
+    own_of = {b.ref: b.no for b in books(s, side) if b.vtype in ("Purchase", "Purchase Service") and b.ref}
+    typ = {"Purchase": "Purchase Service", "Payment": "Voucher (AR/AP)", "Debit Note": "Debit Journal",
+           "Journal": "TDS Journal"}
+    for b in books(s, side):
+        t = b.vtype if b.vtype in ("Purchase Service", "TDS Journal", "Debit Journal") else typ.get(b.vtype, b.vtype)
+        ref = own_of.get(b.ref, b.ref) if t == "TDS Journal" else (b.ref or f"PA{1234000 + len(ws['A'])}")
+        before = bal
+        bal += b.dr - b.cr
+        ws.append(["Head Office", sub, led, t, b.no, b.date, ref, None, b.narration, rs(before),
+                   rs(b.dr), rs(b.cr), rs(bal)])
+    return save(wb, folder, f"{side}_erp_subledger.xlsx")
+
+
 # ---------------------------------------------------------------------------------------------- registry
 # name -> (writer, header label of each field, for the oracle AI)
 FORMATS = {
@@ -423,6 +448,9 @@ FORMATS = {
                                 "debit": "Debit", "credit": "Credit"}),
     "tally_pdf": (tally_pdf, {"date": "Date", "narration": "Particulars", "vtype": "Vch Type", "ref": "Vch No.",
                               "debit": "Debit", "credit": "Credit"}),
+    "erp_subledger_xlsx": (erp_subledger_xlsx, {"account": "Ledger", "vtype": "Type", "ref2": "Entry No",
+                                                "date": "Entry Date", "ref": "Ref No", "narration": "Narration",
+                                                "debit": "Debit", "credit": "Credit", "balance": "Closing"}),
     "simple_csv": (simple_csv, {"date": "Date", "vtype": "Vch Type", "ref": "Voucher No", "narration": "Particulars",
                                 "debit": "Debit", "credit": "Credit", "balance": "Balance"}),
     "zoho_csv": (zoho_csv, {"date": "Date", "vtype": "Transaction Type", "ref2": "Transaction#", "ref": "Reference#",
@@ -448,4 +476,5 @@ FORMATS = {
 }
 W_FORMATS = ["system_xlsx", "tally_xlsx", "simple_csv"]
 C_FORMATS = ["tally_xlsx", "tally_pdf", "zoho_csv", "sap_xlsx", "busy_flag_xlsx", "us_newest_csv", "suffix_xlsx",
-             "brackets_csv", "multisheet_xlsx", "pagebreaks_xlsx", "manual_xlsx", "gl_dump_xlsx", "simple_csv"]
+             "brackets_csv", "multisheet_xlsx", "pagebreaks_xlsx", "manual_xlsx", "gl_dump_xlsx", "simple_csv",
+             "erp_subledger_xlsx"]
