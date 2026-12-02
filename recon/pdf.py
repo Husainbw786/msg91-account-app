@@ -58,7 +58,12 @@ def _phrases(line: list[dict]) -> list[dict]:
 
 def _columns(lines: list[list[dict]], width: float) -> list[tuple[float, float]]:
     """X-ranges of the columns, from the phrases of table-like lines."""
-    table = [l for l in lines if len(l) >= 3] or lines
+    # Column positions come from transaction lines (a date or an amount among their phrases): a page-header line
+    # such as "Ledger Account | 1-Apr-25 to 31-Mar-26 | Page 1" would otherwise bridge the gap between two
+    # columns of a short ledger and merge them.
+    data = re.compile(r"^\(?-?[\d,]+\.\d{2}\)?(\s?(dr|cr)\.?)?$|^\d{1,2}[-/ .]([a-z]{3}|\d{1,2})[-/ .]\d{2,4}$", re.I)
+    table = [l for l in lines if len(l) >= 3 and any(data.match(p["text"].strip()) for p in l)] or \
+        [l for l in lines if len(l) >= 3] or lines
     n = int(width) + 2
     cover = [0] * n
     for l in table:

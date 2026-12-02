@@ -192,6 +192,13 @@ def tables_from_spec(sheet: Sheet, spec: dict) -> list[Table]:
                 t.labels.setdefault(c, "")
         if "date" not in roles:
             continue
+        if h >= 0 and sheet.cell(h, roles["date"]).kind == "date":
+            # the row AI named as the header holds a date: it is the first transaction. Read from it, so that
+            # entry is not lost (its labels are in the row above, if anywhere).
+            t = _build_table(sheet, h - 1, h, end)
+            t.notes.append(f"Row {h + 1}, which AI named as the header, holds a transaction; it is read as data.")
+            for c in roles.values():
+                t.labels.setdefault(c, "")
         _date_order_from_ai(sheet, t, roles, ts.get("date_format") or "unknown")
         # the headers outrank the AI on direction: a column headed "Debit" is never the credit column. (A
         # T-format ledger balances either way round, so the totals cannot catch a swap.)
@@ -207,6 +214,8 @@ def tables_from_spec(sheet: Sheet, spec: dict) -> list[Table]:
         amount_roles = {"debit", "credit"} & set(roles)
         if len(amount_roles) == 1 and not ({"balance", "drcr", "amount", "gross", "net"} & set(roles)):
             roles["gross"] = roles.pop(amount_roles.pop())
+        t.meta["ai_said"] = dict(roles)            # AI's own answer, for the run's log
+        _ensure_document_numbers(sheet, t, roles)
         t.roles = roles
         t.role_scores = {r: 1.0 for r in roles}
         _decide_layout(t)
@@ -221,6 +230,67 @@ def tables_from_spec(sheet: Sheet, spec: dict) -> list[Table]:
         t.notes.append("Columns chosen by AI extraction; every amount and date copied from the cells.")
         tables.append(t)
     return _split_restarts(sheet, tables)
+
+
+# A document number: letters/digits joined by - or / and holding digits, e.g. 250405-138, RCPT-250505-148,
+# PB/25-26/101, INV/2025/0042. Plain numbers (internal entry numbers such as 80936) do not count.
+_DOC_NO_RE = re.compile(r"^(?=.*\d)[A-Za-z0-9]{1,12}(?:[-/][A-Za-z0-9]{1,12}){1,4}$")
+_NOT_A_REF = {"date", "doc_date", "debit", "credit", "amount", "balance", "voucher_total", "base", "gst", "gross",
+              "net", "tds", "drcr"}
+
+
+def _doc_number_share(sheet: Sheet, t: Table, col: int) -> tuple[float, int, int]:
+    """(share of the column's filled cells that are document numbers, how many, how many hold an invoice number of
+    Walkover's form YYMMDD-N)."""
+    filled = hits = keys = 0
+    for r in range(t.start, t.end + 1):
+        cell = sheet.cell(r, col)
+        if cell.kind == EMPTY or not cell.text:
+            continue
+        filled += 1
+        txt = cell.text.strip()
+        if _DOC_NO_RE.match(txt) or invoice_key_in(txt) == txt:
+            hits += 1
+        if invoice_key_in(txt):
+            keys += 1
+    return (hits / filled if filled else 0.0), hits, keys
+
+
+def _ensure_document_numbers(sheet: Sheet, t: Table, roles: dict[str, int]) -> None:
+    """The invoice / voucher number is what pairs most entries between the two ledgers (tiers T1 and T2) and what
+    joins the lines of one voucher. If AI left it out, or mapped another column (an internal entry number, the
+    customer's own voucher number, the narration), take the column that holds Walkover's invoice numbers, else the
+    one full of document numbers. A wrong guess costs nothing: references never change an amount."""
+    current = roles.get("ref")
+    cur_share, _, cur_keys = _doc_number_share(sheet, t, current) if current is not None else (0.0, 0, 0)
+    taken = {c for f, c in roles.items() if f in _NOT_A_REF}
+    best, best_rank = None, None
+    for c in sorted(t.labels):
+        if c in taken or c == current:
+            continue
+        share, hits, keys = _doc_number_share(sheet, t, c)
+        if hits < 3 or share < 0.6:
+            continue
+        rank = (keys, c not in roles.values(), share)        # our invoice numbers first, then an unused column
+        if best_rank is None or rank > best_rank:
+            best, best_rank = c, rank
+    if best is None:
+        return
+    if cur_share >= 0.6 and not (best_rank[0] >= 3 and best_rank[0] > 2 * cur_keys):
+        return            # the AI's column is a number column, and no other column holds clearly more of ours
+    label = t.labels.get(best) or f"column {_col_letter(best)}"
+    for f in [f for f, c in roles.items() if c == best]:        # e.g. AI had it as ref2
+        del roles[f]
+    if current is not None:
+        if cur_share < 0.3 and "narration" not in roles:
+            roles["narration"] = current                       # AI had the narration as the number
+        elif "ref2" not in roles:
+            roles["ref2"] = current
+    roles["ref"] = best
+    t.labels.setdefault(best, "")
+    t.notes.append(f"Invoice / voucher numbers are in '{label}', which AI had not used as the invoice number; that "
+                   f"column is used.")
+    t.meta["ref_fixed"] = label
 
 
 def _split_restarts(sheet: Sheet, tables: list[Table]) -> list[Table]:
@@ -334,7 +404,8 @@ def extract_ledger(path: str, side: str, ai, stats: AIStats, store=None, sheet_n
     """AI-driven extraction of one workbook into the standard ledger format."""
     from .profiles import fingerprint
 
-    p = str(path).split("#", 1)[0]
+    from .parser import split_sheet
+    p = split_sheet(path)[0]
     sheets = load(p)
     led: Optional[Ledger] = None
     if role_overrides and sheet_name:
@@ -349,10 +420,26 @@ def extract_ledger(path: str, side: str, ai, stats: AIStats, store=None, sheet_n
             target = next((s for s in cand if s.name == spec.get("ledger_sheet")), None) or \
                 next((s for s in cand if s.name.lower() == str(spec.get("ledger_sheet", "")).lower()), cand[0])
             tables = tables_from_spec(target, spec)
+            for t in tables:                     # kept in the run's log, so a wrong reading can be traced later
+                ai_cols = t.meta.get("ai_said") or t.meta.get("ai_columns", {})
+                stats.note(f"structure: table at row {t.header_row + 1}: AI columns "
+                           + ", ".join(f"{f}={_col_letter(c)} '{t.labels.get(c, '')}'" for f, c in ai_cols.items())
+                           + (f"; invoice number column corrected to '{t.meta['ref_fixed']}'"
+                              if t.meta.get("ref_fixed") else ""))
             if tables:
                 led = _parse_sheet(target, side, p, None, None, tables)
                 if spec.get("party_account"):
                     led = _check_party_filter(led, target, side, p, spec, stats)
+        if led is None:
+            # AI gave no usable answer (no reply, the wrong sheet, no table): the rule-based reader is the second
+            # chance, and its reading is proven against the file's own numbers like any other
+            from .parser import parse_file
+            try:
+                led = parse_file(p, side, sheet_name, store=None)
+                led.notes.insert(0, "AI could not read this file's layout; it was read by the rule-based reader.")
+                stats.note("structure: AI's answer gave no ledger; read with the rule-based reader instead")
+            except Exception:
+                led = None
         if led is None:
             stats.failures += 1
             raise ValueError("AI extraction could not find a ledger table in this file. Check that it holds "

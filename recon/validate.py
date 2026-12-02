@@ -96,6 +96,13 @@ def totals_check(entries: list[Entry], ctl: Controls, rd: Reading) -> list[Check
         if not ok and abs((sdr - ctl.total_dr) - (scr - ctl.total_cr)) <= 100:
             ok = True
             detail += f" (printed totals net {(sdr - ctl.total_dr) / 100:,.2f} of negative entries; net agrees)"
+        if not ok and ctl.opening:
+            # Tally's column totals include the opening balance on its own side
+            odr, ocr = (sdr + ctl.opening, scr) if ctl.opening > 0 else (sdr, scr - ctl.opening)
+            if abs(odr - ctl.total_dr) <= 100 and abs(ocr - ctl.total_cr) <= 100:
+                ok = True
+                detail = (f"debits {odr / 100:,.2f} vs printed {ctl.total_dr / 100:,.2f}; credits {ocr / 100:,.2f} "
+                          f"vs printed {ctl.total_cr / 100:,.2f} (totals include the opening balance)")
         out.append(Check("column totals", int(ok), 1, detail, strong=True))
     else:
         field_of = {"gross": lambda e: e.dr - e.cr, "base": lambda e: e.base or 0, "gst": lambda e: e.gst or 0,
@@ -110,6 +117,9 @@ def totals_check(entries: list[Entry], ctl: Controls, rd: Reading) -> list[Check
             if not ok and ctl.opening and abs(abs(printed) - abs(calc) - abs(ctl.opening)) <= 100:
                 ok = True                     # printed total includes the balance brought forward
                 calc += abs(ctl.opening)
+            elif not ok and ctl.opening and role in ("gross", "amount") and abs(printed - calc - ctl.opening) <= 100:
+                ok = True                     # a signed amount column whose total includes the carryforward (SAP)
+                calc += ctl.opening
             res.append((role, ok, calc, printed))
         if res:
             passed = sum(1 for x in res if x[1])
@@ -211,9 +221,9 @@ def choose_reading(sheet: Sheet, t: Table, entries: list[Entry], ctl: Controls) 
     has_tds = any(e.tds for e in entries)
     best: Optional[Reading] = None
     for col, bals in cands.items():
-        # a balance column that already carries signs (negatives) is signed Dr+/Cr-: no credit-positive reading
-        signed = any(b is not None and b < 0 for b in bals)
-        for bal_sign in ((1, -1) if col is not None and not signed else (1,)):
+        # both conventions are tried even when the column has negatives: a credit-positive balance goes negative
+        # when the customer has paid more than it owes. The wrong one fails the running balance, so it never wins.
+        for bal_sign in ((1, -1) if col is not None else (1,)):
             for tds_red in ((False, True) if has_tds else (False,)):
                 rd = Reading(bal_sign=bal_sign, tds_reduces=tds_red, balance_col=col)
                 chk = []
@@ -247,4 +257,6 @@ def confidence(checks: list[Check]) -> str:
         return GREEN
     if any(c.ratio >= 0.6 for c in checks if c.total):
         return AMBER
+    if not tests:
+        return AMBER          # nothing in the file to check against (no balance, no totals): partly proven, not wrong
     return RED

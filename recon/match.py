@@ -129,7 +129,21 @@ def _promote_by_walkover_key(W: Ledger, C: Ledger, orient: int) -> None:
                     w_by_key.setdefault(k, e)
     inv_dir = sum(1 if (e.dr - e.cr) > 0 else -1 for e in W.entries if e.kind == INVOICE and e.dr != e.cr)
     for e in C.entries:
-        if e.kind in (INVOICE, CN, DN, PAYMENT, TDS, REFUND, OPENING):
+        if e.kind == PAYMENT:
+            # A payment against one of our invoices moves the opposite way to it. One that carries our invoice
+            # number and moves the SAME way is the invoice itself, typed as a payment because the row had no
+            # voucher type and its narration said "Agst Ref" / "against".
+            for k in [e.inv_key] + list(e.keys or []):
+                w = w_by_key.get(k) if k else None
+                if w is not None and w.kind == INVOICE:
+                    wv, cv = w.dr - w.cr, orient * (e.dr - e.cr)
+                    if wv and cv and (wv > 0) == (cv > 0) and abs(cv) <= abs(wv) * 1.0001:
+                        e.kind, e.inv_key = INVOICE, w.inv_key or k
+                        e.kind_why = (getattr(e, "kind_why", "") + f"; moves like Walkover's invoice {k}, so it is "
+                                      f"that invoice, not a payment").lstrip("; ")
+                    break
+            continue
+        if e.kind in (INVOICE, CN, DN, TDS, REFUND, OPENING):
             continue
         # a journal in the invoice direction that quotes a Walkover-style invoice number Walkover does not have
         # is still an invoice (missing in Walkover's books), not a deduction
@@ -374,20 +388,52 @@ def _reconcile_with(W: Ledger, C: Ledger, orient: int) -> Result:
                 r = vc(c) / wa
                 if 0.8 <= r <= 1.0001:
                     votes[round(r, 3)].append((r, gi, cj))
+
+    def _fits(wa: int, c: Entry, ratio: float) -> bool:
+        return abs(vc(c) - wa * ratio) <= 2 * TOL
+
+    def _t6_pairs(groups: list, cands: list, ratio: float) -> list:
+        """Nearest-date assignment of Walkover invoice groups to counterparty invoices that fit the ratio."""
+        if not groups or not cands:
+            return []
+        cost = np.full((len(groups), len(cands)), 1e6)
+        for gi, ws in enumerate(groups):
+            wa = sum(vw(x) for x in ws)
+            for cj, c in enumerate(cands):
+                if -7 <= _gap(ws, c) <= 120 and _fits(wa, c, ratio):
+                    cost[gi, cj] = abs(_gap(ws, c))
+        return [(groups[gi], cands[cj]) for gi, cj in zip(*linear_sum_assignment(cost)) if cost[gi, cj] < 1e6]
+
     if votes:
         _, hits = max(votes.items(), key=lambda kv: len({h[2] for h in kv[1]}))
         if len({h[1] for h in hits}) >= 3 and len({h[2] for h in hits}) >= 3:
-            ratio = sorted(h[0] for h in hits)[len(hits) // 2]
-            cost = np.full((len(wg), len(c_inv)), 1e6)
-            for gi, ws in enumerate(wg):
-                wa = sum(vw(x) for x in ws)
-                for cj, c in enumerate(c_inv):
-                    if -7 <= _gap(ws, c) <= 120 and abs(vc(c) - wa * ratio) <= 2 * TOL:
-                        cost[gi, cj] = abs(_gap(ws, c))
-            for gi, cj in zip(*linear_sum_assignment(cost)):
-                if cost[gi, cj] >= 1e6:
-                    continue
-                ws, c = wg[gi], c_inv[cj]
+            # The ratio has to be exact to the rupee on large invoices (2 on 23 lakh is 0.0001%), so it is not the
+            # median of every pair in the bucket (pairs of the wrong invoices pull it off): it is the ratio that the
+            # most pairs fit within 2. Each pair allows a small range of ratios; sweep for the most-covered one.
+            events = []
+            for _, gi, cj in hits:
+                wa, ca = sum(vw(x) for x in wg[gi]), vc(c_inv[cj])
+                events += [((ca - 2 * TOL) / wa, 0), ((ca + 2 * TOL) / wa, 1)]     # starts sort before ends
+            events.sort()
+            depth = best = 0
+            ratio = hits[0][0]
+            for i, (pos, end) in enumerate(events):
+                depth += -1 if end else 1
+                if depth > best:
+                    best, ratio = depth, (pos + events[i + 1][0]) / 2
+            pairs = _t6_pairs(wg, c_inv, ratio)
+            # Walkover lines without a number (the reference column was not read) cannot be grouped by voucher;
+            # a small add-on invoice raised the same day is then a line of its own while the counterparty booked
+            # the two as one. Second pass: the unnumbered invoices left over, one group per day.
+            paired_w = {x.idx for ws, _ in pairs for x in ws}
+            paired_c = {c.idx for _, c in pairs}
+            day_groups: dict = defaultdict(list)
+            for ws in wg:
+                if all(not x.ref and x.idx not in paired_w for x in ws):
+                    day_groups[ws[0].date].extend(ws)
+            pairs += _t6_pairs([g for g in day_groups.values() if len(g) > 1],
+                               [c for c in c_inv if c.idx not in paired_c], ratio)
+            for ws, c in pairs:
                 wa, ca = sum(vw(x) for x in ws), vc(c)
                 diff = wa - ca
                 if abs(diff) <= TOL:

@@ -68,6 +68,9 @@ def role_of(header: str) -> Optional[str]:
         return "date"
     if re.search(r"\b(received|receipt|paid|payment|realis\w*|realiz\w*|credited|collected) on\b", t):
         return "received_date"
+    # "Amount after TDS", "Net of TDS", "Less TDS" are the amount after the deduction, not the deduction
+    if re.search(r"\bafter (tds|deduction)|\bnet of\b|\bless tds\b|\bnet receivable|\bnet amount", t):
+        return "net"
     if "tds" in words or "tax deducted" in t or "withholding" in t:
         return "tds"
     if re.search(r"remain|outstanding|pending|balance|due|short", t):
@@ -76,6 +79,8 @@ def role_of(header: str) -> Optional[str]:
         return "net"
     if re.search(r"\b(inv|invoice|bill)\b.*\b(no|number|num|#|ref)\b|^(inv|invoice|bill) ?#|^voucher|^invoice id", t):
         return "invoice_no"
+    if re.search(r"\b(no|number|num|#|ref|reference|id|mode|bank|utr)\b|#$", t):
+        return None          # "Receipt No", "Payment Ref", "Payment Mode": not an amount
     if re.search(r"payment|received|receipt|\bpaid\b|realis|realiz|collected|credited", t):
         return "payment"
     if re.search(r"amount|amt|value|gross|total", t):
@@ -126,6 +131,9 @@ class Row:
     expected: Optional[int] = None
     remaining: int = 0
     note: str = ""
+    # ledger files only
+    is_opening: bool = False
+    applied: list = field(default_factory=list)   # receipts / credit notes applied to this invoice
 
 
 def _amount(cell: Cell) -> Optional[int]:
@@ -173,8 +181,10 @@ def tds_for(invoice: int, pct: int) -> int:
 
 def check_row(x: Row) -> Row:
     tries = [(label, x.invoice - tds_for(x.invoice, pct)) for label, pct in TRY_RATES] + [("0%", x.invoice)]
+    if x.is_opening:
+        tries = [("0%", x.invoice)]
     # the rate used when nothing matches: the one the sheet's TDS figure shows, else 2%
-    default = "2%"
+    default = "0%" if x.is_opening else "2%"
     if x.tds_sheet:
         for label, pct in TRY_RATES:
             if abs(x.tds_sheet - tds_for(x.invoice, pct)) <= TOL:
@@ -185,11 +195,12 @@ def check_row(x: Row) -> Row:
         x.remaining = expected[default]
         x.note = "No payment received yet"
         return x
-    for label, exp in tries:
+    for label, exp in _expected_options(x.invoice, x.is_opening):
         if abs(x.payment - exp) <= TOL:
-            x.status = "paid_full" if label == "0%" else "matched"
+            x.status = "paid_full" if label == "0%" and not x.is_opening else "matched"
             x.rate, x.expected, x.remaining = label, exp, 0
-            x.note = ("Customer paid the full amount, no TDS deducted" if label == "0%"
+            x.note = ("Opening balance paid" if x.is_opening else
+                      "Customer paid the full amount, no TDS deducted" if label == "0%"
                       else f"Payment matches invoice less {label} TDS")
             return x
     x.rate, x.expected = default, expected[default]
@@ -328,7 +339,18 @@ def analyse(path: str, sheet_name: Optional[str] = None, override: Optional[dict
         else:
             _, sheet, header, cols, rows, total, checks, conf = best
         mapped = "rules"
-        if conf != "green" and ai is not None:  # one AI call, only when the rules' reading does not prove
+        if conf != "green":                    # no proven payment column: a ledger with receipts on their own rows?
+            lg = read_ledger(path, sheet_name)
+            order = {"green": 3, "amber": 2, "red": 1}
+            if lg is not None and lg.confidence != "red" and (
+                    order[lg.confidence] > order[conf] or len(lg.rows) > len(rows)):
+                sheet = next((s for s in candidates if s.name == lg.sheet), sheet)
+                header, cols, rows, total, checks = (lg.header_row or 1) - 1, {}, lg.rows, None, []
+                conf, mapped = lg.confidence, "ledger"
+                notes += lg.notes
+                checks = [{"name": "Ledger proven by its own balances and totals", "ok": conf == "green",
+                           "detail": "running balance / column totals / closing balance, as in the reconciliation"}]
+        if conf != "green" and ai is not None and mapped != "ledger":  # one AI call, only when rules cannot prove
             a_header, a_cols = ai_mapping(sheet, ai, stats)
             if a_header is not None and all(k in a_cols for k in REQUIRED):
                 a = _evaluate(sheet, a_header, a_cols)
@@ -341,6 +363,8 @@ def analyse(path: str, sheet_name: Optional[str] = None, override: Optional[dict
                                  "rules' reading was kept.")
     for x in rows:
         check_row(x)
+        if x.applied:
+            x.note += " · " + "; ".join(x.applied)
     columns = []
     if header is not None and header < sheet.nrows:
         for c in range(sheet.ncols):
@@ -353,6 +377,168 @@ def analyse(path: str, sheet_name: Optional[str] = None, override: Optional[dict
     return Check(sheet=sheet.name, sheets=names, header_row=header + 1 if header is not None else None, cols=cols,
                  columns=columns, rows=rows, total_row=(total + 1) if total is not None else None, checks=checks,
                  confidence=conf, mapped_by=mapped, notes=notes)
+
+
+# ----------------------------------------------------------------------------------------------- ledger files
+# A ledger (Tally, Zoho, ...) has no "payment received" column: invoices and receipts are separate rows. It is read
+# with the same proven reader as the two-party reconciliation, then each receipt is applied to the invoice(s) it
+# pays: first an invoice it pays exactly (less 2% / 10% TDS, or in full), then several invoices it pays together,
+# else the oldest open invoices (first in, first out), which then show as short or excess paid.
+MAX_TOGETHER = 4
+
+
+def _expected_options(inv: int, opening: bool) -> list[tuple[str, int]]:
+    """(rate, expected receipt) pairs. TDS both rounded to the rupee and exact: payers round either way."""
+    if opening:
+        return [("0%", inv)]
+    out = []
+    for label, pct in TRY_RATES:
+        out.append((label, inv - tds_for(inv, pct)))
+        out.append((label, inv - round(inv / GST * pct / 100)))
+    return out + [("0%", inv)]
+
+
+def _fits(amount: int, inv: int, opening: bool) -> Optional[str]:
+    for label, exp in _expected_options(inv, opening):
+        if abs(amount - exp) <= TOL:
+            return label
+    return None
+
+
+def _together(amount: int, open_rows: list[Row]) -> Optional[list[Row]]:
+    """The oldest few open invoices that a receipt pays together, all at one TDS rate (or in full)."""
+    from itertools import combinations
+    pool = open_rows[:10]
+    for n in range(2, min(MAX_TOGETHER, len(pool)) + 1):
+        for combo in combinations(pool, n):
+            if any(x.is_opening for x in combo):
+                continue
+            for label, pct in (*TRY_RATES, ("0%", 0)):
+                exp = sum(x.invoice - (tds_for(x.invoice, pct) if pct else 0) for x in combo)
+                if abs(amount - exp) <= TOL * n:
+                    return list(combo)
+    return None
+
+
+@dataclass
+class _Ledgerish:
+    ok: bool
+    rows: list
+    notes: list
+    header_row: Optional[int]
+    sheet: str
+    confidence: str
+
+
+def read_ledger(path: str, sheet_name: Optional[str] = None) -> Optional[_Ledgerish]:
+    """Read a ledger file and turn it into invoice rows with the receipts applied. None if it is not a ledger."""
+    from .classify import CN, INVOICE, PAYMENT, REFUND, TDS, classify
+    from .parser import parse_file
+    try:
+        led = parse_file(path, "W", sheet_name)
+    except Exception:
+        return None
+    classify(led.entries, led.party_account or "")
+    invoices = [e for e in led.entries if e.kind == INVOICE and e.dr > e.cr]
+    receipts = [e for e in led.entries if e.kind in (PAYMENT, REFUND) and e.cr > e.dr]
+    if not invoices or not receipts:
+        return None
+    notes = [f"Read as a ledger: invoices and receipts are separate rows ({len(invoices)} invoice lines, "
+             f"{len(receipts)} receipts). Each receipt is applied to the invoice(s) it pays."]
+
+    # one row per invoice: lines with the same number on the same day are one invoice (an add-on raised with it)
+    groups: dict = {}
+    for e in invoices:
+        groups.setdefault((e.ref or f"#{e.idx}", e.date), []).append(e)
+    rows: list[Row] = []
+    if led.opening and led.opening > 0:          # dues brought forward are paid first
+        rows.append(Row(row=(led.tables[0].header_row + 2) if led.tables else 1, invoice_no="Opening balance",
+                        invoice=led.opening, is_opening=True))
+    for (ref, d), es in sorted(groups.items(), key=lambda kv: (kv[0][1] or dt.date.min, kv[1][0].idx)):
+        rows.append(Row(row=es[0].rows[0], invoice_no=ref if not ref.startswith("#") else "",
+                        invoice_date=d.isoformat() if d else None, invoice=sum(e.dr - e.cr for e in es)))
+    # credit notes against an invoice reduce that invoice
+    by_no = {x.invoice_no: x for x in rows if x.invoice_no}
+    for e in led.entries:
+        if e.kind == CN and e.cr > e.dr:
+            target = next((by_no[k] for k in [*e.refs_to, e.inv_key] if k in by_no), None)
+            if target:
+                target.invoice -= e.cr - e.dr
+                target.applied.append(f"credit note {e.ref or ''} {(e.cr - e.dr) / 100:,.2f}".replace("  ", " "))
+            else:
+                notes.append(f"Credit note {e.ref or e.narration[:30]} of {(e.cr - e.dr) / 100:,.2f} names no invoice "
+                             f"in this ledger; not applied.")
+
+    def owed(x: Row) -> int:
+        """Still to come in on this invoice: invoice less 2% TDS (opening balances in full), less what was paid."""
+        net = x.invoice if x.is_opening else x.invoice - tds_for(x.invoice, 2)
+        if x.status == "closed":
+            return 0
+        return net - (x.payment or 0)
+
+    for rc in sorted(receipts, key=lambda e: (e.date or dt.date.min, e.idx)):
+        amount = rc.cr - rc.dr
+        tag = f"{rc.ref or 'receipt'} {rc.date.strftime('%d-%b-%y') if rc.date else ''}".strip()
+        due = [x for x in rows if owed(x) > TOL and (not x.invoice_date or not rc.date
+                                                     or x.invoice_date <= rc.date.isoformat())]
+        unpaid = [x for x in due if not x.payment]
+        # 1. exactly one invoice: less 2% / 10% TDS or in full, or exactly what is left on a part-paid one
+        single = next((x for x in unpaid if _fits(amount, x.invoice, x.is_opening)), None) or \
+            next((x for x in due if x.payment and abs(amount - owed(x)) <= TOL), None)
+        targets: list = []
+        closes = False
+        if single is not None:
+            targets, closes = [(single, amount)], True
+        # 2. several invoices paid together
+        elif (combo := _together(amount, unpaid)) is not None:
+            share = [x.invoice for x in combo]
+            targets = [(x, amount * s // sum(share)) for x, s in zip(combo, share)]
+            targets[-1] = (targets[-1][0], amount - sum(a for _, a in targets[:-1]))
+            closes = True
+        # 3. a short payment of one invoice: up to 10% less than what is owed on it (oldest first)
+        elif (near := next((x for x in due if 0.9 * owed(x) <= amount < owed(x)), None)) is not None:
+            targets = [(near, amount)]
+            notes.append(f"Receipt {tag} of {amount / 100:,.2f} is a part payment of "
+                         f"{near.invoice_no or 'the opening balance'} (owed {owed(near) / 100:,.2f} after TDS).")
+        # 4. first in, first out over what is still owed
+        else:
+            left = amount
+            for x in due:
+                if left <= 0:
+                    break
+                take = min(owed(x), left)
+                targets.append((x, take))
+                left -= take
+            if left > 0 and targets:
+                targets[-1] = (targets[-1][0], targets[-1][1] + left)
+            if targets:
+                notes.append(f"Receipt {tag} of {amount / 100:,.2f} matched no invoice; applied to the oldest open "
+                             f"invoice(s) first.")
+            else:
+                notes.append(f"Receipt {tag} of {amount / 100:,.2f} found no open invoice; not applied.")
+        for x, a in targets:
+            x.payment = (x.payment or 0) + a
+            x.received_date = rc.date.isoformat() if rc.date else x.received_date
+            x.applied.append(f"{tag}: {a / 100:,.2f}")
+            if closes:
+                x.status = "closed"              # paid as invoiced (TDS deducted or not): nothing more due
+    for x in rows:
+        if x.status == "closed":
+            x.status = ""
+
+    tds_booked = sum(e.cr - e.dr for e in led.entries if e.kind == TDS)
+    if tds_booked:
+        notes.append(f"TDS booked in the ledger (e.g. from 26AS): {tds_booked / 100:,.2f}. The check expects TDS per "
+                     f"invoice instead, so this is not applied to any invoice.")
+    if led.opening and led.opening < 0:
+        notes.append(f"Opening balance is a credit of {-led.opening / 100:,.2f} (customer's advance or excess); not "
+                     f"applied to invoices.")
+    refunds = [e for e in led.entries if e.kind in (PAYMENT, REFUND) and e.dr > e.cr]
+    if refunds:
+        notes.append("Paid back to the customer: " + ", ".join(f"{e.ref or e.narration[:20]} "
+                                                               f"{(e.dr - e.cr) / 100:,.2f}" for e in refunds) + ".")
+    t0 = led.tables[0] if led.tables else None
+    return _Ledgerish(True, rows, notes, (t0.header_row + 1) if t0 else None, led.sheet, led.confidence)
 
 
 def summary(rows: list[Row]) -> dict:

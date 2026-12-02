@@ -80,6 +80,9 @@ def main(argv=None) -> int:
     print(f"\nMatches: " + ", ".join(f"{t} {n}" for t, n in Counter(m.tier for m in res.matches).most_common())
           + f"; self-cancelling sets {len(res.self_cancel)}; unmatched W {len(res.unmatched_w)}, "
             f"C {len(res.unmatched_c)}")
+    from .health import warnings as health_warnings
+    for w in health_warnings(res):
+        print(f"\nWARNING: {w}")
     print(f"\nBridge\n  {br.w_closing / 100:>16,.2f}  Walkover closing")
     for bl in br.lines:
         print(f"  {bl.amount / 100:>16,.2f}  {bl.label} (x{bl.count})")

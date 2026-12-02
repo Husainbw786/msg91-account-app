@@ -13,14 +13,28 @@ INVOICE, PAYMENT, TDS, CN, DN, JOURNAL, REFUND, OPENING, UNKNOWN = (
     "invoice", "payment", "tds", "credit_note", "debit_note", "journal", "refund", "opening", "unknown")
 
 VTYPE_MAP = [
+    # SAP document type codes: RE/KR vendor invoice, KZ vendor payment, KG vendor credit memo (a debit in the
+    # vendor account, like the customer's debit note), DR/RV customer invoice, DZ customer payment, DG customer
+    # credit memo, SA/AB G/L and clearing documents
+    (re.compile(r"^\s*(re|kr|rn|dr|rv)\s*$", re.I), INVOICE),
+    (re.compile(r"^\s*(kz|zp|dz)\s*$", re.I), PAYMENT),
+    (re.compile(r"^\s*kg\s*$", re.I), DN),
+    (re.compile(r"^\s*dg\s*$", re.I), CN),
+    (re.compile(r"^\s*(sa|ab)\s*$", re.I), JOURNAL),
+    (re.compile(r"\btds\b|withholding|tax deducted", re.I), TDS),         # "TDS Journal", "TDS Entry"
     (re.compile(r"credit\s*(note|memo)|^cn$", re.I), CN),
     (re.compile(r"debit\s*(note|memo)|^dn$", re.I), DN),
+    # "Bill Payment" (Zoho), "Vendor Payment", "Payment Received" are payments, whatever word comes first
+    (re.compile(r"bill\s*payment|payments?\s*(made|received)|(vendor|customer)\s*payment|invoice\s*payment", re.I),
+     PAYMENT),
+    (re.compile(r"vendor\s*credits?|supplier\s*credit", re.I), DN),
     (re.compile(r"sales|invoice|purchase|^bill|standard|tax inv", re.I), INVOICE),
     (re.compile(r"receipt|payment|bank|contra", re.I), PAYMENT),
     (re.compile(r"journal|^jv$|adjust", re.I), JOURNAL),
 ]
 KEYWORDS = [
-    (re.compile(r"\btds\b|194[a-z]?|26as|-tds-|tds receivable|withholding", re.I), TDS, 4),
+    # section 194 (194J, u/s 194C), not those digits inside a UTR or account number
+    (re.compile(r"\btds\b|(?<!\d)194[a-z]{0,2}(?![\dA-Za-z])|26as|-tds-|tds receivable|withholding", re.I), TDS, 4),
     (re.compile(r"^\s*(cr|cn|crn)[-/]\d", re.I), CN, 3),
     (re.compile(r"\brfnd_|refund", re.I), REFUND, 3),
     (re.compile(r"opening balance|\bb/f\b", re.I), OPENING, 3),
@@ -29,6 +43,7 @@ KEYWORDS = [
     (re.compile(r"\b(neft|rtgs|imps|utr|chq|cheque|upi)\b|kkbk|hdfc|icici|sbi\b|axis|kotak|bank|e-receipt|razorpay",
                 re.I), PAYMENT, 2),
     (re.compile(r"provision|round\s*off|igst input|input reversal|finance cost", re.I), JOURNAL, 2),
+    (re.compile(r"\b(bill\s*no|invoice|inv\.?\s*no|tax\s*invoice|new\s+ref)\b", re.I), INVOICE, 2),
 ]
 ACCOUNT_MAP = [
     (re.compile(r"tds", re.I), TDS),
@@ -55,7 +70,7 @@ def norm_key(s: str) -> str:
     return "-".join(p.lstrip("0") or "0" if p.isdigit() else p for p in parts)
 
 
-BILL_REF_RE = re.compile(r"\b(New|Agst|Advance)\s+Ref\.?\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9/_.\-]*)", re.I)
+BILL_REF_RE = re.compile(r"\b((?:New|Agst|Advance)\s+Ref|Bill\s*(?:No|Number|#)|Inv(?:oice)?\.?\s*(?:No|Number|#)|Ref(?:erence)?\s*(?:No|#)|Against(?:\s+(?:inv(?:oice)?|bill))?|Agst)\.?\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9/_.\-]*)", re.I)
 
 
 def invoice_key_in(s: str) -> str:
@@ -94,6 +109,16 @@ def prefix_of(ref: str) -> str:
 
 PAYABLE_RE = re.compile(r"creditor|payable|vendor|supplier", re.I)
 RECEIVABLE_RE = re.compile(r"debtor|receivable|customer", re.I)
+
+
+def _is_tds_of(gross: int, amount: int) -> bool:
+    """amount (paise) is a TDS rate (0.1/1/2/5/10%) of the gross or of its taxable value (GST 5/12/18/28%)."""
+    for pct in (0.1, 1, 2, 5, 10):
+        for div in (1.0, 1.05, 1.12, 1.18, 1.28):
+            t = gross / div * pct / 100
+            if abs(amount - t) <= 100 or abs(amount - round(t / 100) * 100) <= 100:
+                return amount > 100
+    return False
 
 
 def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict | None = None) -> dict:
@@ -142,7 +167,9 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
         for e in entries:
             if invoice_key_in(e.ref):
                 side_votes["dr" if e.dr >= e.cr else "cr"] += 1
-    inv_side = side_votes.most_common(1)[0][0] if side_votes else "dr"
+    # nothing to go on: Walkover's own invoices are debits in its books, credits (payables) in a customer's
+    inv_side = side_votes.most_common(1)[0][0] if side_votes else \
+        ("cr" if entries and entries[0].side == "C" else "dr")
     top = side_votes.most_common(2)
     if account_hint and (len(top) < 2 or top[0][1] <= 1.2 * top[1][1]):
         if PAYABLE_RE.search(account_hint):
@@ -202,6 +229,12 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
                 if k:
                     e.inv_key = k
                     break
+        if not e.inv_key and e.kind == INVOICE:
+            # a bill booked under the customer's own voucher number, ours only in the narration
+            # ("Walkover inv 250405-11"): one invoice number of our form there is that invoice's number
+            found = {invoice_key_in(m.group(0)) for m in DATE_KEY_RE.finditer(e.narration or "")} - {""}
+            if len(found) == 1:
+                e.inv_key = found.pop()
         keys = [e.inv_key, norm_key(e.ref), norm_key(e.ref2)]      # in order of preference
         e.keys = [k for k in dict.fromkeys(keys) if k and len(k) >= 4]
         e.utrs = utrs_in(e.narration, e.ref, e.ref2, e.account)
@@ -213,5 +246,47 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
                 if 1 <= int(mm) <= 12 and k != e.inv_key:
                     found.append(k)
             e.refs_to = list(dict.fromkeys(found))
+    # A deduction booked against the counterparty's own entry of our bill ("TDS Journal", ref CKW-SER-00406-05-25,
+    # "Auto generated from Entry No. CKW-SER-00406-05-25") belongs to that bill, so to our invoice number on it.
+    own_no: dict[str, str] = {}
+    for e in entries:
+        if e.kind == INVOICE and e.inv_key:
+            for r in (e.ref, e.ref2):
+                if r and norm_key(r) and norm_key(r) != e.inv_key:
+                    own_no[norm_key(r)] = e.inv_key
+    if own_no:
+        for e in entries:
+            if e.kind in (TDS, JOURNAL) and not e.inv_key:
+                cands = [e.ref, e.ref2] + re.findall(r"[A-Za-z0-9][A-Za-z0-9/_.\-]{4,}", e.narration or "")
+                hit = next((own_no[norm_key(c)] for c in cands if c and norm_key(c) in own_no), None)
+                if hit:
+                    e.inv_key = hit
+                    e.keys = [k for k in dict.fromkeys([hit] + e.keys) if k]
+                    e.kind_why = (e.kind_why + f"; booked against the entry of invoice {hit}").lstrip("; ")
+    # A row with no type that points at one of the bills (our invoice number, or the customer's own entry number
+    # of the bill), moves against it and is EXACTLY a TDS rate of it, is the TDS deducted on that bill: a payment
+    # against a bill is the bill less TDS, never the TDS alone. ("Auto generated from Entry No. CKW-SER-00406")
+    bills: dict[str, Entry] = {}
+    for e in entries:
+        if e.kind == INVOICE and e.inv_key:
+            bills.setdefault(e.inv_key, e)
+            for r in (e.ref, e.ref2):
+                if r and norm_key(r):
+                    bills.setdefault(norm_key(r), e)
+    if bills:
+        for e in entries:
+            if e.kind not in (PAYMENT, JOURNAL) or e.utrs or (e.vtype and VTYPE_MAP and any(
+                    rx.search(e.vtype) for rx, k in VTYPE_MAP if k == PAYMENT)):
+                continue
+            cands = [e.inv_key, e.ref, e.ref2] + re.findall(r"[A-Za-z0-9][A-Za-z0-9/_.\-]{4,}", e.narration or "")
+            bill = next((bills[norm_key(c) if c != e.inv_key else c] for c in cands
+                         if c and (norm_key(c) if c != e.inv_key else c) in bills), None)
+            if bill is None or bill is e or (bill.dr - bill.cr) * (e.dr - e.cr) >= 0:
+                continue
+            if _is_tds_of(abs(bill.dr - bill.cr), abs(e.dr - e.cr)):
+                e.kind = TDS
+                e.inv_key = bill.inv_key
+                e.keys = [k for k in dict.fromkeys([bill.inv_key] + e.keys) if k]
+                e.kind_why = (e.kind_why + f"; exactly a TDS rate of invoice {bill.inv_key}").lstrip("; ")
     return {"invoice_side": inv_side, "learned_prefixes": learned,
             "kinds": dict(Counter(e.kind for e in entries))}
