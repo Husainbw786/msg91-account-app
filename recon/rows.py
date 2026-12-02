@@ -136,13 +136,18 @@ def _is_control(sheet: Sheet, r: int, t: Table, has_date: bool) -> Optional[str]
     for cell in sheet.rows[r]:
         if has_date and cell.c not in label_cols:
             continue
-        if cell.kind not in (EMPTY, AMOUNT, DATE) and CONTROL_RE.match(cell.text):
-            return cell.text.strip().lower()
+        if cell.kind not in (EMPTY, AMOUNT, DATE) and CONTROL_RE.match(_untally(cell.text)):
+            return _untally(cell.text).strip().lower()
     if not has_date:                     # a label split across cells ("Opening" | "Balance" in a PDF)
         joined = " ".join(c.text.strip() for c in sheet.rows[r] if c.kind not in (EMPTY, AMOUNT, DATE) and c.text)
-        if joined and CONTROL_RE.match(joined):
-            return joined.lower()
+        if joined and CONTROL_RE.match(_untally(joined)):
+            return _untally(joined).lower()
     return None
+
+
+def _untally(text: str) -> str:
+    """Tally prints 'To' (debit) and 'By' (credit) before the account: 'To Opening Balance', 'By Closing Balance'."""
+    return re.sub(r"^\s*(to|by)\s+", "", text or "", flags=re.I)
 
 
 def _first_amount(sheet: Sheet, r: int, t: Table) -> Optional[int]:
@@ -180,6 +185,9 @@ def build_entries(sheet: Sheet, t: Table, side: str) -> tuple[list[Entry], Contr
         has_date = date_cell is not None and date_cell.kind == DATE
         dr, cr, present = _row_amounts(sheet, r, t)
         ctrl = _is_control(sheet, r, t, has_date)
+        if ctrl and not entries and cur is None and re.match(
+                r"(balance\s+)?(carry\s*forward|carried\s+forward|brought\s+forward|b/f|c/f)\b", ctrl):
+            ctrl = "opening balance"            # SAP "Balance carryforward", "Balance b/f" before any entry
         narr = _txt(sheet, r, t, "narration")
         ref = _txt(sheet, r, t, "ref")
         ref2 = _txt(sheet, r, t, "ref2")
@@ -191,8 +199,17 @@ def build_entries(sheet: Sheet, t: Table, side: str) -> tuple[list[Entry], Contr
             if ctrl.startswith("opening") and not has_date:
                 ctl.opening = amt if amt is not None else 0
                 continue
+            if ctrl.startswith("opening") and has_date and not entries and ctl.opening is None:
+                # Tally prints "1-Apr-25  To Opening Balance" with the period's first date. Before any entry it is
+                # the ledger's opening balance, not a transaction (shown as the opening, not inside the entries).
+                if present and (dr or cr):
+                    ctl.opening = dr - cr
+                    ctl.notes.append(f"row {r + 1}: dated opening balance row read as the opening balance")
+                # only a running balance on the row: its sign convention (debit or credit positive) is not known
+                # yet, so the opening is implied later from the balances, which settle the convention
+                continue
             if ctrl.startswith("opening") and has_date:
-                pass                                        # dated opening row is an entry (some manual sheets)
+                pass                                        # later dated opening row is an entry (manual sheets)
             else:
                 totals = {}
                 for role in ("debit", "credit", "gross", "base", "gst", "tds", "net"):
@@ -229,7 +246,10 @@ def build_entries(sheet: Sheet, t: Table, side: str) -> tuple[list[Entry], Contr
             filled = sum(1 for ro in ("debit", "credit", "tds") if _paise(sheet, r, t, ro) is not None)
             biggest = max((max(e.dr, e.cr) for e in entries), default=0)
             near = lambda a, b: abs(a - b) <= max(100 + len(entries), abs(b) // 50)
-            if filled >= 2 and ((near(dr, sums_dr) and near(cr, sums_cr)) or max(dr, cr) > 10 * max(biggest, 1)):
+            ob = ctl.opening or 0                           # Tally's column totals include the opening
+            odr, ocr = (sums_dr + ob, sums_cr) if ob > 0 else (sums_dr, sums_cr - ob)
+            if filled >= 2 and ((near(dr, sums_dr) and near(cr, sums_cr)) or (ob and near(dr, odr) and near(cr, ocr))
+                                or max(dr, cr) > 10 * max(biggest, 1)):
                 close()
                 if ctl.total_row is None:
                     ctl.total_row = r + 1
@@ -356,6 +376,14 @@ def party_filter(entries: list[Entry], t: Table) -> tuple[list[Entry], Optional[
     accts: dict[str, list[Entry]] = {}
     for e in entries:
         accts.setdefault(e.account, []).append(e)
+    # the customer's ledger is about Walkover: in a dump of every vendor, Walkover's own account is the one
+    named = [a for a in accts if re.search(r"walk\s*over", a or "", re.I)]
+    if entries and entries[0].side == "C" and len(accts) >= 2 and len(named) == 1:
+        keep = accts[named[0]]
+        rest = [e for e in entries if e.account != named[0]]
+        for i, e in enumerate(keep):
+            e.idx = i
+        return keep, named[0], rest
     if len(accts) < 3:
         return entries, None, []
     # the party account: has both debits and credits, nets near the ledger total, matches party words

@@ -25,16 +25,20 @@ SYNONYMS: dict[str, list[str]] = {
               "entry type"],
     "ref": ["voucher number", "voucher no", "vch no", "document no", "doc no", "invoice no", "invoice number",
             "bill no", "reference", "ref no", "ref", "external doc no", "vendor invoice no", "inv no",
-            "description invoice"],
-    "ref2": ["document no", "ap voucher no", "entry no", "voucher no", "transaction id", "utr", "cheque no"],
-    "narration": ["particulars", "narration", "description", "details", "remarks", "memo", "particular"],
+            "description invoice", "voucher", "vch", "document number", "doc number", "bill number",
+            "reference#", "ref#", "reference no", "invoice#", "bill#"],
+    "ref2": ["document no", "ap voucher no", "entry no", "voucher no", "transaction id", "utr", "cheque no",
+             "transaction#", "transaction no", "document number"],
+    "narration": ["particulars", "narration", "description", "details", "remarks", "memo", "particular", "text",
+                  "item text", "line item text", "comment", "comments"],
     "account": ["account name", "account", "offset ledger", "ledger", "gl account", "contra account", "head"],
     "party": ["vendor name", "customer name", "party", "party name", "supplier"],
     "debit": ["debit", "dr", "debit amount", "total of dr", "withdrawal", "amount paid", "paid", "payment",
               "dr amount"],
     "credit": ["credit", "cr", "credit amount", "total of cr", "deposit", "amount payable", "payable",
                "amount paybale", "cr amount"],
-    "amount": ["amount", "value", "invoice amount", "bill amount", "amt"],
+    "amount": ["amount", "value", "invoice amount", "bill amount", "amt", "amount in lc", "amount in local currency",
+               "amount (inr)", "amount inr", "amount in inr"],
     "drcr": ["dr/cr", "dr cr", "debit/credit", "d/c", "sign"],
     "tds": ["tds", "tds amount", "tds deducted", "withholding", "tds amt"],
     "balance": ["balance", "running balance", "closing balance", "bal", "net balance"],
@@ -53,7 +57,7 @@ ALL_ROLES = list(SYNONYMS)
 
 CONTROL_RE = re.compile(r"^\s*(grand\s+)?(total|opening balance|closing balance|balance to pay|reckoning|page no"
                         r"|carried (forward|over)|brought (forward|over)|c/f|b/f|c/o|b/o|total paid|sub\s*total"
-                        r"|net balance)", re.I)
+                        r"|net balance|balance\s+(carry\s*forward|carried\s+forward|brought\s+forward|b/f|c/f))", re.I)
 
 
 def _norm(s: str) -> str:
@@ -375,6 +379,12 @@ def _infer_unlabelled(sheet: Sheet, t: Table, profs: dict[int, ColProfile], help
 
 def _decide_layout(t: Table) -> None:
     r = t.roles
+    if "amount" in r and ("debit" in r) != ("credit" in r) and "drcr" not in r:
+        # "Bill Amount" beside "Paid" (or "Invoice Amount" beside "Received"): the amount column is the other side
+        other = "credit" if "debit" in r else "debit"
+        r[other] = r.pop("amount")
+        t.notes.append(f"'{t.labels.get(r[other], '')}' read as the {other} side, opposite "
+                       f"'{t.labels.get(r['debit' if other == 'credit' else 'credit'], '')}'.")
     if "debit" in r and "credit" in r:
         t.layout = "drcr"
     elif "amount" in r and "drcr" in r:

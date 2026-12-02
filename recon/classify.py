@@ -13,14 +13,27 @@ INVOICE, PAYMENT, TDS, CN, DN, JOURNAL, REFUND, OPENING, UNKNOWN = (
     "invoice", "payment", "tds", "credit_note", "debit_note", "journal", "refund", "opening", "unknown")
 
 VTYPE_MAP = [
+    # SAP document type codes: RE/KR vendor invoice, KZ vendor payment, KG vendor credit memo (a debit in the
+    # vendor account, like the customer's debit note), DR/RV customer invoice, DZ customer payment, DG customer
+    # credit memo, SA/AB G/L and clearing documents
+    (re.compile(r"^\s*(re|kr|rn|dr|rv)\s*$", re.I), INVOICE),
+    (re.compile(r"^\s*(kz|zp|dz)\s*$", re.I), PAYMENT),
+    (re.compile(r"^\s*kg\s*$", re.I), DN),
+    (re.compile(r"^\s*dg\s*$", re.I), CN),
+    (re.compile(r"^\s*(sa|ab)\s*$", re.I), JOURNAL),
     (re.compile(r"credit\s*(note|memo)|^cn$", re.I), CN),
     (re.compile(r"debit\s*(note|memo)|^dn$", re.I), DN),
+    # "Bill Payment" (Zoho), "Vendor Payment", "Payment Received" are payments, whatever word comes first
+    (re.compile(r"bill\s*payment|payments?\s*(made|received)|(vendor|customer)\s*payment|invoice\s*payment", re.I),
+     PAYMENT),
+    (re.compile(r"vendor\s*credits?|supplier\s*credit", re.I), DN),
     (re.compile(r"sales|invoice|purchase|^bill|standard|tax inv", re.I), INVOICE),
     (re.compile(r"receipt|payment|bank|contra", re.I), PAYMENT),
     (re.compile(r"journal|^jv$|adjust", re.I), JOURNAL),
 ]
 KEYWORDS = [
-    (re.compile(r"\btds\b|194[a-z]?|26as|-tds-|tds receivable|withholding", re.I), TDS, 4),
+    # section 194 (194J, u/s 194C), not those digits inside a UTR or account number
+    (re.compile(r"\btds\b|(?<!\d)194[a-z]{0,2}(?![\dA-Za-z])|26as|-tds-|tds receivable|withholding", re.I), TDS, 4),
     (re.compile(r"^\s*(cr|cn|crn)[-/]\d", re.I), CN, 3),
     (re.compile(r"\brfnd_|refund", re.I), REFUND, 3),
     (re.compile(r"opening balance|\bb/f\b", re.I), OPENING, 3),
@@ -29,6 +42,7 @@ KEYWORDS = [
     (re.compile(r"\b(neft|rtgs|imps|utr|chq|cheque|upi)\b|kkbk|hdfc|icici|sbi\b|axis|kotak|bank|e-receipt|razorpay",
                 re.I), PAYMENT, 2),
     (re.compile(r"provision|round\s*off|igst input|input reversal|finance cost", re.I), JOURNAL, 2),
+    (re.compile(r"\b(bill\s*no|invoice|inv\.?\s*no|tax\s*invoice|new\s+ref)\b", re.I), INVOICE, 2),
 ]
 ACCOUNT_MAP = [
     (re.compile(r"tds", re.I), TDS),
@@ -55,7 +69,7 @@ def norm_key(s: str) -> str:
     return "-".join(p.lstrip("0") or "0" if p.isdigit() else p for p in parts)
 
 
-BILL_REF_RE = re.compile(r"\b(New|Agst|Advance)\s+Ref\.?\s*[:\-]?\s*([A-Za-z0-9][A-Za-z0-9/_.\-]*)", re.I)
+BILL_REF_RE = re.compile(r"\b((?:New|Agst|Advance)\s+Ref|Bill\s*(?:No|Number|#)|Inv(?:oice)?\.?\s*(?:No|Number|#)|Ref(?:erence)?\s*(?:No|#)|Against(?:\s+(?:inv(?:oice)?|bill))?|Agst)\.?\s*[:#\-]?\s*([A-Za-z0-9][A-Za-z0-9/_.\-]*)", re.I)
 
 
 def invoice_key_in(s: str) -> str:
@@ -142,7 +156,9 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
         for e in entries:
             if invoice_key_in(e.ref):
                 side_votes["dr" if e.dr >= e.cr else "cr"] += 1
-    inv_side = side_votes.most_common(1)[0][0] if side_votes else "dr"
+    # nothing to go on: Walkover's own invoices are debits in its books, credits (payables) in a customer's
+    inv_side = side_votes.most_common(1)[0][0] if side_votes else \
+        ("cr" if entries and entries[0].side == "C" else "dr")
     top = side_votes.most_common(2)
     if account_hint and (len(top) < 2 or top[0][1] <= 1.2 * top[1][1]):
         if PAYABLE_RE.search(account_hint):
@@ -202,6 +218,12 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
                 if k:
                     e.inv_key = k
                     break
+        if not e.inv_key and e.kind == INVOICE:
+            # a bill booked under the customer's own voucher number, ours only in the narration
+            # ("Walkover inv 250405-11"): one invoice number of our form there is that invoice's number
+            found = {invoice_key_in(m.group(0)) for m in DATE_KEY_RE.finditer(e.narration or "")} - {""}
+            if len(found) == 1:
+                e.inv_key = found.pop()
         keys = [e.inv_key, norm_key(e.ref), norm_key(e.ref2)]      # in order of preference
         e.keys = [k for k in dict.fromkeys(keys) if k and len(k) >= 4]
         e.utrs = utrs_in(e.narration, e.ref, e.ref2, e.account)
