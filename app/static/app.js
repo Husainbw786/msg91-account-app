@@ -326,9 +326,10 @@ function provenPanel(p, title, filename) {
 // ---------- step 2: results
 function resultsView(run) {
   const R = run.result, B = R.bridge, cp = esc(run.counterparty);
-  const ok = Math.abs(B.residual) < 0.005;
+  // two ledgers with nothing in common always "close" (every entry is an open item): never call that reconciled
+  const ok = Math.abs(B.residual) < 0.005 && !R.mismatch;
   // Nothing unexplained: one message and the report, no breakdown.
-  if (ok) return `
+  if (ok) return `${swapBox(R)}
   <div class="tile ok" style="padding:28px;text-align:center">
     <div style="font-size:40px;line-height:1">✓</div>
     <div style="font-size:22px;font-weight:700;margin-top:8px">Reconciled</div>
@@ -340,7 +341,7 @@ function resultsView(run) {
   const tiers = Object.entries(R.tiers).sort();
   const tierOpts = tiers.map(([t]) => `<option ${VIEW.tier === t ? "selected" : ""}>${esc(t)}</option>`).join("");
   const buckets = [...new Set(R.unmatched.map(u => u.bucket))];
-  return `${warningsBox(R)}
+  return `${warningsBox(R)}${swapBox(R)}
   <div class="row" style="margin-bottom:12px"><button class="secondary" id="tocheck">Check columns again</button><div class="spacer"></div>
     <a class="btn" href="/api/runs/${esc(run.id)}/report.xlsx">Download Excel report</a></div>
   <div class="tiles">
@@ -374,6 +375,16 @@ function resultsView(run) {
     </div>
     <div id="tabbody">${tabBody(R, cp)}</div>
   </div>`;
+}
+
+// The two files had been uploaded in each other's places; the reconciliation used them the right way round.
+function swapBox(R) {
+  const S = R.swapped;
+  if (!S) return "";
+  return `<div class="info" style="margin:0 0 14px;text-align:left"><strong>The two files were in each other's places.</strong>
+    "${esc(S.walkover_file || "")}" is Walkover's ledger and "${esc(S.counterparty_file || "")}" is the counterparty's, so they were
+    reconciled that way round${S.reason ? ` (${esc(S.reason)})` : ""}. The result, the Excel report and step 1 now show each file
+    in its right place.</div>`;
 }
 
 // Warning signs that a balanced reconciliation may still rest on a wrong reading of a file (recon/health.py).

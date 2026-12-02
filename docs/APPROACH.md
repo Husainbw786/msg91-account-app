@@ -193,6 +193,25 @@ pattern from the two ledgers**:
 
 If no ratio repeats on 3 invoices, nothing is paired and the entries stay open as "not yet accounted".
 
+### 3.4b Files in each other's places, and files that do not belong together
+
+`recon/pipeline.py` (detect_swap), `recon/health.py` (mismatch), `app/jobs.py`
+
+- **Swapped upload.** Before matching, the app checks whose books each file is. Walkover's own books speak of
+  sales, receipts, the messaging wallet and debtors; a customer's books of purchases, bills, payments, expenses,
+  vendors and creditors (voucher types, narrations, account names). It also reconciles the two files the other
+  way round. The files are treated as swapped when the words say so on both files (and the pairing is not clearly
+  worse), or on one file with the pairing agreeing, or, when the words say nothing, when the other way round pairs
+  clearly more (half as many again and 3 more entries) and leaves at most half as much open. Never when the words
+  say the files are in their right places.
+  The web app then exchanges the two uploads in the run, reads both again in their real roles (a file read in the
+  wrong role can be typed wrongly) and reconciles them; the result shows a banner naming each file and the reason,
+  and step 1 and the Excel report show each file in its right place. The command line does the same.
+- **Ledgers that do not belong together** (different companies, a wrong file, or periods that do not overlap):
+  when fewer than 20% of the entries of both ledgers together pair with the other side (each side with at least 2
+  entries, one with at least 4), the green "Reconciled" box is not shown. A red "Check before relying on this
+  result" box says so instead; every entry would otherwise be an open item and the bridge would still close.
+
 ### 3.5 Step 5: The bridge (`recon/bridge.py`)
 
 Every difference goes into one named line. By construction:
@@ -356,7 +375,7 @@ Embarko holds no data, only a cache that can be rebuilt.
 
 ## 8. Tests
 
-Run: `.venv/bin/python -m pytest -q` (about 350 tests, 30 seconds). All data is synthetic; real customer files are
+Run: `.venv/bin/python -m pytest -q` (about 570 tests, 1 minute). All data is synthetic; real customer files are
 never committed (keep them in `private-samples/`, which git ignores).
 
 - **Format matrix** (`tests/test_format_matrix.py`): 8 business scenarios with a worked answer
@@ -367,6 +386,9 @@ never committed (keep them in `private-samples/`, which git ignores).
   Walkover's own export). Each runs with the rule-based reader and with an oracle AI. A run passes only if both
   ledgers are read, balances match, every pair is paired, every bridge category holds the right amount, nothing
   is unexplained and no false warning is raised. `python tests/format_matrix.py` prints the matrix.
+- **Swapped uploads and different companies**: every scenario in every customer format is also uploaded with the
+  two files in each other's places and must give exactly the right answer; Walkover's ledger of one customer
+  against another customer's ledger must be flagged; correct uploads must never be swapped or flagged.
 - **Imperfect AI**: the AI answer is spoiled (invoice number dropped or misplaced, Debit/Credit swapped, header
   off by one, no balance, narration as the number, wrong sheet); the result must still be right.
 - **Payment check matrix** (`tests/paycheck_matrix.py`): invoice registers with different header wordings and
