@@ -1,7 +1,8 @@
 """Login ID + password sign-in.
 
 - Passwords are stored as PBKDF2-SHA256 hashes (600,000 iterations, per-user salt; standard library only).
-- 5 wrong passwords lock the account for 15 minutes.
+- Wrong passwords never lock an account: attempts are unlimited (a decision of the app's owner). Each guess still
+  costs one PBKDF2 hash, so use a long password.
 - The first admin is created from ADMIN_USERNAME / ADMIN_PASSWORD when no user exists yet.
 - Admins add users, reset passwords and deactivate accounts from the Users page.
 
@@ -24,8 +25,6 @@ from fastapi import HTTPException, Request
 from .store import get_store
 
 AUTH_DISABLED = os.environ.get("AUTH_DISABLED") == "1"
-MAX_FAILED = 5
-LOCK_MINUTES = 15
 MIN_PASSWORD = 10
 ITERATIONS = int(os.environ.get("PBKDF2_ITERATIONS", "600000"))
 
@@ -123,15 +122,7 @@ def login(request: Request, username: str, password: str) -> dict:
     if not u or not u.get("active"):
         verify_password(password, _DUMMY)
         raise HTTPException(401, "Wrong login ID or password.")
-    locked = _parse(u.get("locked_until"))
-    if locked and locked > _now():
-        raise HTTPException(429, "Too many wrong attempts. Try again in a few minutes.")
     if not verify_password(password, u["password_hash"]):
-        u["failed_attempts"] = (u.get("failed_attempts") or 0) + 1
-        if u["failed_attempts"] >= MAX_FAILED:
-            u["locked_until"] = _iso(_now() + dt.timedelta(minutes=LOCK_MINUTES))
-            u["failed_attempts"] = 0
-        save_user(u)
         raise HTTPException(401, "Wrong login ID or password.")
     u.update(failed_attempts=0, locked_until=None, last_login=_iso(_now()))
     save_user(u)

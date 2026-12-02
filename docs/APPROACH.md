@@ -315,8 +315,9 @@ Embarko holds no data, only a cache that can be rebuilt.
 
 ## 6. Security
 
-- Sign-in with login ID and password. Passwords are PBKDF2-SHA256 with 600,000 iterations; five wrong attempts
-  lock an account for 15 minutes; a reset or deactivation signs the user out everywhere.
+- Sign-in with login ID and password. Passwords are PBKDF2-SHA256 with 600,000 iterations; wrong passwords
+  never lock an account (attempts are unlimited, by the owner's decision; each guess still costs one PBKDF2 hash, so
+  passwords should be long); a reset or deactivation signs the user out everywhere.
 - Administrators add users; the first administrator comes from settings.
 - Secrets (database key, AI keys, session key) live only in the server settings, never in the code or browser.
 - Page images for the PDF vision reader are published at random links that expire in 15 minutes.

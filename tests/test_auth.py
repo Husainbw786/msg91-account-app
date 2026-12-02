@@ -1,4 +1,4 @@
-"""Login ID + password sign-in, admin user management, lockout."""
+"""Login ID + password sign-in, admin user management."""
 import importlib
 import sys
 
@@ -45,10 +45,10 @@ def test_admin_flow_and_users(client):
     assert login(other, "priya", temp).status_code == 401
 
 
-def test_lockout_after_five_wrong_passwords(client):
-    for _ in range(5):
+def test_wrong_passwords_never_lock_the_account(client):
+    for _ in range(12):
         assert login(client, "admin", "nope-Wrong1").status_code == 401
-    assert login(client, "admin", "Bootstrap-Pass1").status_code == 429
+    assert login(client, "admin", "Bootstrap-Pass1").status_code == 200       # still signs in: no lockout
 
 
 def test_admin_cannot_deactivate_self(client):

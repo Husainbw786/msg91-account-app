@@ -25,7 +25,7 @@ A sheet can be picked with `file.xlsx#SheetName`. Without it, the engine picks t
 AUTH_DISABLED=1 .venv/bin/uvicorn app.main:app --port 8765          # local, sign-in switched off
 ```
 
-Sign-in is by login ID and password. The first administrator comes from `ADMIN_USERNAME` / `ADMIN_PASSWORD` (used only while no user exists); administrators add users on the Users page, which shows a temporary password once; users must replace it at first sign-in. Passwords are PBKDF2-SHA256 (600,000 iterations); five wrong passwords lock an account for 15 minutes; deactivating a user or resetting a password signs them out everywhere.
+Sign-in is by login ID and password. The first administrator comes from `ADMIN_USERNAME` / `ADMIN_PASSWORD` (used only while no user exists); administrators add users on the Users page, which shows a temporary password once; users must replace it at first sign-in. Passwords are PBKDF2-SHA256 (600,000 iterations); wrong passwords never lock an account (attempts are unlimited); deactivating a user or resetting a password signs them out everywhere.
 
 Ledgers come in as Excel/CSV uploads or Google Sheets links (the sheet must be shared "Anyone with the link can view"; the whole workbook is fetched, so tab selection works). Any column layout is handled by the engine; layouts it cannot prove go to the AI layout assist.
 
@@ -61,7 +61,7 @@ Embarko runs `python main.py` (binds `0.0.0.0:$PORT`) with dependencies from `re
 | Module | Role |
 | --- | --- |
 | `app/main.py` | FastAPI routes: sign-in, users, runs, uploads / Google Sheets links, column mapping, reconcile, download, frontend |
-| `app/auth.py` | Login ID + password, lockout, admin bootstrap |
+| `app/auth.py` | Login ID + password, admin bootstrap |
 | `app/gsheets.py` | Google Sheets link → workbook (docs.google.com only) |
 | `app/store.py`, `app/runs.py` | Document store (DB Dash REST API or SQLite); runs and their files |
 | `app/jobs.py` | Background parse / reconcile |
