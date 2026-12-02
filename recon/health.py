@@ -13,9 +13,39 @@ from .match import Result
 MIN = 3
 
 
+MISMATCH_SHARE = 0.2      # under this share of entries paired on BOTH sides, the ledgers do not belong together
+MISMATCH_MIN = 4          # ...when each side has at least this many entries
+
+
+def mismatch(res: Result) -> bool:
+    """The two ledgers have (almost) nothing in common: different companies, the wrong file, or different periods.
+    A real pair always shares most payments and invoices, even when many items are still open."""
+    from .pipeline import paired_counts
+    c = paired_counts(res)
+    if min(c["w_total"], c["c_total"]) < 2 or max(c["w_total"], c["c_total"]) < MISMATCH_MIN:
+        return False                     # too little on either side to judge
+    # over both ledgers together, so one coincidental pair in a tiny ledger does not hide it
+    return c["w_paired"] + c["c_paired"] < MISMATCH_SHARE * (c["w_total"] + c["c_total"])
+
+
 def warnings(res: Result) -> list[str]:
     W, C, o = res.W, res.C, res.orient
     out: list[str] = []
+
+    # 0. two ledgers that do not belong together: every entry would be "not yet accounted" and the bridge would
+    #    still close, so this must be said before anything else
+    if mismatch(res):
+        from .pipeline import paired_counts
+        c = paired_counts(res)
+        first = [d for d in (W.first_date, C.first_date) if d]
+        last = [d for d in (W.last_date, C.last_date) if d]
+        apart = first and last and (max(first) > min(last))
+        out.append(f"These two ledgers have almost nothing in common: {c['w_paired']} of {c['w_total']} entries in "
+                   f"Walkover's ledger and {c['c_paired']} of {c['c_total']} in the counterparty's pair with each "
+                   f"other. They are probably for different companies, or a wrong file was uploaded"
+                   + (", or they cover different periods (they do not overlap)" if apart else "")
+                   + ". Check both files before using this result.")
+        return out                       # the other checks would only repeat it
 
     # 1. Walkover's invoices without a number cannot be paired by number (tiers T1/T2)
     w_inv = [e for e in W.entries if e.kind == INVOICE]

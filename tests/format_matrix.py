@@ -110,34 +110,48 @@ def _find(entries, b, side):
     return None
 
 
-def run_one(s: Scenario, w_fmt: str, c_fmt: str, mode: str, folder: Path) -> Outcome:
+def run_one(s: Scenario, w_fmt: str, c_fmt: str, mode: str, folder: Path, swap_upload: bool = False) -> Outcome:
+    """swap_upload: the user puts the two files in each other's places; the app must notice and give the same answer."""
     from recon.health import warnings as health_warnings
     from recon.pipeline import reconcile_ledgers
-    out = Outcome(s.name, w_fmt, c_fmt, mode)
+    out = Outcome(s.name, w_fmt, c_fmt, mode + ("-swapped" if swap_upload else ""))
     try:
         wp = FORMATS[w_fmt][0](s, "W", folder)
         cp = FORMATS[c_fmt][0](s, "C", folder)
-        W = _extract(wp, "W", s.customer, mode, w_fmt)
-        C = _extract(cp, "C", s.customer, mode, c_fmt)
+        if swap_upload:              # read each file in the slot it was (wrongly) uploaded to
+            W = _extract(cp, "W", s.customer, mode, c_fmt)
+            C = _extract(wp, "C", s.customer, mode, w_fmt)
+        else:
+            W = _extract(wp, "W", s.customer, mode, w_fmt)
+            C = _extract(cp, "C", s.customer, mode, c_fmt)
     except Exception as exc:
         out.fail("read", f"{type(exc).__name__}: {str(exc)[:160]}")
         out.info["trace"] = traceback.format_exc()[-800:]
         return out
     out.info["confidence"] = (W.confidence, C.confidence)
-    for name, led in (("Walkover", W), ("customer", C)):
+    for name, led in (("first slot", W), ("second slot", C)):
         if led.confidence == "red":
             out.fail("read", f"{name}'s ledger not proven ({'; '.join(c.name for c in led.checks if not c.ok) or 'nothing to check'})")
+    try:
+        from recon.pipeline import detect_swap
+        found = detect_swap(W, C)
+        if found:                    # as the app does: read both files again in their right places
+            W = _extract(wp if swap_upload else cp, "W", s.customer, mode, w_fmt if swap_upload else c_fmt)
+            C = _extract(cp if swap_upload else wp, "C", s.customer, mode, c_fmt if swap_upload else w_fmt)
+        res_out = reconcile_ledgers(W, C, s.customer, check_swap=False, swapped_already=found)
+    except Exception as exc:
+        out.fail("reconcile", f"{type(exc).__name__}: {str(exc)[:160]}")
+        return out
+    if res_out.swapped != swap_upload:
+        out.fail("swap", "files were swapped although uploaded correctly" if res_out.swapped
+                 else "the swapped upload was not noticed")
+    W, C = res_out.W, res_out.C                      # the roles the app settled on
     # balances
     for name, led, op, cl in (("Walkover", W, s.w_opening, s.w_closing()), ("customer", C, s.c_opening, s.c_closing())):
         if abs(led.closing - cl) > TOL:
             out.fail("balances", f"{name} closing {led.closing / 100:,.2f}, truth {cl / 100:,.2f}")
         elif abs((led.opening or 0) - op) > TOL:
             out.fail("balances", f"{name} opening {(led.opening or 0) / 100:,.2f}, truth {op / 100:,.2f}")
-    try:
-        res_out = reconcile_ledgers(W, C, s.customer)
-    except Exception as exc:
-        out.fail("reconcile", f"{type(exc).__name__}: {str(exc)[:160]}")
-        return out
     res, br = res_out.res, res_out.bridge
     # pairs
     match_of = {}
@@ -172,6 +186,19 @@ def run_one(s: Scenario, w_fmt: str, c_fmt: str, mode: str, folder: Path) -> Out
         out.fail("warnings", w[0][:140])
     out.info["tiers"] = sorted({m.tier.split()[0] for m in res.matches})
     return out
+
+
+def run_mismatch(s_w: Scenario, s_c: Scenario, w_fmt: str, c_fmt: str, folder: Path) -> tuple[bool, str]:
+    """Walkover's ledger for one customer against another customer's ledger: the app must say they do not belong
+    together, and must not 'fix' it by swapping them."""
+    from recon.health import mismatch, warnings as health_warnings
+    from recon.pipeline import reconcile_ledgers
+    os.environ["EXTRACTION"] = "rules"
+    W = _extract(FORMATS[w_fmt][0](s_w, "W", folder), "W", s_w.customer, "rules", w_fmt)
+    C = _extract(FORMATS[c_fmt][0](s_c, "C", folder), "C", s_w.customer, "rules", c_fmt)
+    out = reconcile_ledgers(W, C, s_w.customer)
+    flagged = mismatch(out.res) and any("nothing in common" in w for w in health_warnings(out.res))
+    return flagged and not out.swapped, f"mismatch={mismatch(out.res)} swapped={out.swapped}"
 
 
 def matrix(modes=("rules", "ai")) -> list[Outcome]:
