@@ -75,6 +75,9 @@ def main(argv=None) -> int:
     if store:
         store.save()
     W, C, res, br, tds = out.W, out.C, out.res, out.bridge, out.tds
+    if out.swapped:
+        print(f"\nNOTE: the two files were given in each other's places; reconciled the other way round "
+              f"({out.swap_detail.get('reason')}).")
     _print_ledger(W, "Walkover")
     _print_ledger(C, a.name)
     print(f"\nMatches: " + ", ".join(f"{t} {n}" for t, n in Counter(m.tier for m in res.matches).most_common())

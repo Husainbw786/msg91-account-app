@@ -9,6 +9,7 @@ Used by both the command line and the web app.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -33,6 +34,8 @@ class Outcome:
     bridge: Bridge
     tds: TdsReport
     ai: AIStats = field(default_factory=AIStats)
+    swapped: bool = False          # the two files had been uploaded in each other's places; reconciled swapped
+    swap_detail: dict = field(default_factory=dict)
 
 
 class ExtractionUnavailable(RuntimeError):
@@ -115,17 +118,117 @@ def _vision_ledger(path: str, side: str, ai, stats: AIStats) -> Optional[Ledger]
     return led
 
 
+def paired_counts(res) -> dict:
+    """How many entries on each side ended up paired with the other side (openings and zero lines not counted)."""
+    from .classify import OPENING
+    paired_w = {e.idx for m in res.matches for e in m.w}
+    paired_c = {e.idx for m in res.matches for e in m.c}
+    real = lambda es: [e for e in es if e.kind != OPENING and (e.dr or e.cr)]
+    ws, cs = real(res.W.entries), real(res.C.entries)
+    return {"w_paired": sum(e.idx in paired_w for e in ws), "w_total": len(ws),
+            "c_paired": sum(e.idx in paired_c for e in cs), "c_total": len(cs)}
+
+
+def swap_sides(walkover_file: Ledger, counterparty_file: Ledger) -> tuple[Ledger, Ledger]:
+    """Copies of two ledgers with their roles set: the first becomes Walkover's, the second the counterparty's."""
+    import copy
+    W, C = copy.deepcopy(walkover_file), copy.deepcopy(counterparty_file)
+    for led, side in ((W, "W"), (C, "C")):
+        led.side = side
+        for e in led.entries:
+            e.side = side
+    return W, C
+
+
+# Whose books is a ledger? Walkover's own books speak of sales, receipts, the messaging wallet and debtors; the
+# customer's books of purchases, bills, payments, expenses, vendors and creditors. Every export carries some of these
+# words in its voucher types, narrations or account names.
+_SALES_WORDS = re.compile(r"\bsales?\b|\breceipts?\b|\breceived\b|debtors?\b|\bcustomer\b|revenue|income|wallet|output",
+                          re.I)
+_PURCHASE_WORDS = re.compile(r"purchase|\bbills?\b|payable|creditors?\b|vendor|supplier|expense|\bpaid\b|\bpayments?\b"
+                             r"|voucher \(ar/ap\)|\binput\b", re.I)
+
+
+def whose_books(led: Ledger) -> Optional[float]:
+    """+1 = reads like Walkover's own books, -1 = like the customer's; None when the words say too little."""
+    sales = purchase = 0
+    for e in led.entries:
+        text = " ".join([e.vtype or "", e.narration or "", e.account or ""])
+        sales += bool(_SALES_WORDS.search(text))
+        purchase += bool(_PURCHASE_WORDS.search(text))
+    if sales + purchase < 3:
+        return None
+    return (sales - purchase) / (sales + purchase)
+
+
+def detect_swap(W: Ledger, C: Ledger) -> Optional[dict]:
+    """Were the two files uploaded in each other's places? Two signs, both pure maths:
+      words    the file in Walkover's place reads like a customer's books (purchases, bills, payments) and the other
+               like Walkover's (sales, receipts) - see whose_books;
+      pairing  reconciled the other way round, clearly more entries pair (half as many again and 3 more) and at most
+               half as much is left open.
+    Swapped when the words say so on both files (and pairing does not clearly disagree), or on one file with
+    pairing agreeing, or - when the words say nothing - on pairing alone. Never when the words say the files are
+    in their right places. Returns None or the evidence."""
+    import copy
+    from .match import _open_amount
+    vw, vc = whose_books(W), whose_books(C)
+    clear = lambda v, sign: v is not None and v * sign >= 0.5
+    if clear(vw, +1) or clear(vc, -1):
+        return None                                    # at least one file is plainly in its right place
+    a = reconcile(copy.deepcopy(W), copy.deepcopy(C))
+    ca = paired_counts(a)
+    words_both = clear(vw, -1) and clear(vc, +1)
+    words_one = clear(vw, -1) or clear(vc, +1)
+    share = min(ca["w_paired"] / max(ca["w_total"], 1), ca["c_paired"] / max(ca["c_total"], 1))
+    if not words_one and share >= 0.6:
+        return None
+    W2, C2 = swap_sides(C, W)
+    b = reconcile(W2, C2)
+    cb = paired_counts(b)
+    pa, pb = ca["w_paired"] + ca["c_paired"], cb["w_paired"] + cb["c_paired"]
+    oa, ob = _open_amount(a), _open_amount(b)
+    pairs_better = pb >= max(1.5 * pa, pa + 3) and ob <= oa // 2
+    pairs_not_worse = pb >= 0.8 * pa and ob <= oa * 1.25 + 100
+    if (words_both and pairs_not_worse) or (words_one and pb >= pa and ob <= oa + 100) or pairs_better:
+        why = []
+        if words_one:
+            why.append("the file in Walkover's place reads like the customer's books (purchases, bills, payments) "
+                       "and the other like Walkover's (sales, receipts)" if words_both else
+                       "the wording of the files (sales and receipts against purchases and payments) shows whose "
+                       "books each one is")
+        if pb > pa:
+            why.append(f"{pb} entries pair this way round against {pa} as uploaded")
+        return {"paired_as_uploaded": pa, "paired_swapped": pb, "open_as_uploaded": oa, "open_swapped": ob,
+                "words": {"walkover_slot": vw, "counterparty_slot": vc}, "reason": "; ".join(why)}
+    return None
+
+
 def reconcile_ledgers(W: Ledger, C: Ledger, counterparty: str, store: Optional[ProfileStore] = None,
-                      stats: Optional[AIStats] = None) -> Outcome:
-    """Pure maths: no AI is called in this function or anything it calls."""
+                      stats: Optional[AIStats] = None, check_swap: bool = True,
+                      swapped_already: Optional[dict] = None) -> Outcome:
+    """Pure maths: no AI is called in this function or anything it calls. W and C are the files as uploaded; if they
+    were uploaded in each other's places (detect_swap), they are reconciled the right way round and the Outcome says
+    so (swapped, swap_detail; its W and C are then the corrected roles). Callers that can read the files again in
+    their right roles do so (more exact: a file read in the wrong role may be typed wrongly) and pass the evidence as
+    swapped_already."""
+    swapped, detail = bool(swapped_already), dict(swapped_already or {})
+    if check_swap and not swapped:
+        found = detect_swap(W, C)
+        if found:
+            W, C = swap_sides(C, W)
+            swapped, detail = True, found
     res = reconcile(W, C)
+    if swapped:
+        res.notes.insert(0, f"The two files had been uploaded in each other's places, so they were reconciled the "
+                            f"other way round: {detail.get('reason') or 'they pair better that way'}.")
     br = build_bridge(res)
     tds = analyse_tds(res)
     if store is not None:
         store.put_counterparty(counterparty, orient=res.orient, tds_basis=res.c_amount_basis, tds_rate=tds.rate,
                                tds_divisor=tds.divisor, party_account=C.party_account,
                                invoice_side=(C.meta or {}).get("invoice_side"))
-    return Outcome(W, C, res, br, tds, stats or AIStats())
+    return Outcome(W, C, res, br, tds, stats or AIStats(), swapped, detail)
 
 
 def run(w_path, c_path, counterparty: str, store: Optional[ProfileStore] = None, ai=None,
@@ -133,4 +236,8 @@ def run(w_path, c_path, counterparty: str, store: Optional[ProfileStore] = None,
     stats = getattr(ai, "stats", None) or AIStats()
     W = extract(w_path, "W", counterparty, store, ai, stats, w_sheet, w_overrides)
     C = extract(c_path, "C", counterparty, store, ai, stats, c_sheet, c_overrides)
-    return reconcile_ledgers(W, C, counterparty, store, stats)
+    found = detect_swap(W, C)
+    if found:                                   # given in each other's places: read both again in their real roles
+        W = extract(c_path, "W", counterparty, store, ai, stats, c_sheet, c_overrides)
+        C = extract(w_path, "C", counterparty, store, ai, stats, w_sheet, w_overrides)
+    return reconcile_ledgers(W, C, counterparty, store, stats, check_swap=False, swapped_already=found)

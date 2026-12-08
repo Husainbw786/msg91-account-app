@@ -68,3 +68,32 @@ def test_payment_check_ledger(fmt, tmp_path):
     chk = paycheck.analyse(FORMATS[fmt][0](P.as_scenario(invs), "W", tmp_path))
     assert chk.mapped_by == "ledger" and chk.confidence == "green"
     assert P.check(chk.rows, invs) == []
+
+
+# ---------------------------------------------------------------------------------------------- uploaded swapped
+SWAPPED = [(make, c_fmt, W_FORMATS[(si + ci) % len(W_FORMATS)])
+           for si, make in enumerate(SCENARIOS) for ci, c_fmt in enumerate(C_FORMATS)]
+
+
+@pytest.mark.parametrize("make,c_fmt,w_fmt", SWAPPED, ids=[f"{mk.__name__[2:]}-{c}" for mk, c, _ in SWAPPED])
+def test_files_uploaded_in_each_others_places_are_put_right(make, c_fmt, w_fmt, tmp_path):
+    out = M.run_one(make(), w_fmt, c_fmt, "rules", tmp_path, swap_upload=True)
+    assert out.ok, " | ".join(out.problems)
+
+
+# ---------------------------------------------------------------------------------------------- different companies
+_OTHER = {"standard": "volume", "tds10": "standard", "own_numbers": "part_payments", "opening_diff": "tds10",
+          "part_payments": "own_numbers", "cancel_rebill": "volume", "volume": "standard", "no_refs": "tds10",
+          "tds_own_entry": "standard"}
+MISMATCHED = []
+for _i, _mk in enumerate(SCENARIOS):
+    _other = next(m for m in SCENARIOS if m().name == _OTHER[_mk().name])
+    for _cf in ("tally_xlsx", "tally_pdf", "zoho_csv", "sap_xlsx", "erp_subledger_xlsx", "manual_xlsx"):
+        MISMATCHED.append((_mk, _other, W_FORMATS[_i % len(W_FORMATS)], _cf))
+
+
+@pytest.mark.parametrize("make_w,make_c,w_fmt,c_fmt", MISMATCHED,
+                         ids=[f"{a.__name__[2:]}-vs-{b.__name__[2:]}-{c}" for a, b, _, c in MISMATCHED])
+def test_ledgers_of_different_companies_are_flagged(make_w, make_c, w_fmt, c_fmt, tmp_path):
+    ok, why = M.run_mismatch(make_w(), make_c(), w_fmt, c_fmt, tmp_path)
+    assert ok, why
