@@ -86,7 +86,11 @@ kept **only if it appears in that row's own text**, so nothing can be invented.
 - merges multi-line vouchers, skips total/opening/closing rows (labelled or not), keeps only the party account
   in GL dumps (`recon/rows.py`);
 - applies guards: an "invoice" on the payment side becomes a payment; a header repeated mid-table starts a new
-  table; tables run from their header to the next table or the sheet end.
+  table; tables run from their header to the next table or the sheet end;
+- **keeps the invoice number column**: if AI left the invoice / voucher number out (or mapped an internal entry
+  number instead), the column whose cells are document numbers (`250405-138`, `RCPT-250505-148`) is used. Without
+  it nothing can pair by number, and one invoice's lines cannot be joined. AI's own column answer is kept in the
+  run's log, so a wrong reading can be traced.
 
 Models (via viaSocket AI): Claude Sonnet 5.5 for structure, GPT-6 Luna for row types (cheaper, high volume).
 
@@ -114,6 +118,10 @@ column is the balance). Result:
 
 **What the user sees**: a proven ledger shows only its badge, period, entry count and opening/closing balance.
 Only a ledger that is not proven shows the column picker so someone can correct it before reconciling.
+
+**Opening balance**: an "Opening Balance" row is the ledger's opening, also when Tally prints it with the period's
+first date ("1-Apr-25 To Opening Balance") before any entry. Tally's "To" / "By" prefixes are ignored on such
+rows, and column totals that include the opening still prove the reading.
 
 **Memory** (`recon/profiles.py`): each table's layout is fingerprinted. When the same format is uploaded again,
 the saved column roles are reused, and still re-proven. What was learned about a counterparty (direction,
@@ -176,11 +184,33 @@ pattern from the two ledgers**:
 2. For every Walkover invoice and every counterparty invoice dated from 7 days before to 120 days after it,
    compute *counterparty amount ÷ Walkover amount*.
 3. Find the ratio that repeats. It must hold on **at least 3 different invoices** on each side. For example, every pair gives 0.983: the counterparty books our invoices 1.7% lower.
-4. Pair the invoices whose amounts fit that ratio within ₹2, nearest dates first, each invoice once.
+4. Pair the invoices whose amounts fit that ratio within ₹2, nearest dates first, each invoice once. The ratio is
+   the one the most pairs fit within ₹2 (not a median, which wrong pairs pull off; ₹2 on ₹23 lakh needs it exact).
+   If Walkover's lines carry no number, the unnumbered invoices left over are tried once more as one invoice per
+   day, since a small add-on raised the same day is booked by the counterparty in the same amount.
 5. Name the difference: if it equals a recognised TDS deduction (as in T2), it is labelled
    "TDS deducted by counterparty on invoice (…)"; otherwise "Counterparty books our invoices x% lower".
 
 If no ratio repeats on 3 invoices, nothing is paired and the entries stay open as "not yet accounted".
+
+### 3.4b Files in each other's places, and files that do not belong together
+
+`recon/pipeline.py` (detect_swap), `recon/health.py` (mismatch), `app/jobs.py`
+
+- **Swapped upload.** Before matching, the app checks whose books each file is. Walkover's own books speak of
+  sales, receipts, the messaging wallet and debtors; a customer's books of purchases, bills, payments, expenses,
+  vendors and creditors (voucher types, narrations, account names). It also reconciles the two files the other
+  way round. The files are treated as swapped when the words say so on both files (and the pairing is not clearly
+  worse), or on one file with the pairing agreeing, or, when the words say nothing, when the other way round pairs
+  clearly more (half as many again and 3 more entries) and leaves at most half as much open. Never when the words
+  say the files are in their right places.
+  The web app then exchanges the two uploads in the run, reads both again in their real roles (a file read in the
+  wrong role can be typed wrongly) and reconciles them; the result shows a banner naming each file and the reason,
+  and step 1 and the Excel report show each file in its right place. The command line does the same.
+- **Ledgers that do not belong together** (different companies, a wrong file, or periods that do not overlap):
+  when fewer than 20% of the entries of both ledgers together pair with the other side (each side with at least 2
+  entries, one with at least 4), the green "Reconciled" box is not shown. A red "Check before relying on this
+  result" box says so instead; every entry would otherwise be an open item and the bridge would still close.
 
 ### 3.5 Step 5: The bridge (`recon/bridge.py`)
 
@@ -212,6 +242,12 @@ problem, never to a silent reconciliation error.
 
 - **Unexplained difference = 0**: one green **"Reconciled"** box with the Excel download. If any entry is still
   not accounted by one side, it is listed inside the box under **"Open reconciling items"**; it is never hidden.
+  The other explained lines (opening balance difference with both openings, TDS, part-postings) are listed under
+  **"Other differences"**.
+- **Check before relying on this result** (`recon/health.py`): a bridge always closes, so a zero alone does not
+  prove the reading. A red box warns when Walkover's invoices were read without numbers, when the same invoices
+  are open on both sides (close dates, amounts a few percent apart), or when an opening balance sits among the
+  entries. The command line prints the same warnings.
 - **Otherwise**: closing balances, the bridge, TDS by year, and tabs for matched, unmatched and chains.
 
 **Where to find every difference** (`recon/details.py`): every bridge line carries the entries behind it, each
@@ -262,6 +298,14 @@ report, and both ledgers' normalised entries.
 
 Data rows run from the header down to the Total row (or five blank rows). Rows without an invoice amount are
 skipped.
+
+5. **Ledger files** (Tally, Zoho...: invoices and receipts on separate rows, no "payment received" column): when the
+   columns above cannot be read, the file is read with the two-party reader (`parser.py`, proven by its own
+   balances and totals). Lines with the same invoice number and date are one invoice. Each receipt, oldest first,
+   is applied to: an invoice it pays exactly (less 2% / 10% TDS, TDS rounded or exact, or in full) or exactly what
+   is left on a part-paid one; else several invoices it pays together (up to 4); else one invoice it pays up to 10%
+   short (a part payment); else the oldest open invoices. Credit notes reduce the invoice they name. TDS booked from
+   26AS, an opening credit and refunds are listed in the notes, not applied.
 
 ### 4.2 The check on each invoice (maths only)
 
@@ -331,8 +375,22 @@ Embarko holds no data, only a cache that can be rebuilt.
 
 ## 8. Tests
 
-`tests/` covers every matching tier with synthetic ledgers, the payment check (every outcome, the AI fallback,
-the Excel output), PDF reading, date handling, sign-in and the web API end to end.
+Run: `.venv/bin/python -m pytest -q` (about 570 tests, 1 minute). All data is synthetic; real customer files are
+never committed (keep them in `private-samples/`, which git ignores).
 
-Run: `.venv/bin/python -m pytest -q`. Some tests use real counterparty ledgers in `tests/samples/`. Those files
-are confidential customer data and are kept out of the public repository, so those tests need a local copy.
+- **Format matrix** (`tests/test_format_matrix.py`): 8 business scenarios with a worked answer
+  (`tests/scenario_truth.py`: net-of-TDS booking, 10% TDS journals, the customer's own numbering, opening
+  difference, part and combined payments, cancel and re-bill, a year of volume, no references) written in 13
+  customer formats and 3 Walkover formats (`tests/scenario_formats.py`: Tally Excel and PDF, Zoho, SAP, Busy,
+  US newest-first, Dr/Cr suffix, brackets, multi-sheet, page breaks, hand-made sheet, GL dump, plain CSV;
+  Walkover's own export). Each runs with the rule-based reader and with an oracle AI. A run passes only if both
+  ledgers are read, balances match, every pair is paired, every bridge category holds the right amount, nothing
+  is unexplained and no false warning is raised. `python tests/format_matrix.py` prints the matrix.
+- **Swapped uploads and different companies**: every scenario in every customer format is also uploaded with the
+  two files in each other's places and must give exactly the right answer; Walkover's ledger of one customer
+  against another customer's ledger must be flagged; correct uploads must never be swapped or flagged.
+- **Imperfect AI**: the AI answer is spoiled (invoice number dropped or misplaced, Debit/Credit swapped, header
+  off by one, no balance, narration as the number, wrong sheet); the result must still be right.
+- **Payment check matrix** (`tests/paycheck_matrix.py`): invoice registers with different header wordings and
+  ledgers in 8 formats; every outcome (2%, 10%, full, part payments, combined, short, unpaid, credit note).
+- Unit tests for each tier, the payment check, sign-in and the reading regressions from real files.

@@ -6,6 +6,7 @@ from collections import Counter
 from recon.bridge import Bridge, _c_bucket, _w_bucket
 from recon.detect import ALL_ROLES
 from recon.details import bridge_details, line_summary
+from recon.health import mismatch as health_mismatch, warnings as health_warnings
 from recon.match import Result, vw
 from recon.parser import Ledger
 from recon.rows import Entry
@@ -98,7 +99,7 @@ def result_json(res: Result, br: Bridge, tds: TdsReport, c_name: str = "Counterp
         unmatched.append({"side": "C", "bucket": lab, "category": cat, **entry_json(e, vc(e))})
     unmatched.sort(key=lambda u: u["date"] or "")
     return {
-        "orient": o, "tds_basis": res.c_amount_basis, "notes": res.notes,
+        "orient": o, "tds_basis": res.c_amount_basis, "notes": res.notes, "warnings": health_warnings(res), "mismatch": health_mismatch(res),
         "bridge": {
             "w_closing": rs(br.w_closing), "c_closing": rs(br.c_closing_w), "derived": rs(br.derived),
             "residual": rs(br.residual), "w_printed": rs(br.w_closing_printed), "c_printed": rs(br.c_closing_printed_w),

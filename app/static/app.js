@@ -326,9 +326,10 @@ function provenPanel(p, title, filename) {
 // ---------- step 2: results
 function resultsView(run) {
   const R = run.result, B = R.bridge, cp = esc(run.counterparty);
-  const ok = Math.abs(B.residual) < 0.005;
+  // two ledgers with nothing in common always "close" (every entry is an open item): never call that reconciled
+  const ok = Math.abs(B.residual) < 0.005 && !R.mismatch;
   // Nothing unexplained: one message and the report, no breakdown.
-  if (ok) return `
+  if (ok) return `${swapBox(R)}
   <div class="tile ok" style="padding:28px;text-align:center">
     <div style="font-size:40px;line-height:1">✓</div>
     <div style="font-size:22px;font-weight:700;margin-top:8px">Reconciled</div>
@@ -336,11 +337,11 @@ function resultsView(run) {
       ? "Both ledgers are proven, and every" : "Every"} difference between the two ledgers is accounted for. Unexplained difference: ${money(0)}</div>
     ${openItems(B)}
     <div style="margin-top:18px"><a class="btn" href="/api/runs/${esc(run.id)}/report.xlsx">Download Excel report</a></div>
-  </div>`;
+  </div>${warningsBox(R)}`;
   const tiers = Object.entries(R.tiers).sort();
   const tierOpts = tiers.map(([t]) => `<option ${VIEW.tier === t ? "selected" : ""}>${esc(t)}</option>`).join("");
   const buckets = [...new Set(R.unmatched.map(u => u.bucket))];
-  return `
+  return `${warningsBox(R)}${swapBox(R)}
   <div class="row" style="margin-bottom:12px"><button class="secondary" id="tocheck">Check columns again</button><div class="spacer"></div>
     <a class="btn" href="/api/runs/${esc(run.id)}/report.xlsx">Download Excel report</a></div>
   <div class="tiles">
@@ -376,13 +377,38 @@ function resultsView(run) {
   </div>`;
 }
 
+// The two files had been uploaded in each other's places; the reconciliation used them the right way round.
+function swapBox(R) {
+  const S = R.swapped;
+  if (!S) return "";
+  return `<div class="info" style="margin:0 0 14px;text-align:left"><strong>The two files were in each other's places.</strong>
+    "${esc(S.walkover_file || "")}" is Walkover's ledger and "${esc(S.counterparty_file || "")}" is the counterparty's, so they were
+    reconciled that way round${S.reason ? ` (${esc(S.reason)})` : ""}. The result, the Excel report and step 1 now show each file
+    in its right place.</div>`;
+}
+
+// Warning signs that a balanced reconciliation may still rest on a wrong reading of a file (recon/health.py).
+function warningsBox(R) {
+  if (!R.warnings || !R.warnings.length) return "";
+  return `<div class="error" style="margin-top:14px;text-align:left"><strong>Check before relying on this result</strong>
+    <ul style="margin:6px 0 0 18px;padding:0">${R.warnings.map(w => `<li>${esc(w)}</li>`).join("")}</ul></div>`;
+}
+
 // Entries one side has not yet accounted: reconciled (explained), but still open, so never hidden.
 function openItems(B) {
-  const open = B.lines.filter(l => l.category === "not accounted" || l.category === "timing");
-  if (!open.length) return "";
-  return `<div class="info small" style="margin-top:14px;text-align:left"><strong>Open reconciling items</strong> (explained, still to be accounted):
-    <ul style="margin:6px 0 0 18px;padding:0">${open.map(l => `<li style="margin-bottom:6px">${esc(l.label)}: ${l.count} item${l.count === 1 ? "" : "s"}, ${money(l.amount)}
-      ${entryList(l.details, 10)}</li>`).join("")}</ul></div>`;
+  const isOpen = l => l.category === "not accounted" || l.category === "timing";
+  const nonZero = l => Math.abs(l.amount) >= 0.005;
+  const open = B.lines.filter(l => isOpen(l) && nonZero(l));
+  // Opening balance, TDS, part-postings, amount differences: explained, but the finance team still needs to see
+  // them (an opening balance difference is often a prior-year item to clear). Rounding stays in the report only.
+  const other = B.lines.filter(l => !isOpen(l) && nonZero(l) && l.category !== "rounding");
+  const list = ls => `<ul style="margin:6px 0 0 18px;padding:0">${ls.map(l => `<li style="margin-bottom:6px">${esc(l.label)}: ${l.count} item${l.count === 1 ? "" : "s"}, ${money(l.amount)}
+      ${entryList(l.details, 10)}</li>`).join("")}</ul>`;
+  const parts = [];
+  if (open.length) parts.push(`<strong>Open reconciling items</strong> (explained, still to be accounted):${list(open)}`);
+  if (other.length) parts.push(`<strong>Other differences</strong> (explained: opening balances, TDS and similar):${list(other)}`);
+  if (!parts.length) return "";
+  return `<div class="info small" style="margin-top:14px;text-align:left">${parts.join(`<div style="height:10px"></div>`)}</div>`;
 }
 
 // The entries behind a bridge line, each with where to find it: ledger, sheet and row, date, number, amount.
@@ -567,7 +593,7 @@ async function renderCheck(id) {
       <div style="font-size:22px;font-weight:700;margin-top:8px">All payments reconciled</div>
       <div class="small" style="margin-top:6px">${S.invoices} invoices · every payment matches its invoice less TDS. Remaining: ${money(0)}</div>
       ${noTdsNote(R)}
-      <div style="margin-top:18px">${dl}</div></div>`;
+      <div style="margin-top:18px">${dl}</div></div>${ledgerNotes(R)}`;
     $app.innerHTML = html; bindCheck(c); return;
   }
   const open = R.rows.filter(x => x.remaining !== 0);
@@ -576,6 +602,7 @@ async function renderCheck(id) {
       <div class="tile"><div class="k">Matched (2%: ${S.matched_2} · 10%: ${S.matched_10}${S.paid_full ? ` · no TDS: ${S.paid_full}` : ""})</div><div class="v">${S.invoices - S.open}</div></div>
       <div class="tile ${S.open ? "bad" : "ok"}"><div class="k">Remaining (${S.open} invoice${S.open === 1 ? "" : "s"})</div><div class="v">${money(S.remaining_total / 100)}</div></div>
     </div>`;
+  html += ledgerNotes(R);
   if (R.confidence !== "green") html += checkColumns(c);
   if (S.paid_full) html += `<div class="panel">${noTdsNote(R)}</div>`;
   if (open.length) html += `<div class="panel"><div class="row"><h2 style="margin:0">Invoices with an amount remaining</h2><div class="spacer"></div>${dl}</div>
@@ -588,6 +615,13 @@ async function renderCheck(id) {
   else html += `<div class="panel row">${dl}</div>`;
   $app.innerHTML = html;
   bindCheck(c);
+}
+
+// A ledger file (receipts on their own rows): say how the receipts were applied, and what was left aside.
+function ledgerNotes(R) {
+  if (R.mapped_by !== "ledger" || !R.notes.length) return "";
+  return `<div class="panel"><h2 style="margin:0 0 6px">How the receipts were applied</h2>
+    <ul class="small" style="margin:0 0 0 18px;padding:0">${R.notes.map(n => `<li>${esc(n)}</li>`).join("")}</ul></div>`;
 }
 
 function noTdsNote(R) {

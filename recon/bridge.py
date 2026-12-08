@@ -43,6 +43,8 @@ class Bridge:
 
 def _w_bucket(e: Entry, c_last) -> tuple[str, str]:
     late = c_last is not None and e.date is not None and e.date > c_last
+    if e.kind in (JOURNAL, DN, CN) and abs(e.dr - e.cr) <= 100:
+        return "Rounding / write-off (Rs 1 or less)", "rounding"     # e.g. a 0.30 balance written off
     if e.kind == OPENING:                            # "To Opening Balance" printed as a dated row
         return "Opening balance difference", "opening"
     if e.kind == TDS:
@@ -74,6 +76,8 @@ def _key_date(e: Entry):
 
 def _c_bucket(e: Entry, w_last, w_first=None) -> tuple[str, str]:
     late = w_last is not None and e.date is not None and e.date > w_last
+    if e.kind in (JOURNAL, DN, CN) and abs(e.dr - e.cr) <= 100:
+        return "Rounding / write-off (Rs 1 or less)", "rounding"     # e.g. a 0.30 balance written off
     if e.kind == OPENING:                            # "To Opening Balance" printed as a dated row
         return "Opening balance difference", "opening"
     kd = _key_date(e)

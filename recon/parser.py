@@ -232,16 +232,25 @@ def _filter_unsupported(sheet, t, entries, kept, ctl) -> bool:
 
 
 def sheet_names(path: str | Path) -> list[str]:
-    return [s.name for s in load(str(path).split("#", 1)[0])]
+    return [s.name for s in load(split_sheet(path)[0])]
+
+
+def split_sheet(path) -> tuple[str, Optional[str]]:
+    """'file.xlsx#Sheet1' -> ('file.xlsx', 'Sheet1'). A file whose own name holds '#' ('#Sub Ledger Detail#.xlsx')
+    is taken whole when it exists as written."""
+    p = str(path)
+    if "#" not in p or Path(p).exists():
+        return p, None
+    head, tail = p.rsplit("#", 1)
+    return (head, tail) if Path(head).exists() else (p, None)
 
 
 def parse_file(path: str | Path, side: str = "C", sheet: Optional[str] = None,
                store: Optional[ProfileStore] = None, role_overrides: Optional[dict] = None) -> Ledger:
     """Parse a ledger file. `path` may carry a sheet as 'file.xlsx#Sheet1'.
     With a ProfileStore, known formats reuse their saved column roles and new proven formats are saved."""
-    p = str(path)
-    if "#" in p and sheet is None:
-        p, sheet = p.split("#", 1)
+    p, named = split_sheet(path)
+    sheet = sheet if sheet is not None else named
     sheets = load(p)
     if sheet:
         pick = [s for s in sheets if s.name.lower() == sheet.lower()]
