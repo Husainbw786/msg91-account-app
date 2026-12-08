@@ -193,7 +193,7 @@ def _newest_first(entries) -> bool:
     ds = [e.date for e in entries if e.date]
     down = sum(1 for a, b in zip(ds, ds[1:]) if b < a)
     up = sum(1 for a, b in zip(ds, ds[1:]) if b > a)
-    return down >= 2 and down > 2 * up
+    return (down >= 2 and down > 2 * up) or (down >= 1 and up == 0)   # dates that only ever go down
 
 
 def _implied_opening(entries, ctl, rd) -> Optional[int]:

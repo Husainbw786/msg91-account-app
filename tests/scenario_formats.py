@@ -224,7 +224,8 @@ def sap_xlsx(s: Scenario, side: str, folder: Path) -> str:
     ws.append(["Vendor", "V-10482 Walkover Web Solutions Pvt Ltd"])
     ws.append([])
     ws.append(["Posting Date", "Document Number", "Document Type", "Reference", "Text", "Amount in LC", "Currency"])
-    code = {"Purchase": "RE", "Payment": "KZ", "Debit Note": "KG", "Journal": "SA"}
+    code = {"Purchase": "RE", "Payment": "KZ", "Debit Note": "KG", "Journal": "SA",     # vendor account (customer)
+            "Sales": "DR", "Receipt": "DZ", "Credit Note": "DG"}                         # customer account (Walkover)
     ob = opening(s, side)
     total = ob
     if ob:
@@ -381,7 +382,7 @@ def gl_dump_xlsx(s: Scenario, side: str, folder: Path) -> str:
     ws = wb.active
     ws.title = "GL"
     ws.append(["Account", "Date", "Voucher No", "Narration", "Debit", "Credit"])
-    me = "Walkover Web Solutions Pvt Ltd"
+    me = party(s, side)                      # the party account: Walkover in the customer's books, the customer in Walkover's
     rows = []
     ob = opening(s, side)
     if ob:
@@ -478,3 +479,183 @@ W_FORMATS = ["system_xlsx", "tally_xlsx", "simple_csv"]
 C_FORMATS = ["tally_xlsx", "tally_pdf", "zoho_csv", "sap_xlsx", "busy_flag_xlsx", "us_newest_csv", "suffix_xlsx",
              "brackets_csv", "multisheet_xlsx", "pagebreaks_xlsx", "manual_xlsx", "gl_dump_xlsx", "simple_csv",
              "erp_subledger_xlsx"]
+
+
+# ---------------------------------------------------------------------------------------------- more formats (Dec 2026)
+# Found by a stress test: each of these was refused, crashed or read wrongly before the fixes that came with them.
+def tally_two_row_header_xlsx(s, side, folder):
+    """Tally Excel export with a two-row header: 'Transactions' merged over Debit | Credit."""
+    wb = Workbook(); ws = wb.active; ws.title = "Ledger"
+    for line in (owner(s, side), party(s, side), "Ledger Account", "1-Apr-25 to 31-Mar-26", ""):
+        ws.append([line])
+    ws.append(["Date", "Particulars", "Vch Type", "Vch No.", "Transactions", None])
+    ws.merge_cells(start_row=ws.max_row, start_column=5, end_row=ws.max_row, end_column=6)
+    ws.append([None, None, None, None, "Debit", "Credit"])
+    rows, tail = _tally_rows(s, side)
+    for d, p, vt, no, dr, cr in rows + tail:
+        ws.append([d, p, vt or None, no or None, rs(dr) if dr else None, rs(cr) if cr else None])
+    p = folder / f"{side}_tally2.xlsx"; wb.save(p); return str(p)
+
+
+def sap_trailing_minus_csv(s, side, folder):
+    """SAP list output: credits written with a trailing minus '1,18,000.00-', dd.mm.yyyy dates."""
+    p = folder / f"{side}_sap_minus.csv"
+    code = {"Purchase": "RE", "Payment": "KZ", "Debit Note": "KG", "Journal": "SA", "Sales": "DR", "Receipt": "DZ",
+            "Credit Note": "DG"}
+    fmt = lambda v: f"{indian(abs(v))}{'-' if v < 0 else ''}"
+    with open(p, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Posting Date", "Document Number", "Document Type", "Reference", "Text", "Amount in LC"])
+        ob = opening(s, side)
+        if ob:
+            w.writerow([s.period[0].strftime("%d.%m.%Y"), "", "", "", "Balance carryforward", fmt(ob)])
+        for b in books(s, side):
+            w.writerow([b.date.strftime("%d.%m.%Y"), b.no, code.get(b.vtype, "SA"), b.ref, b.narration, fmt(b.dr - b.cr)])
+    return str(p)
+
+
+def _delim_csv(s, side, folder, name, delim, encoding="utf-8", serial_dates=False):
+    p = folder / f"{side}_{name}.csv"
+    bal = opening(s, side)
+    base = dt.date(1899, 12, 30)
+    with open(p, "w", newline="", encoding=encoding) as f:
+        w = csv.writer(f, delimiter=delim)
+        w.writerow(["Date", "Vch Type", "Voucher No", "Particulars", "Debit", "Credit", "Balance"])
+        if bal:
+            w.writerow(["", "", "", "Opening Balance", f"{bal / 100:.2f}" if bal > 0 else "", f"{-bal / 100:.2f}" if bal < 0 else "", drcr(bal)])
+        for b in books(s, side):
+            bal += b.dr - b.cr
+            d = str((b.date - base).days) if serial_dates else b.date.strftime("%d-%m-%Y")
+            w.writerow([d, b.vtype, b.no, narration(b), f"{b.dr / 100:.2f}" if b.dr else "", f"{b.cr / 100:.2f}" if b.cr else "", drcr(bal)])
+    return str(p)
+
+
+def semicolon_csv(s, side, folder): return _delim_csv(s, side, folder, "semicolon", ";")
+def tab_csv(s, side, folder): return _delim_csv(s, side, folder, "tab", "\t")
+def utf16_tab_csv(s, side, folder): return _delim_csv(s, side, folder, "utf16", "\t", "utf-16")
+def serial_dates_csv(s, side, folder): return _delim_csv(s, side, folder, "serial", ",", serial_dates=True)
+
+
+def rupee_symbol_csv(s, side, folder):
+    """Amounts with ₹ / Rs. prefixes, balance '₹ 51,500.00 Cr'."""
+    p = folder / f"{side}_rupee.csv"
+    bal = opening(s, side)
+    with open(p, "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["Date", "Voucher No", "Particulars", "Debit", "Credit", "Balance"])
+        for i, b in enumerate(books(s, side)):
+            bal += b.dr - b.cr
+            cur = "₹" if i % 2 else "Rs. "
+            w.writerow([b.date.strftime("%d/%m/%Y"), b.no, narration(b), f"{cur}{indian(b.dr)}" if b.dr else "",
+                        f"{cur}{indian(b.cr)}" if b.cr else "", f"₹ {indian(abs(bal))} {'Dr' if bal >= 0 else 'Cr'}"])
+    return str(p)
+
+
+def suffix_nospace_xlsx(s, side, folder):
+    """One amount column '118000.00CR' / 'DR' (upper case, no space), balance the same."""
+    wb = Workbook(); ws = wb.active; ws.title = "Stmt"
+    ws.append(["Txn Date", "Doc No", "Narration", "Amount", "Balance"])
+    bal = opening(s, side)
+    f2 = lambda v: f"{abs(v) / 100:.2f}{'DR' if v >= 0 else 'CR'}"
+    if bal:
+        ws.append([None, None, "Opening Balance", f2(bal), f2(bal)])
+    for b in books(s, side):
+        bal += b.dr - b.cr
+        ws.append([b.date, b.no or None, narration(b), f2(b.dr - b.cr), f2(bal)])
+    p = folder / f"{side}_suffix_nospace.xlsx"; wb.save(p); return str(p)
+
+
+def old_xls(s, side, folder):
+    """Old Excel (.xls, BIFF8) Tally-style export with real date cells."""
+    import xlwt
+    wb = xlwt.Workbook(); ws = wb.add_sheet("Ledger")
+    datefmt = xlwt.easyxf(num_format_str="DD-MMM-YY")
+    r = 0
+    for line in (owner(s, side), party(s, side), "Ledger Account", ""):
+        ws.write(r, 0, line); r += 1
+    for c, h in enumerate(["Date", "Particulars", "Vch Type", "Vch No.", "Debit", "Credit"]):
+        ws.write(r, c, h)
+    r += 1
+    rows, tail = _tally_rows(s, side)
+    for d, p, vt, no, dr, cr in rows + tail:
+        if d: ws.write(r, 0, dt.datetime(d.year, d.month, d.day), datefmt)
+        if p: ws.write(r, 1, p)
+        if vt: ws.write(r, 2, vt)
+        if no: ws.write(r, 3, no)
+        if dr: ws.write(r, 4, rs(dr))
+        if cr: ws.write(r, 5, rs(cr))
+        r += 1
+    path = folder / f"{side}_old.xls"; wb.save(str(path)); return str(path)
+
+
+def bordered_landscape_pdf(s, side, folder):
+    """A portal / ERP PDF: landscape, ruled grid, Date | Voucher No | Particulars | Debit | Credit | Balance (x Dr/Cr),
+    western digit grouping, repeated header on each page."""
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.pdfgen import canvas
+    p = folder / f"{side}_bordered.pdf"
+    c = canvas.Canvas(str(p), pagesize=landscape(A4)); W, H = landscape(A4)
+    xs = [30, 100, 220, 560, 650, 740, 812]          # column edges
+    heads = ["Date", "Voucher No", "Particulars", "Debit", "Credit", "Balance"]
+    bal = opening(s, side)
+    rows = [(None, "", "Opening Balance", "", "", f"{western(bal)} {'Dr' if bal >= 0 else 'Cr'}")] if bal else []
+    for b in books(s, side):
+        bal += b.dr - b.cr
+        rows.append((b.date, b.no, narration(b)[:60], western(b.dr) if b.dr else "", western(b.cr) if b.cr else "",
+                     f"{western(bal)} {'Dr' if bal >= 0 else 'Cr'}"))
+    y = 0
+    def head():
+        nonlocal y
+        c.setFont("Helvetica-Bold", 11); c.drawString(30, H - 35, f"Statement of account: {party(s, side)}")
+        c.setFont("Helvetica-Bold", 8); y = H - 60
+        for i, t in enumerate(heads):
+            c.drawString(xs[i] + 3, y, t)
+        c.line(xs[0], y - 4, xs[-1], y - 4); c.setFont("Helvetica", 8); y -= 16
+    head()
+    for d, no, part, dr, cr, b in rows:
+        if y < 40:
+            c.showPage(); head()
+        vals = [d.strftime("%d/%m/%Y") if d else "", no, part, dr, cr, b]
+        for i, t in enumerate(vals):
+            if not t: continue
+            if i >= 3: c.drawRightString(xs[i + 1] - 4, y, t)
+            else: c.drawString(xs[i] + 3, y, t)
+        c.line(xs[0], y - 4, xs[-1], y - 4)
+        for x in xs: c.line(x, y - 4, x, y + 10)
+        y -= 14
+    c.save(); return str(p)
+
+
+def scanned_pdf(s, side, folder):
+    """A scan: the Tally PDF rendered to an image and put back as an image-only PDF."""
+    import pdfplumber
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfgen import canvas
+    src = tally_pdf(s, side, folder)
+    img = folder / f"{side}_page.png"
+    with pdfplumber.open(src) as pdf:
+        pdf.pages[0].to_image(resolution=110).save(str(img))
+    p = folder / f"{side}_scanned.pdf"
+    c = canvas.Canvas(str(p), pagesize=A4); c.drawImage(str(img), 0, 0, *A4); c.save()
+    return str(p)
+
+
+NEW_FORMATS = {
+    "tally_2row_header_xlsx": (tally_two_row_header_xlsx, {"date": "Date", "narration": "Particulars", "vtype": "Vch Type", "ref": "Vch No.", "debit": "Debit", "credit": "Credit"}),
+    "sap_trailing_minus_csv": (sap_trailing_minus_csv, {"date": "Posting Date", "ref2": "Document Number", "vtype": "Document Type",
+                                                        "ref": "Reference", "narration": "Text", "amount": "Amount in LC"}),
+    "semicolon_csv": (semicolon_csv, FORMATS["simple_csv"][1]),
+    "tab_csv": (tab_csv, FORMATS["simple_csv"][1]),
+    "utf16_tab_csv": (utf16_tab_csv, FORMATS["simple_csv"][1]),
+    "serial_dates_csv": (serial_dates_csv, FORMATS["simple_csv"][1]),
+    "rupee_symbol_csv": (rupee_symbol_csv, {"date": "Date", "ref": "Voucher No", "narration": "Particulars", "debit": "Debit",
+                                            "credit": "Credit", "balance": "Balance"}),
+    "suffix_nospace_xlsx": (suffix_nospace_xlsx, {"date": "Txn Date", "ref": "Doc No", "narration": "Narration", "amount": "Amount",
+                                                  "balance": "Balance"}),
+    "old_xls": (old_xls, FORMATS["tally_xlsx"][1]),
+    "bordered_landscape_pdf": (bordered_landscape_pdf, {"date": "Date", "ref": "Voucher No", "narration": "Particulars",
+                                                        "debit": "Debit", "credit": "Credit", "balance": "Balance"}),
+}
+
+FORMATS.update(NEW_FORMATS)
+C_FORMATS += list(NEW_FORMATS)

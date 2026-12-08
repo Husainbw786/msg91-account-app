@@ -215,3 +215,33 @@ def test_no_warning_on_a_clean_reconciliation(tmp_path):
     w, c = build(tmp_path)
     out = reconcile_ledgers(extract(w, "W", "B"), extract(c, "C", "B"), "B")
     assert health_warnings(out.res) == []
+
+
+# ------------------------------------------------------------------------------------------------ 5. payment check
+def test_payment_check_pairs_exact_receipts_first(tmp_path):
+    """An early receipt pays Rs 380 more than the opening dues. Before the fix that 380 was pushed onto the next
+    invoice and every later receipt shifted. Each later receipt pays one invoice exactly less 2% TDS (one of them
+    a rupee short of the paise-exact figure), so each must be matched, and the excess stay on the opening."""
+    import datetime as dt
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Ledger"
+    ws.append(["Date", "Particulars", "Vch Type", "Voucher Number", "Debit", "Credit", "Balance"])
+    bal = 1721300
+    ws.append(["Opening Balance", None, None, None, "17,213.00 Dr.", None, None])
+    rows = [(dt.date(2025, 4, 4), "sales", "250404-113", 2241500, 0), (dt.date(2025, 4, 4), "receipt", "RCPT-1", 0, 1759300),
+            (dt.date(2025, 5, 2), "sales", "250502-125", 2880700, 0), (dt.date(2025, 5, 17), "receipt", "RCPT-2", 0, 2203500),
+            (dt.date(2025, 6, 3), "receipt", "RCPT-3", 0, 2831900), (dt.date(2026, 1, 7), "sales", "260107-211", 60151930, 0),
+            (dt.date(2026, 2, 5), "receipt", "RCPT-4", 0, 59132300)]
+    for d, vt, no, dr, cr in rows:
+        bal += dr - cr
+        ws.append([d, "Messaging Wallet" if vt == "sales" else "ICICI Bank", vt, no, dr / 100 or None, cr / 100 or None,
+                   f"{abs(bal) / 100:.2f} {'Dr.' if bal >= 0 else 'Cr.'}"])
+    p = tmp_path / "w.xlsx"
+    wb.save(p)
+    chk = paycheck.analyse(str(p))
+    by = {x.invoice_no: x for x in chk.rows}
+    assert chk.mapped_by == "ledger"
+    assert [by[k].status for k in ("250404-113", "250502-125", "260107-211")] == ["matched"] * 3
+    assert by["Opening balance"].status == "excess" and by["Opening balance"].remaining == -38000

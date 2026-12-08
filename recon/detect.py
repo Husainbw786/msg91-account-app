@@ -124,12 +124,25 @@ def _data_like(sheet: Sheet, r: int) -> bool:
     return any(c.kind == DATE for c in row) and any(c.kind == AMOUNT for c in row)
 
 
+def sub_header(sheet: Sheet, r: int) -> bool:
+    """Row r is the second row of a two-row header: labels only (no date or amount), naming amount columns
+    ("Debit | Credit" under a merged "Transactions" or "Amount")."""
+    if r >= sheet.nrows:
+        return False
+    row = [c for c in sheet.rows[r] if c.kind != EMPTY]
+    if not row or any(c.kind in (DATE, AMOUNT) for c in row):
+        return False
+    return any(c.text and name_score(c.text, ro) >= 0.85 for c in row for ro in AMOUNT_ROLES)
+
+
 def find_tables(sheet: Sheet) -> list[Table]:
     """Header rows followed by data rows. A sheet can contain several tables."""
     cand = []
     for r in range(sheet.nrows):
         s, texts = header_score(sheet, r)
         if s >= 4 and texts >= 3:
+            if sub_header(sheet, r + 1):
+                r += 1                  # two-row header: its second row is the header; the first gives labels
             # must be followed by data within 4 rows
             if any(_data_like(sheet, k) for k in range(r + 1, min(r + 6, sheet.nrows))):
                 cand.append(r)
@@ -156,8 +169,11 @@ def _build_table(sheet: Sheet, h: int, start: int, end: int) -> Table:
     body = max(1, end - start + 1)
     header_cols = {cell.c for cell in sheet.rows[h] if cell.kind != EMPTY} if 0 <= h < sheet.nrows else set()
     # a sparse column still counts when the header names it (a credit column with one credit in it)
+    # ... and in a short ledger, a column with a single amount (the one credit in a short statement)
+    amt_cols = {cell.c for r in range(start, end + 1) for cell in sheet.rows[r] if cell.kind == AMOUNT}
     data_cols = sorted(c for c, n in occ.items()
-                       if n >= (1 if body <= 3 else max(2, 0.02 * body)) or c in header_cols)
+                       if n >= (1 if body <= 3 else max(2, 0.02 * body)) or c in header_cols
+                       or (body <= 40 and c in amt_cols))
     # each data column's horizontal span (merged cells), taken as the most common span in the body
     dspan: dict[int, int] = {}
     for dc in data_cols:
@@ -200,8 +216,40 @@ def _build_table(sheet: Sheet, h: int, start: int, end: int) -> Table:
                 labels[data_cols[j]] = labels_at[hcols[i]][0]
     for dc in data_cols:
         labels.setdefault(dc, "")
+    _split_joined_labels(labels, data_cols)
     t = Table(sheet.name, h, start, end, labels)
     return t
+
+
+def _known_heading(text: str) -> bool:
+    """text is exactly one of the known column names ('Debit', 'Running Balance', 'Vch No.')."""
+    t = _norm(text)
+    return any(t == _norm(syn) for syns in SYNONYMS.values() for syn in syns)
+
+
+def _split_joined_labels(labels: dict[int, str], data_cols: list[int]) -> None:
+    """A PDF prints column headings left-aligned and numbers right-aligned, so 'Debit' and 'Credit' can land on one
+    column as 'Debit Credit' while the next number column gets no heading. Split such a label over the unlabelled
+    column(s) to its right."""
+    for i, dc in enumerate(data_cols):
+        words = labels.get(dc, "").split()
+        if len(words) < 2 or _known_heading(labels[dc]):
+            continue                                     # one known heading ("Debit Amount", "Running Balance")
+        parts, rest = [], words
+        while rest:                                      # longest role names first, left to right
+            for k in range(len(rest), 0, -1):
+                if _known_heading(" ".join(rest[:k])):
+                    parts.append(" ".join(rest[:k]))
+                    rest = rest[k:]
+                    break
+            else:
+                parts = []
+                break
+        empties = [c for c in data_cols[i + 1:i + len(parts)] if not labels.get(c)]
+        if len(parts) >= 2 and len(empties) == len(parts) - 1:
+            labels[dc] = parts[0]
+            for c, lab in zip(empties, parts[1:]):
+                labels[c] = lab
 
 
 def headerless_table(sheet: Sheet) -> Optional[Table]:

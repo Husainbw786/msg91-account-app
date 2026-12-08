@@ -73,3 +73,12 @@ def test_excel_report_is_written(tmp_path):
     p = tmp_path / "report.xlsx"
     write_report(out.res, out.bridge, str(p), "Walkover", "Brightline Retail", out.tds)
     assert p.stat().st_size > 5000
+
+
+def test_excel_report_with_characters_excel_forbids_in_sheet_names(tmp_path):
+    """'M/s Acme' and 'Acme: India' crashed the download: Excel forbids / \\ ? * [ ] : in sheet names."""
+    out = _run(tmp_path)
+    for name in ("M/s Brightline Retail", "Brightline: India [HO]", "A*B?C\\D"):
+        p = tmp_path / "report.xlsx"
+        write_report(out.res, out.bridge, str(p), "Walkover", name, out.tds)
+        assert p.stat().st_size > 5000
