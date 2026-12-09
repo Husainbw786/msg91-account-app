@@ -292,3 +292,111 @@ def s_tds_on_own_entry() -> Scenario:
 
 SCENARIOS = [s_standard, s_tds_journals_10pct, s_own_numbers, s_opening_difference, s_part_payments, s_cancel_rebill,
              s_volume, s_no_references, s_tds_on_own_entry]
+
+
+# ---------------------------------------------------------------------------------------------- more situations (Dec 2026)
+def s_identical_amounts():
+    s = Scenario("identical", "Same amount, same day, several times", "Quartz Labs", 0, 0)
+    b = R(10000)
+    for i in range(4):
+        no = f"250501-{20 + i}"
+        s.events.append(Event(f"inv {no}", inv_w(no, D(2025, 5, 1), b), inv_c(f"QB-{i}", D(2025, 5, 3), gross(b), no), "matched"))
+    for i in range(4):
+        s.events.append(Event(f"pay {i}", rcpt_w(f"RCPT-Q{i}", D(2025, 5, 20), gross(b)), pay_c(f"QP-{i}", D(2025, 5, 19), gross(b)),
+                              "matched", pair=False))   # identical payments: any pairing is right
+    return s
+
+
+def s_amount_dispute():
+    s = Scenario("dispute", "Customer books a different amount", "Ruby Foods", 0, 0)
+    s.events += [Event("inv", inv_w("250601-5", D(2025, 6, 1), R(100000)), inv_c("RF-1", D(2025, 6, 3), R(115000), "250601-5"), "amount"),
+                 Event("pay", rcpt_w("RCPT-RF1", D(2025, 6, 30), R(115000)), pay_c("RFP-1", D(2025, 6, 29), R(115000)), "matched")]
+    return s
+
+
+def s_tds_194q():
+    s = Scenario("tds_194q", "0.1% TDS on gross (194Q)", "Granite Wholesale", 0, 0)
+    for i, b in enumerate([R(500000), R(750000), R(420000)]):
+        no = f"25070{i + 1}-{60 + i}"; g = gross(b); t = round(g * 0.001 / 100) * 100
+        d = D(2025, 7, i + 1)
+        s.events += [Event(f"inv {no}", inv_w(no, d, b), inv_c(f"GW-{i}", d + dt.timedelta(days=2), g - t, no), "tds"),
+                     Event(f"pay {no}", rcpt_w(f"RCPT-G{i}", d + dt.timedelta(days=30), g - t), pay_c(f"GWP-{i}", d + dt.timedelta(days=29), g - t), "matched")]
+    return s
+
+
+def s_duplicate_booking():
+    s = Scenario("duplicate", "Customer booked an invoice twice", "Cobalt Retail", 0, 0)
+    b = R(50000)
+    s.events += [Event("inv", inv_w("250805-7", D(2025, 8, 5), b), inv_c("CR-1", D(2025, 8, 7), gross(b), "250805-7"), "matched"),
+                 Event("dup", None, inv_c("CR-2", D(2025, 8, 9), gross(b), "250805-7"), "not accounted", pair=False),
+                 Event("pay", rcpt_w("RCPT-C1", D(2025, 9, 1), gross(b)), pay_c("CRP-1", D(2025, 8, 31), gross(b)), "matched")]
+    return s
+
+
+def s_bounced_payment():
+    s = Scenario("bounced", "A payment bounced and was reversed", "Amber Textiles", 0, 0)
+    b = R(50000)
+    s.events += [Event("inv", inv_w("250901-8", D(2025, 9, 1), b), inv_c("AT-1", D(2025, 9, 2), gross(b), "250901-8"), "matched"),
+                 Event("pay", rcpt_w("RCPT-A1", D(2025, 9, 20), gross(b), "Cheque 004512"), pay_c("ATP-1", D(2025, 9, 20), gross(b), "Cheque 004512"), "matched"),
+                 Event("bounce", Book(D(2025, 9, 25), "RCPT-A1-R", "Receipt", "Cheque 004512 returned unpaid", dr=gross(b)),
+                       Book(D(2025, 9, 25), "ATP-1-R", "Payment", "Cheque 004512 returned unpaid", cr=gross(b)), "matched"),
+                 Event("repay", rcpt_w("RCPT-A2", D(2025, 10, 5), gross(b), "NEFT UTR AXIS5202510050011"), pay_c("ATP-2", D(2025, 10, 5), gross(b), "NEFT UTR AXIS5202510050011"), "matched")]
+    return s
+
+
+def s_prior_year_invoice():
+    s = Scenario("prior_year", "Last year's invoice booked by the customer this year", "Coral Media", R(118000), 0)
+    s.events += [Event("prior inv", None, inv_c("CM-77", D(2025, 4, 5), R(118000), "250328-90"), "opening", pair=False),
+                 Event("pay prior", rcpt_w("RCPT-CM1", D(2025, 4, 25), R(118000)), pay_c("CMP-1", D(2025, 4, 24), R(118000)), "matched"),
+                 Event("inv", inv_w("250510-91", D(2025, 5, 10), R(40000)), inv_c("CM-81", D(2025, 5, 12), gross(R(40000)), "250510-91"), "matched")]
+    return s
+
+
+def s_gst_excluded():
+    s = Scenario("gst_excluded", "Customer booked the value before GST", "Opal Health", 0, 0)
+    s.events += [Event("inv", inv_w("251001-3", D(2025, 10, 1), R(200000)), inv_c("OH-1", D(2025, 10, 4), R(200000), "251001-3"), "amount"),
+                 Event("pay", rcpt_w("RCPT-OH1", D(2025, 10, 30), R(200000)), pay_c("OHP-1", D(2025, 10, 29), R(200000)), "matched")]
+    return s
+
+
+def s_cn_unbooked():
+    s = Scenario("cn_unbooked", "Walkover's credit note not booked by the customer", "Ivory Apps", 0, 0)
+    s.events += [Event("inv", inv_w("251101-4", D(2025, 11, 1), R(100000)), inv_c("IA-1", D(2025, 11, 2), gross(R(100000)), "251101-4"), "matched"),
+                 Event("cn", Book(D(2025, 11, 20), "CN-251120-1", "Credit Note", "Discount on 251101-4", cr=R(11800), ref="251101-4"), None, "not accounted", pair=False),
+                 Event("pay", rcpt_w("RCPT-IA1", D(2025, 12, 1), R(106200)), pay_c("IAP-1", D(2025, 11, 30), R(106200)), "matched")]
+    return s
+
+
+def s_mixed_rates():
+    s = Scenario("mixed_rates", "Some invoices less 2% TDS, some less 10%", "Topaz Consulting", 0, 0)
+    for i, (b, pct) in enumerate([(R(100000), 2), (R(200000), 10), (R(150000), 2), (R(80000), 10)]):
+        no = f"2512{i + 1:02d}-{70 + i}"; d = D(2025, 12, i + 1); g = gross(b); t = tds(b, pct)
+        s.events += [Event(f"inv {no}", inv_w(no, d, b), inv_c(f"TC-{i}", d + dt.timedelta(days=1), g - t, no), "tds"),
+                     Event(f"pay {no}", rcpt_w(f"RCPT-T{i}", d + dt.timedelta(days=25), g - t), pay_c(f"TCP-{i}", d + dt.timedelta(days=24), g - t), "matched")]
+    return s
+
+
+def s_partial_period():
+    """The customer sent only its last quarter; Walkover's ledger is the whole year. Everything before the customer's
+    first entry sits in the customer's opening balance."""
+    s = Scenario("partial_period", "Customer's ledger covers only the last quarter", "Jade Logistics", 0, 0)
+    bal_before = 0
+    for m in range(4, 13):
+        no = f"25{m:02d}05-{m}"; b = R(30000 + m * 1000); g = gross(b)
+        s.events.append(Event(f"inv {no}", inv_w(no, D(2025, m, 5), b), None, "opening", pair=False))
+        bal_before += g
+        if m < 12:
+            s.events.append(Event(f"pay {no}", rcpt_w(f"RCPT-J{m}", D(2025, m + 1, 2), g), None, "opening", pair=False))
+            bal_before -= g
+    s.c_opening = -bal_before                     # the customer's ledger opens on 1 Jan with what it still owed
+    s.events.append(Event("pay dec", rcpt_w("RCPT-J12", D(2026, 1, 3), gross(R(42000))), pay_c("JLP-12", D(2026, 1, 2), gross(R(42000))), "matched"))
+    for m in (1, 2, 3):
+        no = f"26{m:02d}05-{m}"; b = R(50000 + m * 1000)
+        s.events.append(Event(f"inv {no}", inv_w(no, D(2026, m, 5), b), inv_c(f"JL-{m}", D(2026, m, 6), gross(b), no), "matched"))
+    s.period = (D(2026, 1, 1), D(2026, 3, 31))
+    return s
+
+
+
+SCENARIOS += [s_identical_amounts, s_amount_dispute, s_tds_194q, s_duplicate_booking, s_bounced_payment,
+              s_prior_year_invoice, s_gst_excluded, s_cn_unbooked, s_mixed_rates, s_partial_period]

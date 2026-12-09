@@ -24,8 +24,12 @@ def mismatch(res: Result) -> bool:
     c = paired_counts(res)
     if min(c["w_total"], c["c_total"]) < 2 or max(c["w_total"], c["c_total"]) < MISMATCH_MIN:
         return False                     # too little on either side to judge
-    # over both ledgers together, so one coincidental pair in a tiny ledger does not hide it
-    return c["w_paired"] + c["c_paired"] < MISMATCH_SHARE * (c["w_total"] + c["c_total"])
+    # The larger ledger hardly pairs, and the smaller one not mostly either. A real but short ledger (a customer
+    # who sent only its last quarter) pairs mostly, so it is not flagged; one coincidental pair in a tiny ledger
+    # does not hide a mismatch.
+    (big_total, big_paired), (small_total, small_paired) = sorted(
+        [(c["w_total"], c["w_paired"]), (c["c_total"], c["c_paired"])], reverse=True)
+    return big_paired < MISMATCH_SHARE * big_total and small_paired < 0.6 * small_total
 
 
 def warnings(res: Result) -> list[str]:
