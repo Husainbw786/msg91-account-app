@@ -77,9 +77,30 @@ PDFs must be exported from accounting software (Tally, SAP, a portal). Scans are
 
 ## 3. Two-party reconciliation
 
-### 3.1 Step 1: Extraction (AI reads structure; code copies data)
+### 3.1 Step 1: Extraction (rules first; AI reads structure only when needed; code copies data)
 
-`recon/extract.py`, `recon/ai.py`, `recon/pipeline.py`
+`recon/autoread.py`, `recon/extract.py`, `recon/ai.py`, `recon/pipeline.py`
+
+**Which reader (`EXTRACTION=auto`, the default).** For each file:
+1. a layout AI once read and the file's own numbers proved is matched by its exact header row and reused: no AI;
+2. otherwise the rules read the file (reusing a saved rules layout). Proven by the file's own totals and balances,
+   with no doubt below: done, no AI;
+3. a doubt about the reading (not proven, no table found, an opening balance row among the entries, 30%+ of
+   Walkover's invoices without a number, dates that could be day- or month-first with nothing in the file to
+   settle it) → AI reads the whole file (steps A and B below; the page-image reader for a PDF). The AI's reading
+   is kept only if it scores better (proof level first, then fewer doubts); a proven AI layout is saved;
+   a doubt only about the labels (20%+ of rows no rule could label) → AI labels the rows (step B) and the rules'
+   reading stays;
+4. if AI does no better, the rules' reading is kept and the layout is remembered, so AI is not asked again for it.
+   If AI is unavailable or fails, the rules' reading is kept with a note.
+
+Step 1 of the web app shows for each ledger "Read by rules", "Read with AI", "Read by rules, rows labelled by AI"
+or "Read with a saved AI layout", and why AI was asked. Columns set by the user are always followed without AI.
+`EXTRACTION=ai` sends every file to AI (steps A and B); `EXTRACTION=rules` never sends anything to AI.
+On the three real ledger pairs, auto read every file with rules in about a second each and made no AI call; AI on
+every file took 10 to 15 seconds per file and gave the same result.
+
+The AI steps:
 
 **Step A: structure (one AI request per file).** The AI sees each sheet's top and bottom rows and returns a
 fixed extraction format: which sheet is the ledger, its table(s) (header row, first and last data row), which

@@ -250,9 +250,9 @@ function checkView(run) {
   const bothProven = P.W.confidence === "green" && P.C.confidence === "green";
   return `
   ${bothProven ? `<div class="info">Both ledgers were read and proven against their own totals and balances. Press Reconcile to match them.</div>`
-    : P.W.extraction === "ai" ? `<div class="info">AI has read both workbooks: it chose the sheet, the table and the columns, and labelled every row (invoice, payment, TDS, ...). Every amount and date was copied from the cells by code, not typed by AI. Check the extraction below; change a column if it is wrong. When you press Reconcile, only maths is used.</div>`
-    : `<div class="info">AI extraction is switched off on this server (no API key), so the ledgers were read with rules. Check the extraction below; change a column if it is wrong. When you press Reconcile, only maths is used.</div>`}
-  ${bothProven ? "" : aiExtractLog(P.ai)}
+    : P.W.extraction === "ai" && P.C.extraction === "ai" ? `<div class="info">AI has read both workbooks: it chose the sheet, the table and the columns, and labelled every row (invoice, payment, TDS, ...). Every amount and date was copied from the cells by code, not typed by AI. Check the extraction below; change a column if it is wrong. When you press Reconcile, only maths is used.</div>`
+    : `<div class="info">A ledger could not be fully proven against its own totals and balances. Check its columns below; change a column if it is wrong. When you press Reconcile, only maths is used.</div>`}
+  ${aiExtractLog(P.ai)}
   <div class="grid2">${sidePanel(run, "W", "Walkover's ledger", run.w_filename)}${sidePanel(run, "C", `${run.counterparty}'s ledger`, run.c_filename)}</div>
   <div class="panel row"><div><strong>Ready to reconcile?</strong>
     <div class="muted small">${ready ? "Both ledgers were proven against their own numbers." : "A ledger could not be proven. You can still reconcile, but check its columns first."}</div></div>
@@ -286,7 +286,7 @@ function sidePanel(run, side, title, filename) {
     </tbody></table></div>`).join("");
   return `<div class="panel">
     <div class="row"><h2 style="margin:0">${esc(title)}</h2><div class="spacer"></div>
-      <span class="badge ${p.extraction === "rules" ? "grey" : "green"}">${p.extraction === "vision" ? "Read from page images" : p.extraction === "ai" ? "Extracted by AI" : "Extracted by rules"}</span>${badge(p.confidence)}</div>
+      ${readBy(p)}${badge(p.confidence)}</div>${readWhy(p)}
     <div class="small muted">Types: ${Object.entries(p.kinds || {}).map(([k, n]) => `${esc(k)} ${n}`).join(" · ")}</div>
     <div class="muted small">${esc(filename)} · ${p.entries} entries · ${dmy(p.first_date)} to ${dmy(p.last_date)}${p.party_account ? ` · party account: ${esc(p.party_account)}` : ""}</div>
     ${sheetSel}
@@ -310,9 +310,25 @@ function sidePanel(run, side, title, filename) {
 }
 
 // A proven ledger needs no column editing: show only that it is proven and its key figures.
+// How a ledger was read: by rules (nothing sent to AI), with AI, or with a layout AI found for an earlier file.
+const READ_BY = {
+  "rules": ["grey", "Read by rules"],
+  "rules+ai-labels": ["green", "Read by rules, rows labelled by AI"],
+  "ai": ["green", "Read with AI"],
+  "ai-layout": ["grey", "Read with a saved AI layout"],
+  "vision": ["green", "Read from page images (AI)"],
+};
+function readBy(p) {
+  const [cls, text] = READ_BY[p.extraction] || READ_BY.rules;
+  return `<span class="badge ${cls}">${text}</span>`;
+}
+function readWhy(p) {
+  return p.extraction_why ? `<div class="small muted">AI was asked because ${esc(p.extraction_why)}.</div>` : "";
+}
+
 function provenPanel(p, title, filename) {
   return `<div class="panel">
-    <div class="row"><h2 style="margin:0">${esc(title)}</h2><div class="spacer"></div>${badge(p.confidence)}</div>
+    <div class="row"><h2 style="margin:0">${esc(title)}</h2><div class="spacer"></div>${readBy(p)}${badge(p.confidence)}</div>${readWhy(p)}
     <div class="muted small">${esc(filename)}</div>
     <table style="margin-top:10px"><tbody>
       <tr><td>Period</td><td class="num">${dmy(p.first_date)} to ${dmy(p.last_date)}</td></tr>

@@ -51,7 +51,7 @@ def main(argv=None) -> int:
     for p in (p1, p2):
         p.add_argument("--profiles", default="profiles/profiles.json", help="profile store (JSON)")
         p.add_argument("--no-profiles", action="store_true", help="do not read or write profiles")
-        p.add_argument("--no-ai", action="store_true", help="no AI (needs EXTRACTION=rules)")
+        p.add_argument("--no-ai", action="store_true", help="never call AI (auto mode then reads with rules only)")
     a = ap.parse_args(argv)
 
     store = None if a.no_profiles else ProfileStore(a.profiles)

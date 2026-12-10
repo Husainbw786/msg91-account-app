@@ -1,7 +1,8 @@
 """Two stages, kept apart on purpose:
 
-  extract()            AI reads each workbook into the standard ledger format (rule-based reading only when
-                       EXTRACTION=rules is set, e.g. for local development without an API key).
+  extract()            reads each workbook into the standard ledger format: rules first and AI only when the
+                       rules' reading is in doubt (EXTRACTION=auto, the default; see autoread.py), AI for every
+                       file (EXTRACTION=ai) or rules only, nothing sent to AI (EXTRACTION=rules).
   reconcile_ledgers()  pure maths on the extracted ledgers: matching, bridge, TDS. No AI here.
 
 Used by both the command line and the web app.
@@ -23,7 +24,10 @@ from .tds import TdsReport, analyse_tds
 
 
 def extraction_mode() -> str:
-    return "rules" if os.environ.get("EXTRACTION", "ai").lower() == "rules" else "ai"
+    """rules: rules only, nothing is sent to AI. ai: AI reads every file. auto (default): the rules read every file
+    and AI only the ones whose reading is in doubt (recon/autoread.py)."""
+    mode = os.environ.get("EXTRACTION", "auto").lower()
+    return mode if mode in ("rules", "ai") else "auto"
 
 
 @dataclass
@@ -61,11 +65,20 @@ def _extract(path, side: str, counterparty: str, store: Optional[ProfileStore] =
         led.meta = {"invoice_side": info["invoice_side"], "extraction": "rules"}
         led.notes.insert(0, "Extracted with rules (EXTRACTION=rules); AI extraction is switched off.")
         return led
+    label = "Walkover's books" if side == "W" else f"{counterparty}'s books"
+    if extraction_mode() == "auto":
+        from .autoread import auto_extract
+        return auto_extract(path, side, label, store, ai, stats, sheet, overrides,
+                            lambda: _ai_read(path, side, label, store, ai, stats, sheet, None))
     if ai is None:
         raise ExtractionUnavailable("AI extraction is not configured on the server: set the viaSocket keys "
                                     "(VIASOCKET_ORG_ID, VIASOCKET_PROJECT_ID, VIASOCKET_EMBED_SECRET).")
+    return _ai_read(path, side, label, store, ai, stats, sheet, overrides)
+
+
+def _ai_read(path, side: str, label: str, store, ai, stats: AIStats, sheet: Optional[str], overrides) -> Ledger:
+    """AI reads the whole file (the page-image reader too, for a PDF whose text reading is not proven)."""
     from .extract import extract_ledger
-    label = "Walkover's books" if side == "W" else f"{counterparty}'s books"
     is_pdf = str(path).lower().endswith(".pdf")
     first_error = None
     try:

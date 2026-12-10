@@ -37,7 +37,7 @@ Ledgers come in as Excel/CSV uploads or Google Sheets links (the sheet must be s
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD` | First administrator (only while the users table is empty) |
 | `VIASOCKET_ORG_ID`, `VIASOCKET_PROJECT_ID`, `VIASOCKET_EMBED_SECRET` | viaSocket AI for extraction (Claude Sonnet 5.5 for structure, GPT-6 Luna for row types; override with `RECON_AI_STRUCTURE_MODEL` / `RECON_AI_TYPES_MODEL` as `service:model`). `ANTHROPIC_API_KEY` works instead when viaSocket is not set |
 | `STORAGE`, `DBDASH_DB_ID`, `DBDASH_AUTH_KEY`, `DBDASH_TABLE_USERS/RUNS/FILES/PROFILES/CHECKS`, `DBDASH_TABLE_RECONCILIATIONS`, `DBDASH_TABLE_PAYMENT_CHECKS` | `dbdash` keeps users, runs, files and learned formats in viaSocket Table (DB Dash) database Reconcile_app; `sqlite` keeps them in a local file |
-| `EXTRACTION` | `ai` (default) or `rules` |
+| `EXTRACTION` | `auto` (default): rules read every file, AI only files whose reading is in doubt; `ai`: AI reads every file; `rules`: rules only, nothing is sent to AI |
 | `RECON_AI_MODEL` | AI model, default `claude-opus-5-5` |
 | `RECON_AI=off` | Switch the AI fallback off even when a key is set |
 | `DATA_DIR` / `RECON_DATA_DIR` | Where the SQLite database, uploads, reports and learned profiles live |
@@ -56,7 +56,7 @@ Embarko runs `python main.py` (binds `0.0.0.0:$PORT`) with dependencies from `re
 1. **Extract (AI).** AI reads each workbook and fills a fixed extraction format: which sheet holds the ledger, its table(s), which column is date / reference / narration / debit / credit / TDS / balance, the party account in GL dumps, and each row's type and the invoice number it refers to. Code then copies every amount and date from the cells with that format; AI never types a number. An invoice number is kept only if it occurs in that row's own text. The file's own balances and totals are cross-checked and shown in step 1, and every extracted row can be reviewed there.
 2. **Reconcile (maths only).** Runs on the saved extraction (exactly what was reviewed): matching tiers T1–T9, the bridge and the TDS analysis. No AI is called.
 
-`EXTRACTION=rules` switches to the rule-based reader (for development without an API key). With `EXTRACTION=ai` (default) and no `ANTHROPIC_API_KEY`, the app says so instead of falling back silently.
+**Which reader** (`EXTRACTION`, `recon/autoread.py`). `auto` (default): the rules read every file first, reusing a saved layout; AI is asked only when the rules' reading is in doubt (not proven by the file's own totals, no table found, an opening balance among the entries, Walkover invoices without numbers, dates that could be day- or month-first; or only the row labels: then AI labels the rows). The AI's reading is kept only if the file's own numbers support it better, and a layout AI proved is saved so the next file of that layout needs no AI. Without AI keys `auto` reads with rules and says when AI would have been asked. `ai` reads every file with AI (with no AI keys the app says so); `rules` never sends anything to AI.
 
 | Module | Role |
 | --- | --- |

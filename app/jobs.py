@@ -1,4 +1,5 @@
-"""Background work for a run: extraction (AI unless EXTRACTION=rules), then the maths-only reconciliation.
+"""Background work for a run: extraction (rules first, AI when needed; see recon/autoread.py), then the
+maths-only reconciliation.
 
 Runs in a worker thread (FastAPI background task).
 """
@@ -42,7 +43,7 @@ def parse_run(run_id: str, sides: tuple[str, ...] = ("W", "C")) -> None:
         run = runs.get(run_id)
         preview = runs.get_part(run_id, "preview") or {}
         stats = AIStats()
-        ai = default_backend(stats) if extraction_mode() == "ai" else None
+        ai = default_backend(stats) if extraction_mode() != "rules" else None
         with _profile_lock:
             store = _load_profiles()
             for side in sides:
@@ -52,6 +53,7 @@ def parse_run(run_id: str, sides: tuple[str, ...] = ("W", "C")) -> None:
                               run.get(f"{key}_overrides"))
                 preview[side] = ledger_preview(led, sheet_names(path))
                 preview[side]["extraction"] = (led.meta or {}).get("extraction", "ai")
+                preview[side]["extraction_why"] = (led.meta or {}).get("extraction_why", "")
                 runs.put_part(run_id, f"{key}_ledger", ledger_to_dict(led))
                 run[f"{key}_sheet"] = led.sheet
             _save_profiles(store)

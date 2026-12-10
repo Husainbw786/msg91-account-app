@@ -147,8 +147,9 @@ def _is_control(sheet: Sheet, r: int, t: Table, has_date: bool) -> Optional[str]
 
 
 def _untally(text: str) -> str:
-    """Tally prints 'To' (debit) and 'By' (credit) before the account: 'To Opening Balance', 'By Closing Balance'."""
-    return re.sub(r"^\s*(to|by)\s+", "", text or "", flags=re.I)
+    """Tally prints 'To' (debit) and 'By' (credit) before the account: 'To Opening Balance', 'By Closing Balance'.
+    Tally Prime prints 'Dr' and 'Cr' instead: 'Dr Opening Balance', 'Cr Closing Balance'."""
+    return re.sub(r"^\s*(to|by|dr\.?|cr\.?)\s+", "", text or "", flags=re.I)
 
 
 def _first_amount(sheet: Sheet, r: int, t: Table) -> Optional[int]:
