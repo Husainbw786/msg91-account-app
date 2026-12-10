@@ -105,8 +105,11 @@ def main(argv=None) -> int:
         print(f"\nAI extraction: {stats.calls} call(s), {stats.rejected} reference(s) rejected, {stats.failures} failed")
         for line in stats.log:
             print(f"  {line}")
-    write_report(res, br, a.out, "Walkover", a.name, tds, stats)
-    print(f"\nReport written to {a.out}")
+    from .simple import summary, write_excel
+    detailed = a.out[:-5] + "_details.xlsx" if a.out.endswith(".xlsx") else a.out + "_details.xlsx"
+    write_excel(summary(W, C, a.name), a.out)
+    write_report(res, br, detailed, "Walkover", a.name, tds, stats)
+    print(f"\nReport written to {a.out} (details: {detailed})")
     return 0 if br.residual == 0 else 2
 
 

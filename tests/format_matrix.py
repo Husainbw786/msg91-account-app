@@ -186,6 +186,12 @@ def run_one(s: Scenario, w_fmt: str, c_fmt: str, mode: str, folder: Path, swap_u
     w = health_warnings(res)
     if w:
         out.fail("warnings", w[0][:140])
+    if not swap_upload:              # the simple summary (page and Excel) must explain the whole difference too
+        from recon.simple import summary
+        sm = summary(W, C, s.customer)
+        if sm["unexplained"] or abs(sum(r["amount"] for r in sm["reasons"]) - sm["balances"]["difference"]) > 0.01:
+            out.fail("simple", f"reasons {sum(r['amount'] for r in sm['reasons']):,.2f} vs difference "
+                               f"{sm['balances']['difference']:,.2f}, unexplained {sm['unexplained']}")
     out.info["tiers"] = sorted({m.tier.split()[0] for m in res.matches})
     return out
 

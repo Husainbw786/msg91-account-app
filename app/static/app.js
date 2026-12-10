@@ -324,12 +324,71 @@ function provenPanel(p, title, filename) {
 }
 
 // ---------- step 2: results
+// The page a person reads: the same three parts as the Excel download (recon/simple.py). The engine's full
+// breakdown stays below it, folded, for checking how a figure was reached.
 function resultsView(run) {
+  const R = run.result;
+  if (!R.simple) return detailedView(run);                  // a result saved before the simple format existed
+  return simpleView(run) + `<details class="panel" style="margin-top:16px"><summary><strong>Detailed breakdown</strong>
+    <span class="muted small">(for checking: every pair, every bridge line, TDS by year)</span></summary>
+    <div style="margin-top:12px">${detailedView(run, true)}</div></details>`;
+}
+
+function plain(v) {                                          // a number with a minus sign, never red: not an error
+  if (v === null || v === undefined) return "";
+  return (v < 0 ? "−" : "") + fmt.format(Math.abs(v));
+}
+
+function simpleView(run) {
+  const R = run.result, S = R.simple, cp = esc(run.counterparty), b = S.balances;
+  const ok = Math.abs(S.unexplained) < 0.005 && !R.mismatch;
+  const due = S.pending.length;
+  const head = ok
+    ? `<div class="tile ok" style="padding:18px 20px;margin-bottom:16px"><div style="font-size:20px;font-weight:700">✓ Reconciled</div>
+       <div style="margin-top:4px">The two books differ by <strong>${plain(b.difference)}</strong>, and every rupee of it is explained in part 2.
+       ${due ? `${cp} still has <strong>${due} invoice${due === 1 ? "" : "s"}</strong> to settle: <strong>${plain(S.totals.remaining)}</strong> (part 3).` : `Nothing is left to receive.`}</div></div>`
+    : `<div class="tile bad" style="padding:18px 20px;margin-bottom:16px"><div style="font-size:20px;font-weight:700">Not reconciled</div>
+       <div style="margin-top:4px">${R.mismatch ? "These two ledgers have almost nothing in common (see the warning above)." : `Unexplained difference: <strong>${plain(S.unexplained)}</strong>. Check how the ledgers were read (step 1).`}</div></div>`;
+  const left = S.left_out && S.left_out.length
+    ? ` Left out because dated after that day: ${S.left_out.slice(0, 4).map(x => `${esc(x.side)} ${esc(x.ref || x.narration)} ${plain(x.amount)}`).join("; ")}.` : "";
+  const invRow = i => `<tr class="${i.status === "Paid" ? "" : "due"}"><td>${dmy(i.date)}</td><td>${esc(i.invoice)}</td><td class="num">${plain(i.amount)}</td>
+    <td class="num">${i.tds_pct}%</td><td class="num">${plain(i.tds)}</td><td class="num">${plain(i.after_tds)}</td><td>${dmy(i.received_on)}</td>
+    <td class="num">${plain(i.received)}</td><td class="num"><strong>${plain(i.remaining)}</strong></td><td>${esc(i.status)}</td></tr>`;
+  const invHead = `<tr><th>Invoice date</th><th>Invoice no.</th><th class="num">Invoice amount</th><th class="num">TDS %</th><th class="num">TDS cut</th>
+    <th class="num">Amount after TDS</th><th>Received on</th><th class="num">Received</th><th class="num">Remaining</th><th>Status</th></tr>`;
+  const totRow = t => `<tr class="total"><td>Total</td><td></td><td class="num">${plain(t.amount)}</td><td></td><td class="num">${plain(t.tds)}</td>
+    <td class="num">${plain(t.after_tds)}</td><td></td><td class="num">${plain(t.received)}</td><td class="num">${plain(t.remaining)}</td><td></td></tr>`;
+  return `${warningsBox(R)}${swapBox(R)}${head}
+  <div class="row" style="margin-bottom:16px"><a class="btn" href="/api/runs/${esc(run.id)}/report.xlsx">Download Excel (2 sheets)</a>
+    <a class="small" href="/api/runs/${esc(run.id)}/report-detailed.xlsx">Detailed workbook, for checking</a></div>
+  <div class="panel"><h2>1. Balances</h2>
+    <p class="muted small">Both books on the same date: ${dmy(S.as_on)}. A positive balance means ${cp} owes Walkover.${left}</p>
+    <table><tbody>
+      <tr><td>Balance as per Walkover's books</td><td class="num">${plain(b.walkover)}</td></tr>
+      <tr><td>Balance as per ${cp}'s books</td><td class="num">${plain(b.customer)}</td></tr>
+      <tr class="total"><td>Difference</td><td class="num">${plain(b.difference)}</td></tr>
+    </tbody></table></div>
+  <div class="panel"><h2>2. Why the two balances differ</h2>
+    <table><thead><tr><th>Reason</th><th class="num">Amount</th><th>What to do</th></tr></thead><tbody>
+      ${S.reasons.map(x => `<tr><td class="wrap">${x.entries.length ? `<details><summary style="color:inherit">${esc(x.reason)}</summary><div class="small muted">${x.entries.map(esc).join(", ")}</div></details>` : esc(x.reason)}</td>
+        <td class="num">${plain(x.amount)}</td><td class="wrap small">${esc(x.action)}</td></tr>`).join("")}
+      <tr class="total"><td>Total explained</td><td class="num">${plain(S.explained)}</td><td class="small">Unexplained: ${plain(S.unexplained)}</td></tr>
+    </tbody></table></div>
+  <div class="panel"><h2>3. Still to be received from ${cp}</h2>
+    <p class="muted small">Invoice by invoice, after the TDS ${cp} cut. Only invoices with something left.</p>
+    ${due ? `<div class="scroll"><table><thead>${invHead}</thead><tbody>${S.pending.map(invRow).join("")}${totRow(S.totals)}</tbody></table></div>`
+          : `<p>Nothing: every invoice is paid.</p>`}
+    <details style="margin-top:10px"><summary>All invoices (${S.invoices.length})</summary>
+      <div class="scroll" style="margin-top:8px"><table><thead>${invHead}</thead><tbody>${S.invoices.map(invRow).join("")}${totRow(S.all_totals)}</tbody></table></div></details>
+  </div>`;
+}
+
+function detailedView(run, full) {
   const R = run.result, B = R.bridge, cp = esc(run.counterparty);
   // two ledgers with nothing in common always "close" (every entry is an open item): never call that reconciled
   const ok = Math.abs(B.residual) < 0.005 && !R.mismatch;
   // Nothing unexplained: one message and the report, no breakdown.
-  if (ok) return `${swapBox(R)}
+  if (ok && !full) return `${swapBox(R)}
   <div class="tile ok" style="padding:28px;text-align:center">
     <div style="font-size:40px;line-height:1">✓</div>
     <div style="font-size:22px;font-weight:700;margin-top:8px">Reconciled</div>
@@ -341,9 +400,9 @@ function resultsView(run) {
   const tiers = Object.entries(R.tiers).sort();
   const tierOpts = tiers.map(([t]) => `<option ${VIEW.tier === t ? "selected" : ""}>${esc(t)}</option>`).join("");
   const buckets = [...new Set(R.unmatched.map(u => u.bucket))];
-  return `${warningsBox(R)}${swapBox(R)}
+  return `${full ? "" : warningsBox(R) + swapBox(R)}
   <div class="row" style="margin-bottom:12px"><button class="secondary" id="tocheck">Check columns again</button><div class="spacer"></div>
-    <a class="btn" href="/api/runs/${esc(run.id)}/report.xlsx">Download Excel report</a></div>
+    <a class="btn ${full ? "secondary" : ""}" href="/api/runs/${esc(run.id)}/report${full ? "-detailed" : ""}.xlsx">Download ${full ? "detailed workbook" : "Excel report"}</a></div>
   <div class="tiles">
     <div class="tile"><div class="k">Walkover closing (from its ledger)</div><div class="v">${money(B.w_closing)}</div></div>
     <div class="tile"><div class="k">${cp} closing (in Walkover's direction)</div><div class="v">${money(B.c_closing)}</div></div>
