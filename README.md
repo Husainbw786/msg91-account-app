@@ -1,14 +1,71 @@
-# Ledger reconciliation engine and web app
+# Ledger Reconciliation (Walkover finance team)
 
-Two features for Walkover's finance team (live at https://ledger-recon.embarko.app):
+A web app for Walkover's accounts team. It answers two questions:
 
-- **Two-party reconciliation**: Walkover's ledger against any counterparty's ledger (Excel, CSV, PDF or Google Sheets).
-- **Payment check**: Walkover's ledger only; each invoice against the payment received, Remaining filled in.
+- **Two-party reconciliation.** Do Walkover's books agree with a customer's (or vendor's) books? Upload Walkover's
+  ledger and the counterparty's ledger (Excel, CSV, PDF or a Google Sheets link). The app shows, in plain words:
+  1. **Balances**: both books on the same date, and the difference.
+  2. **Why they differ**: a few plain reasons (TDS not yet in 26AS, an invoice the customer has not booked, an
+     opening balance that differs...), each with what to do, adding up to the difference.
+  3. **Still to be received**: every Walkover invoice with its TDS cut, amount after TDS, amount received, amount
+     remaining and a status (Paid / Short paid / Excess paid / Not paid). "All invoices" lists every one of them.
+  
+  The main Excel download has the same three parts. A detailed workbook (every pair, every bridge line, TDS by
+  year) is available for checking.
+- **Payment check.** Walkover's ledger only: each invoice against the payment received for it, at 2% or 10% TDS
+  or in full, with Remaining filled in.
 
-AI reads structure only when needed; every amount is copied by code and every result is maths.
-**How every step works: [docs/APPROACH.md](docs/APPROACH.md).**
+**How it works, in one line.** The file is read by rules first (AI only when the reading is in doubt). Every amount
+is copied from the cells by code; AI never types a number. The reconciliation itself is pure maths.
+**Every step in detail: [docs/APPROACH.md](docs/APPROACH.md).** Parked features and known bugs to fix:
+**[docs/IDEAS.md](docs/IDEAS.md).**
 
-## Run
+## Where the app runs (read this first)
+
+There are two apps, and **they run different code**. Day-to-day work and testing happen on **staging**.
+
+| | Staging (what we work on) | Production |
+| --- | --- | --- |
+| URL | https://ledger-recon-staging.embarko.app | https://ledger-recon.embarko.app |
+| Code | branch `feature/ai-reading-when-needed` (commit `4c7e1d0`, 10-Dec-2026) | older code from 26-Nov – 2-Dec-2026 (around commit `6e3b9ba`) |
+| Has | everything below: swapped-upload check, "Check before relying" warnings, the 11 reading fixes, the simple result page, rules-first reading | none of PRs 1–4 |
+| Reading files | rules first, AI only when in doubt (`EXTRACTION=auto`) | AI reads every file |
+
+There is **no branch named `staging`**: staging is deployed from a local checkout of
+`feature/ai-reading-when-needed`.
+
+**How to check which code an app is running.** The home page names its script as `app.js?v=<12 characters>`, a
+fingerprint of `app/static/app.js` + `app/static/styles.css`. Compare it with a commit:
+
+```bash
+curl -s https://ledger-recon-staging.embarko.app/ | grep -o 'app.js?v=[0-9a-f]*'
+(git show 4c7e1d0:app/static/app.js; git show 4c7e1d0:app/static/styles.css) | shasum -a 256 | cut -c1-12
+```
+
+Same 12 characters = that commit's frontend is live.
+
+### Branches and pull requests (as of 11-Dec-2026)
+
+| Branch | What it holds | State |
+| --- | --- | --- |
+| `main` | first version + PR 1 (reading fixes, health warnings, format test matrix) + PR 2 (swapped uploads, ledgers of different companies) | merged |
+| `fix/eleven-reconciliation-issues` | PR 3: 11 fixes found by stress-testing formats and situations | open |
+| `feature/ai-reading-when-needed` | PR 4: PR 3 + the simple result page and Excel + rules-first reading (`recon/autoread.py`) + `docs/IDEAS.md` | open; **this is staging** |
+
+Merge PR 3 before PR 4 (PR 4 contains PR 3's commit). Production gets these changes only when it is deployed again.
+
+### Files the app needs from the accounts team
+
+- **Walkover's ledger must be exported with the `Vch Type` and `Voucher Number` columns** (Date, Particulars, Vch
+  Type, Entry No., Voucher Number, Voucher Amount, Debit, Credit, Balance). A short export with only Date,
+  Particulars, Debit, Credit and Balance has no invoice numbers: the invoices cannot be listed or paired by number,
+  and today the app does not warn about it (bug F1 in [docs/IDEAS.md](docs/IDEAS.md)).
+- **Quick check that every invoice is listed**: "Invoice amount" total in "All invoices", minus the opening balance
+  row, should equal the Walkover file's Debit total minus any journal / TDS debits.
+- Real customer files are never committed: keep them in `private-samples/` (git ignores it). All test data is
+  synthetic.
+
+## Run locally
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
@@ -17,17 +74,26 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requiremen
 .venv/bin/python -m pytest -q
 ```
 
-A sheet can be picked with `file.xlsx#SheetName`. Without it, the engine picks the sheet whose numbers it can prove.
+`reconcile` writes the simple report (`report.xlsx`) and the detailed one (`report_details.xlsx`). A sheet can be
+picked with `file.xlsx#SheetName`; without it, the engine picks the sheet whose numbers it can prove.
 
-## Web app
+The web app:
 
 ```bash
-AUTH_DISABLED=1 .venv/bin/uvicorn app.main:app --port 8765          # local, sign-in switched off
+AUTH_DISABLED=1 EXTRACTION=auto STORAGE=sqlite DATA_DIR=data-dev HTTPS_ONLY=0 .venv/bin/uvicorn app.main:app --port 8765
 ```
 
-Sign-in is by login ID and password. The first administrator comes from `ADMIN_USERNAME` / `ADMIN_PASSWORD` (used only while no user exists); administrators add users on the Users page, which shows a temporary password once; users must replace it at first sign-in. Passwords are PBKDF2-SHA256 (600,000 iterations); wrong passwords never lock an account (attempts are unlimited); deactivating a user or resetting a password signs them out everywhere.
+(`.claude/launch.json` has the same as `ledger-recon-local`.) Server secrets are read from `.env`, which is never
+committed.
 
-Ledgers come in as Excel/CSV uploads or Google Sheets links (the sheet must be shared "Anyone with the link can view"; the whole workbook is fetched, so tab selection works). Any column layout is handled by the engine; layouts it cannot prove go to the AI layout assist.
+Sign-in is by login ID and password. The first administrator comes from `ADMIN_USERNAME` / `ADMIN_PASSWORD` (used
+only while no user exists); administrators add users on the Users page, which shows a temporary password once;
+users must replace it at first sign-in. Passwords are PBKDF2-SHA256 (600,000 iterations); wrong passwords never
+lock an account (attempts are unlimited, by the owner's decision); deactivating a user or resetting a password
+signs them out everywhere.
+
+Ledgers come in as Excel/CSV/PDF uploads or Google Sheets links (the sheet must be shared "Anyone with the link can
+view"; the whole workbook is fetched, so tab selection works).
 
 ### Settings (environment variables)
 
@@ -35,56 +101,89 @@ Ledgers come in as Excel/CSV uploads or Google Sheets links (the sheet must be s
 | --- | --- |
 | `SECRET_KEY` | Signs the session cookie. Required in production: a long random value |
 | `ADMIN_USERNAME`, `ADMIN_PASSWORD` | First administrator (only while the users table is empty) |
-| `VIASOCKET_ORG_ID`, `VIASOCKET_PROJECT_ID`, `VIASOCKET_EMBED_SECRET` | viaSocket AI for extraction (Claude Sonnet 5.5 for structure, GPT-6 Luna for row types; override with `RECON_AI_STRUCTURE_MODEL` / `RECON_AI_TYPES_MODEL` as `service:model`). `ANTHROPIC_API_KEY` works instead when viaSocket is not set |
-| `STORAGE`, `DBDASH_DB_ID`, `DBDASH_AUTH_KEY`, `DBDASH_TABLE_USERS/RUNS/FILES/PROFILES/CHECKS`, `DBDASH_TABLE_RECONCILIATIONS`, `DBDASH_TABLE_PAYMENT_CHECKS` | `dbdash` keeps users, runs, files and learned formats in viaSocket Table (DB Dash) database Reconcile_app; `sqlite` keeps them in a local file |
 | `EXTRACTION` | `auto` (default): rules read every file, AI only files whose reading is in doubt; `ai`: AI reads every file; `rules`: rules only, nothing is sent to AI |
-| `RECON_AI_MODEL` | AI model, default `claude-opus-5-5` |
-| `RECON_AI=off` | Switch the AI fallback off even when a key is set |
+| `VIASOCKET_ORG_ID`, `VIASOCKET_PROJECT_ID`, `VIASOCKET_EMBED_SECRET` | viaSocket AI for reading files (Claude Sonnet 5.5 for structure, GPT-6 Luna for row types; override with `RECON_AI_STRUCTURE_MODEL` / `RECON_AI_TYPES_MODEL` as `service:model`). `ANTHROPIC_API_KEY` works instead when viaSocket is not set. Without either, `auto` reads with rules only and says when AI would have been asked |
+| `RECON_AI_MODEL` | Model for the Anthropic backend, default `claude-opus-5-5` |
+| `RECON_AI=off` | Switch AI off even when keys are set |
+| `STORAGE`, `DBDASH_DB_ID`, `DBDASH_AUTH_KEY`, `DBDASH_TABLE_USERS/RUNS/FILES/PROFILES/CHECKS`, `DBDASH_TABLE_RECONCILIATIONS`, `DBDASH_TABLE_PAYMENT_CHECKS` | `dbdash` keeps users, runs, files and learned formats in viaSocket Table (DB Dash) database Reconcile_app; `sqlite` keeps them in a local file. Staging and production do not share their run history |
 | `DATA_DIR` / `RECON_DATA_DIR` | Where the SQLite database, uploads, reports and learned profiles live |
+| `APP_URL` | The app's public https address (links in the readable tables; page images for the PDF vision reader) |
 | `HTTPS_ONLY=0` | Allow the session cookie over plain HTTP (local testing only) |
 
-### Hosting on Embarko
+### Deploying to Embarko
 
-Embarko runs `python main.py` (binds `0.0.0.0:$PORT`) with dependencies from `requirements.txt`. With `STORAGE=dbdash` all data lives in viaSocket Table (DB Dash), not on Embarko; Embarko's `DATA_DIR` holds only a re-creatable file cache. Memory is capped at 256 MB; the two largest sample reconciliations peak at about 146 MB.
+Embarko runs `python main.py` (binds `0.0.0.0:$PORT`) with dependencies from `requirements.txt`. Memory is capped at
+256 MB; the two largest sample reconciliations peak at about 146 MB.
 
-1. Get a deploy token: `POST https://ship.embarko.ai/api/public/deploy-tokens/request` with your email; paste the key from the email into `DEPLOY_TOKEN`.
-2. Set the secrets once in Embarko → App setup: `SECRET_KEY`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, `ANTHROPIC_API_KEY`.
-3. `DEPLOY_TOKEN=... deploy/embarko_deploy.sh` (uploads only `main.py`, `requirements.txt`, `app/`, `recon/`; about 60 KB).
+1. Get a deploy token for the workspace that owns the app: `POST https://ship.embarko.ai/api/public/deploy-tokens/request`
+   with your email; put the key from the email in `DEPLOY_TOKEN`.
+2. Set the secrets once in Embarko → App setup: `SECRET_KEY`, `ADMIN_USERNAME`, `ADMIN_PASSWORD`, and the AI keys
+   (`VIASOCKET_*`, or `ANTHROPIC_API_KEY`). Values are write-only in Embarko; a change reaches the app after a
+   redeploy.
+3. Check out the branch you mean to deploy, then: `APP_NAME=ledger-recon-staging DEPLOY_TOKEN=... deploy/embarko_deploy.sh`
+   (`APP_NAME` defaults to `ledger-recon`, which is **production**). The script uploads the working copy as it is
+   (`main.py`, `requirements.txt`, `app/`, `recon/`; about 60 KB), so commit first and deploy a clean checkout.
 
-### Extraction with AI, reconciliation with maths
+## Reading, then reconciling
 
-1. **Extract (AI).** AI reads each workbook and fills a fixed extraction format: which sheet holds the ledger, its table(s), which column is date / reference / narration / debit / credit / TDS / balance, the party account in GL dumps, and each row's type and the invoice number it refers to. Code then copies every amount and date from the cells with that format; AI never types a number. An invoice number is kept only if it occurs in that row's own text. The file's own balances and totals are cross-checked and shown in step 1, and every extracted row can be reviewed there.
-2. **Reconcile (maths only).** Runs on the saved extraction (exactly what was reviewed): matching tiers T1–T9, the bridge and the TDS analysis. No AI is called.
+1. **Read (rules first, AI when in doubt; `recon/autoread.py`).** For each file:
+   1. A layout AI read and proved before is reused, with no AI call.
+   2. The rules read the file. If its own totals and balances prove the reading and nothing looks doubtful, no AI
+      is used.
+   3. AI reads the whole file only when the reading is not proven, no table is found, an opening balance row sits
+      among the entries, Walkover's invoices have no numbers, or the dates could be day- or month-first. If only the
+      row labels are unclear, AI labels the rows and the rules' reading stays.
+   4. The AI's reading is kept only if the file's own numbers support it better; its layout is then saved.
 
-**Which reader** (`EXTRACTION`, `recon/autoread.py`). `auto` (default): the rules read every file first, reusing a saved layout; AI is asked only when the rules' reading is in doubt (not proven by the file's own totals, no table found, an opening balance among the entries, Walkover invoices without numbers, dates that could be day- or month-first; or only the row labels: then AI labels the rows). The AI's reading is kept only if the file's own numbers support it better, and a layout AI proved is saved so the next file of that layout needs no AI. Without AI keys `auto` reads with rules and says when AI would have been asked. `ai` reads every file with AI (with no AI keys the app says so); `rules` never sends anything to AI.
+   AI says which sheet, row and column hold what, and what type each row is. Code copies every amount and date;
+   an invoice number from AI is kept only if it occurs in that row's own text. Step 1 of the web app shows how each
+   ledger was read ("Read by rules", "Read with AI"...) and why AI was asked.
+2. **Reconcile (maths only).** Runs on the saved reading (exactly what was shown in step 1): matching tiers, the
+   bridge, the TDS analysis and the simple summary. No AI is called.
+3. **Checks before trusting a result.** Files uploaded in each other's places are detected and put right; ledgers
+   that do not belong together, invoices open on both sides, invoices without numbers and an opening balance among
+   the entries show a red "Check before relying on this result" instead of the green tick.
 
 | Module | Role |
 | --- | --- |
-| `app/main.py` | FastAPI routes: sign-in, users, runs, uploads / Google Sheets links, column mapping, reconcile, download, frontend |
+| `app/main.py` | FastAPI routes: sign-in, users, runs, uploads / Google Sheets links, column mapping, reconcile, downloads (simple and detailed), payment checks, frontend |
 | `app/auth.py` | Login ID + password, admin bootstrap |
 | `app/gsheets.py` | Google Sheets link → workbook (docs.google.com only) |
-| `app/store.py`, `app/runs.py` | Document store (DB Dash REST API or SQLite); runs and their files |
-| `app/jobs.py` | Background parse / reconcile |
+| `app/store.py`, `app/runs.py`, `app/checks.py`, `app/readable.py` | Document store (DB Dash REST API or SQLite); runs, payment checks, readable summary tables |
+| `app/jobs.py` | Background reading / reconciling; exchanges swapped uploads |
 | `app/serialize.py` | Engine results to JSON |
 | `app/static/` | Single-page frontend (HTML, CSS, vanilla JS; no build step) |
-| `recon/extract.py`, `recon/ai.py`, `recon/pipeline.py`, `recon/ledger_io.py` | AI extraction, the AI backend, extract-then-reconcile pipeline, saved extractions |
+| `recon/autoread.py` | Rules first, AI only when in doubt; saved AI layouts |
+| `recon/extract.py`, `recon/ai.py`, `recon/vision.py` | AI reading (structure, row types, PDF page images) and the AI backends |
+| `recon/pipeline.py`, `recon/ledger_io.py` | Read-then-reconcile pipeline, swapped-upload check, saved readings |
+| `recon/simple.py` | The simple result: balances, reasons, still to be received; the two-sheet Excel |
+| `recon/health.py` | Warnings that a balanced result may still be wrong |
+| `recon/paycheck.py` | Payment check (registers and ledgers) |
 | `main.py`, `deploy/embarko_deploy.sh` | Hosting entry point and deploy script |
 
 ## Pipeline (one module per stage)
 
 | Stage | Module | What it does |
 | --- | --- | --- |
-| 1.1–1.2 Read | `grid.py` | Loads xlsx / xls / csv with values and formulas, handles merged cells, types every cell (date, amount, ref, text, status). Amounts are integer paise. |
-| 1.3–1.5 Understand layout | `detect.py` | Finds header rows and tables (several per sheet), aligns shifted headers to data columns using merged-cell spans, assigns column roles from header name + content + formulas with the Hungarian algorithm, ignores helper/VLOOKUP columns, infers unlabelled columns. |
-| 1.6–1.7 Entries | `rows.py` | Groups multi-line vouchers, narration rows, round-off journals; skips totals/opening/closing rows (labelled or not); keeps only the party account in GL dumps. |
-| 2 Prove | `validate.py`, `parser.py` | Tests readings (balance sign, TDS-reduces-balance, which column is the balance) against running balances, printed totals, closing balance, base + GST = gross; repairs dd/mm swaps; carries balances between tables; rates the read green / amber / red. |
-| 3 Classify | `classify.py` | Votes between voucher type, keywords, account, direction and learned document prefixes; normalises invoice keys (YYYYMMDD-N and YYMMDD-N), links TDS memos to invoices, extracts UTRs. |
-| 4 Match | `match.py` | T1 exact reference, T2 reference + TDS/GST arithmetic and partial postings, T3 UTR, T4 amount + date (Hungarian), T5 one-to-many (bounded subset-sum), T7 revision chains (credit note cancels invoices, re-bill), self-cancelling sets, T9 month/quarter totals for ledgers without references. Direction and net/gross TDS basis are chosen from the data. |
-| 5 Bridge | `bridge.py` | Every difference goes into a named bucket; Walkover closing + buckets must equal the counterparty closing. |
-| 5 TDS | `tds.py` | Infers the TDS rate/base from the data, expected vs actual per invoice, excess withholding, other deductions; FY comparison with Walkover's TDS entries and a timing test that moves a deduction to its provision/usage year only when that makes the years agree. Re-billed invoices split back into the invoices they replaced. |
-| Memory | `profiles.py` | Format fingerprints (saved column roles, re-proven on every upload, re-detected if they fail) and counterparty profiles (orientation, TDS basis/rate, document prefixes, party account) in `profiles/profiles.json`. |
-| Output | `report.py` | Excel: Summary bridge (live formulas), TDS by year, Matches (with revision chains), Unmatched, Parse report, both ledgers' normalised entries. |
+| 1.1–1.2 Read | `grid.py`, `pdf.py`, `glyphs.py` | Loads xlsx / xls / csv (UTF-8 or UTF-16) / text PDFs with values and formulas, handles merged cells, types every cell (date, amount, ref, text, status). Amounts are integer paise; SAP trailing minus and Dr/Cr suffixes are understood. |
+| 1.3–1.5 Understand layout | `detect.py` | Finds header rows (including two-row headers) and tables (several per sheet), aligns shifted headers to data columns, assigns column roles from header name + content + formulas with the Hungarian algorithm, ignores helper/VLOOKUP columns. |
+| 1.6–1.7 Entries | `rows.py` | Groups multi-line vouchers, narration rows, round-off journals; reads opening / closing rows (Tally To/By and Dr/Cr, SAP carryforward); keeps only the party account in GL dumps. |
+| 2 Prove | `validate.py`, `parser.py` | Tests readings (balance sign, TDS-reduces-balance, which column is the balance) against running balances, printed totals, closing balance, base + GST = gross; repairs dd/mm swaps; rates the read Proven / Partly proven / Not proven. |
+| 3 Classify | `classify.py` | Votes between voucher type (incl. SAP codes), keywords, account, direction and learned document prefixes; normalises invoice keys (YYYYMMDD-N and YYMMDD-N), links TDS journals to invoices, extracts UTRs. |
+| 4 Match | `match.py` | T1 exact reference, T2 reference + TDS/GST arithmetic, T3 UTR, T4 amount + date, T5 one-to-many, T6 invoices booked under the counterparty's own number (learned ratio), T7 revision chains, self-cancelling sets, T9 period totals. Direction and net/gross TDS basis are chosen from the data and double-checked. |
+| 5 Bridge | `bridge.py`, `details.py` | Every difference goes into a named bucket with the entries behind it ("where to find it": file, tab, row); Walkover closing + buckets must equal the counterparty closing. |
+| 5 TDS | `tds.py` | Infers the TDS rate/base from the data, expected vs actual per invoice, excess withholding; FY comparison with Walkover's TDS entries and a timing test. |
+| Memory | `profiles.py` | Format fingerprints, saved AI layouts and counterparty profiles. |
+| Output | `simple.py`, `report.py` | Simple two-sheet Excel (main download); detailed workbook (bridge with live formulas, bridge details, TDS by year, matches, unmatched, parse report, both ledgers' entries). |
+
+## Tests
+
+`.venv/bin/python -m pytest -q` (about 2,170 tests, a few minutes; 2 marked expected failures: US-style MM/DD files
+whose days are all 12 or less, which rules alone cannot settle). The format matrix (`tests/test_format_matrix.py`)
+runs 19 business situations with a hand-worked answer in 24 customer formats and Walkover's own export, with
+rules, a simulated AI and auto reading, swapped uploads and ledgers of different companies.
 
 ## Next
 
-26AS import; more counterparty formats.
+See [docs/IDEAS.md](docs/IDEAS.md): parked features (TDS caught up on a later invoice, opening advance against
+short payments, not keeping customer data) and bugs to fix (F1: a short Walkover export lists no invoices).

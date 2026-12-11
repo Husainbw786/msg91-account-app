@@ -39,7 +39,11 @@ balance, so "still to be received" looks larger than what is really left to coll
 - Show one line with the advance used and what is left of it.
 - "Still to be received" then shows only what is truly left to collect.
 
-## 3. Switch AI reading on — built (branch feature/ai-reading-when-needed), not deployed yet
+## 3. Switch AI reading on — built (branch feature/ai-reading-when-needed), running on staging
+
+> **Status 2026-12-11:** built and running on staging (https://ledger-recon-staging.embarko.app, commit `4c7e1d0`)
+> as `EXTRACTION=auto`, the default. Not on production yet. The notes below are the original plan. Bug F1 (below,
+> under Fixes) is a gap in it: a Walkover ledger read with no invoices does not count as "in doubt".
 
 **Situation.** The app is built to read files with AI (`EXTRACTION=ai` is the default), but locally and on staging
 it runs with `EXTRACTION=rules`. The rules read the layouts we know; a layout we have never seen may be misread
@@ -86,3 +90,76 @@ download; keeping customers' books afterwards is a privacy risk.
 - Still keep user logins and saved file layouts (which column is which: no amounts or customer data).
 - The DB Dash tables are then not needed; the small built-in database is enough.
 - Trade-off: no re-download or history after the time limit.
+
+---
+
+# Fixes
+
+Bugs found while testing, to fix later. Each one says how to reproduce it, why it happens and the suggested fix.
+As with the ideas: add the case to the test bench first, then fix.
+
+## F1. A short Walkover export shows no invoices in "Still to be received"
+
+Found on staging, 2026-12-11.
+
+**What the user sees.** For Credo, section 3 "Still to be received" and "All invoices (1)" show only one row:
+"Opening balance, 17,213.00, Excess paid −380.00". None of Walkover's 12 invoices are listed. For Snitch the same
+screen lists every invoice with Paid / Short paid / Not paid, which is the format we want. The rest of the result
+still looks fine: Walkover closing 7,66,977.47, "Unexplained difference 0.00", no red warning.
+
+**How to reproduce.**
+- Walkover's ledger: `CREDO BRANDS MARKETING LIMITED---manish@mufti.in (3).xlsx` (the short export, uploaded on
+  10-Dec; not in `private-samples/`, which has the full "(2)" export).
+- Counterparty's ledger: `#Sub Ledger Detail# - 2026-05-15T102225.575 (1).xlsx` (in `private-samples/`).
+- Reconcile them on the staging code (commit `4c7e1d0`), with `EXTRACTION=rules` or `auto`.
+
+**The two Walkover exports.**
+
+| File | Columns |
+|---|---|
+| "(2)", full export | Date, Particulars, **Vch Type**, Entry No., **Voucher Number**, Voucher Amount, Debit, Credit, Balance |
+| "(3)", short export | Date, Particulars, Debit, Credit, Balance |
+
+The Snitch export has the full columns, which is why Snitch shows correctly.
+
+**Why it happens.**
+1. **Sales are read as journals.** In the short export, each sale is two lines: "Messaging Wallet (wallet1)" with
+   the amount before GST, then "IGST (GST18) (igst)" with the GST. With no "Vch Type: sales", the only signal left
+   is the IGST line, which the rules read as the entry's account. A rule in `recon/classify.py` (`ACCOUNT_MAP`) says
+   an IGST account means a journal (meant for tax adjustment entries), so all 30 sale lines become "journal".
+2. **The invoice list only lists invoices.** "Still to be received" and "All invoices" (`recon/simple.py`, built
+   from `paycheck.ledger_rows`) take only entries typed as invoices. With none, only the opening balance row is left.
+3. **Nothing flags it.**
+   - The running balance still proves the reading, so the ledger shows "Proven".
+   - The bridge closes (journals and payments still pair by amount and date), so "Unexplained" is 0.
+   - Auto mode's "invoices without a number" doubt (`recon/autoread.py`) and the red warning for it
+     (`recon/health.py`) count only invoices: "0 of 0" never triggers them.
+   - So auto mode decides no AI is needed, and the user gets no warning.
+
+**What each reading gives** (staging code, same two files):
+
+| How the file is read | Full export "(2)" | Short export "(3)" |
+|---|---|---|
+| Rules only | 13 rows (12 invoices + opening) | 1 row |
+| Auto (staging default) | 13 rows, no AI needed | 1 row, AI never asked |
+| AI on every file | 13 rows | 30 rows, all without invoice numbers |
+
+So this is not "AI gives a wrong answer". The rules mislabel this layout, and auto mode does not ask AI when it
+should. Even AI cannot give numbered invoices here, because the short export has no invoice numbers.
+
+**Suggested fix.**
+1. **Classification** (`recon/classify.py`): on Walkover's side, a debit line for a sale ("Messaging Wallet",
+   sales income) is an invoice, and its IGST / CGST / SGST line is the GST part of that same invoice, not a journal.
+   Keep the IGST→journal rule only for real tax journals (for example "IGST input reversal").
+2. **Group the lines of one sale**: without a voucher number, the sale line and its GST line on the same date make
+   one invoice (as T6 already does for same-day add-ons), so the list shows about 12 invoices, not 30 lines.
+3. **Auto-mode doubt** (`recon/autoread.py`): a Walkover ledger with debit entries but no invoices, or with most
+   debits typed as journals, is "in doubt", so AI is asked to read it.
+4. **Red warning** (`recon/health.py`): say when Walkover's ledger has no invoices, or no invoice numbers, so the
+   invoice list cannot be trusted: "Export Walkover's ledger with Vch Type and Voucher Number".
+5. **Step 1 screen**: when the Walkover file has no voucher-number column, say so before reconciling.
+6. **Test first**: add a synthetic short Walkover export (Date, Particulars, Debit, Credit, Balance; sale + IGST
+   lines) to `tests/scenario_formats.py`, and check in the format matrix that "All invoices" lists every invoice.
+
+**Until it is fixed.** Export Walkover's ledger with Vch Type and Voucher Number (the "(2)" layout). Without
+invoice numbers the app cannot pair or list invoices by number, however the file is read.
