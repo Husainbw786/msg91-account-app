@@ -85,12 +85,17 @@ def _extract(path, side, customer, mode, fmt):
     if mode == "rules":
         os.environ["EXTRACTION"] = "rules"
         return extract(path, side, customer)
-    os.environ["EXTRACTION"] = "ai"
+    os.environ["EXTRACTION"] = mode                      # "ai": AI reads every file; "auto": only when in doubt
     labels = FORMATS[fmt][1]
     party = ("Walkover Web Solutions Pvt Ltd" if side == "C" else customer) if fmt == "gl_dump_xlsx" else ""
     ai = OracleAI(labels, fmt == "us_newest_csv", party)
     ai.path = str(path)
-    return extract(path, side, customer, None, ai, AIStats())
+    led = extract(path, side, customer, None, ai, AIStats())
+    AI_CALLS.append((side, fmt, ai.calls, (led.meta or {}).get("extraction"), (led.meta or {}).get("extraction_why")))
+    return led
+
+
+AI_CALLS: list = []          # (side, format, AI calls, how it was read, why AI was asked) per file read
 
 
 def _find(entries, b, side):
@@ -99,6 +104,10 @@ def _find(entries, b, side):
     if b.no:
         for e in entries:
             if b.no in (e.ref, e.ref2):
+                return e
+    if b.ref:                                   # only the other party's number on the row (a hand-made sheet)
+        for e in entries:
+            if b.ref in (e.ref, e.ref2) and (e.dr - e.cr) == amt:
                 return e
     for e in entries:
         if e.date == b.date and (e.dr - e.cr) == amt:
@@ -174,16 +183,20 @@ def run_one(s: Scenario, w_fmt: str, c_fmt: str, mode: str, folder: Path, swap_u
     for bl in br.lines:
         got[bl.category] = got.get(bl.category, 0) + bl.amount
     exp = s.expected()
-    for cat in ("opening", "tds", "not accounted", "timing"):
+    for cat in ("opening", "tds", "not accounted", "timing", "amount"):     # amount: 'Amount differs' lines
         if abs(got.get(cat, 0) - exp.get(cat, 0)) > TOL:
             out.fail("bridge", f"{cat} {got.get(cat, 0) / 100:,.2f}, truth {exp.get(cat, 0) / 100:,.2f}")
-    if abs(got.get("amount", 0)) > TOL:
-        out.fail("bridge", f"'amount differs' {got['amount'] / 100:,.2f}")
     if br.residual:
         out.fail("bridge", f"unexplained {br.residual / 100:,.2f}")
     w = health_warnings(res)
     if w:
         out.fail("warnings", w[0][:140])
+    if not swap_upload:              # the simple summary (page and Excel) must explain the whole difference too
+        from recon.simple import summary
+        sm = summary(W, C, s.customer)
+        if sm["unexplained"] or abs(sum(r["amount"] for r in sm["reasons"]) - sm["balances"]["difference"]) > 0.01:
+            out.fail("simple", f"reasons {sum(r['amount'] for r in sm['reasons']):,.2f} vs difference "
+                               f"{sm['balances']['difference']:,.2f}, unexplained {sm['unexplained']}")
     out.info["tiers"] = sorted({m.tier.split()[0] for m in res.matches})
     return out
 

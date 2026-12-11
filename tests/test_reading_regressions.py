@@ -215,3 +215,58 @@ def test_no_warning_on_a_clean_reconciliation(tmp_path):
     w, c = build(tmp_path)
     out = reconcile_ledgers(extract(w, "W", "B"), extract(c, "C", "B"), "B")
     assert health_warnings(out.res) == []
+
+
+# ------------------------------------------------------------------------------------------------ 5. payment check
+def test_payment_check_pairs_exact_receipts_first(tmp_path):
+    """An early receipt pays Rs 380 more than the opening dues. Before the fix that 380 was pushed onto the next
+    invoice and every later receipt shifted. Each later receipt pays one invoice exactly less 2% TDS (one of them
+    a rupee short of the paise-exact figure), so each must be matched, and the excess stay on the opening."""
+    import datetime as dt
+    from openpyxl import Workbook
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Ledger"
+    ws.append(["Date", "Particulars", "Vch Type", "Voucher Number", "Debit", "Credit", "Balance"])
+    bal = 1721300
+    ws.append(["Opening Balance", None, None, None, "17,213.00 Dr.", None, None])
+    rows = [(dt.date(2025, 4, 4), "sales", "250404-113", 2241500, 0), (dt.date(2025, 4, 4), "receipt", "RCPT-1", 0, 1759300),
+            (dt.date(2025, 5, 2), "sales", "250502-125", 2880700, 0), (dt.date(2025, 5, 17), "receipt", "RCPT-2", 0, 2203500),
+            (dt.date(2025, 6, 3), "receipt", "RCPT-3", 0, 2831900), (dt.date(2026, 1, 7), "sales", "260107-211", 60151930, 0),
+            (dt.date(2026, 2, 5), "receipt", "RCPT-4", 0, 59132300)]
+    for d, vt, no, dr, cr in rows:
+        bal += dr - cr
+        ws.append([d, "Messaging Wallet" if vt == "sales" else "ICICI Bank", vt, no, dr / 100 or None, cr / 100 or None,
+                   f"{abs(bal) / 100:.2f} {'Dr.' if bal >= 0 else 'Cr.'}"])
+    p = tmp_path / "w.xlsx"
+    wb.save(p)
+    chk = paycheck.analyse(str(p))
+    by = {x.invoice_no: x for x in chk.rows}
+    assert chk.mapped_by == "ledger"
+    assert [by[k].status for k in ("250404-113", "250502-125", "260107-211")] == ["matched"] * 3
+    assert by["Opening balance"].status == "excess" and by["Opening balance"].remaining == -38000
+
+
+def test_tally_prime_dr_cr_prefixes_on_opening_and_closing_rows(tmp_path):
+    """Tally Prime prints 'Dr Opening Balance' / 'Cr Closing Balance' where older Tally printed 'To' / 'By'. The
+    opening was read as an ordinary entry (opening 0.00 and a warning) until the prefix was recognised."""
+    rows = [("01-04-2025", "Dr Opening Balance", "", "", 0, 125000.00),
+            ("21-04-2025", "Cr Bank Account", "Payment", "1001", 125000.00, 0),
+            ("19-05-2025", "Dr (as per details)", "Purchase", "PB/25-26/07", 0, 2500.00)]
+    dr = sum(r[4] for r in rows)
+    cr = sum(r[5] for r in rows)
+    closing = cr - dr
+    path = tmp_path / "c.csv"
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Date", "Particulars", "Vch Type", "Vch No.", "Debit", "Credit"])
+        for r in rows:
+            w.writerow([r[0], r[1], r[2], r[3], f"{r[4]:.2f}" if r[4] else "", f"{r[5]:.2f}" if r[5] else ""])
+        w.writerow(["", "", "", "", f"{dr:.2f}", f"{cr:.2f}"])
+        w.writerow(["", "Dr Closing Balance", "", "", f"{closing:.2f}", ""])
+        w.writerow(["", "", "", "", f"{dr + closing:.2f}", f"{cr:.2f}"])
+    led = parse_file(str(path), "C")
+    assert led.opening == -12500000                     # a credit: the customer owes Walkover
+    assert led.confidence == "green"
+    assert not [e for e in led.entries if e.kind == "opening"]
+    assert led.first_date.isoformat() == "2025-04-21"

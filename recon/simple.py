@@ -1,0 +1,266 @@
+"""The simple reconciliation: what a person reads (the results page and the main Excel download).
+
+The full engine output (tiers, bridge, every entry) stays available as the detailed report, for checking. This
+module boils it down to the accounts team's own format, in three parts:
+
+  1. Balances     both books on the SAME date (the earlier of the two ledgers' last dates), and the difference.
+  2. Why          the difference in a few plain reasons, each with what to do; they add up to the difference.
+  3. Still due    invoice by invoice: invoice, TDS cut, amount after TDS, received, remaining. Only the invoices
+                  with something left; every invoice is on the second sheet.
+
+Pure maths on the extracted ledgers (W and C already in their right roles). Amounts out are rupees (2 decimals).
+"""
+from __future__ import annotations
+
+import copy
+from typing import Optional
+
+from .classify import INVOICE, TDS
+
+ROUND_OK = 200                    # Rs 2: a remaining amount this small is rounding, the invoice counts as paid
+
+
+def _rs(paise: int) -> float:
+    return round(paise / 100, 2)
+
+
+def _refs(item) -> list[str]:
+    if item is None:
+        return []
+    es = [item] if hasattr(item, "ref") else list(getattr(item, "w", [])) + list(getattr(item, "c", []))
+    return [e.ref or e.ref2 for e in es if getattr(e, "ref", "") or getattr(e, "ref2", "")]
+
+
+def _reason(bl, name: str) -> tuple[str, str]:
+    """A bridge line in plain words: (reason, what to do)."""
+    lab, cat = bl.label, bl.category
+    if cat == "opening":
+        if "before the counterparty's ledger starts" in lab or "before Walkover's ledger starts" in lab:
+            return ("Entries before the other side's statement starts (inside its opening balance)",
+                    "None: the other side's opening balance already includes them")
+        return ("Opening balance on the first day differs", f"Agree last year's closing balance with {name}")
+    if cat == "tds":
+        return ("TDS", "")                                     # split further by the caller
+    if "Booked twice" in lab:
+        return (f"Invoice booked twice by {name}", f"Ask {name} to reverse the second booking")
+    if "Receipt booked by Walkover" in lab or "Refund" in lab:
+        return (f"Payment / refund in Walkover's books, not in {name}'s", f"Ask {name} to book it")
+    if "Invoice booked by Walkover" in lab:
+        return (f"Walkover invoice not yet booked by {name}", f"Send the invoice to {name}")
+    if "Credit note issued by Walkover" in lab:
+        return (f"Walkover credit note not yet booked by {name}", f"Send the credit note to {name}")
+    if "Payment made by counterparty" in lab:
+        return (f"Payment by {name} not yet in Walkover's books", "Find the receipt in the bank and book it")
+    if "Credit/debit note raised by counterparty" in lab:
+        return (f"Debit / credit note raised by {name}, not in Walkover's books", f"Agree it with {name}")
+    if "counterparty" in lab and cat == "not accounted":
+        return (f"Entry in {name}'s books that Walkover does not have", f"Ask {name} what it is")
+    if cat == "timing":
+        return ("Entry after the other side's last date", "None: it will appear in the next statement")
+    if cat == "amount":
+        return (f"Invoice booked by {name} at a different amount", f"Agree the amount with {name}")
+    if cat == "posting":
+        return ("Invoice partly posted to another Walkover ledger", "Check Walkover's posting")
+    return ("Small rounding differences", "None")
+
+
+def summary(W, C, name: str, w_file: Optional[str] = None, c_file: Optional[str] = None) -> dict:
+    from .paycheck import check_row, ledger_rows
+    from .pipeline import reconcile_ledgers
+
+    # ---- both books on the same date
+    dates = [d for d in (W.last_date, C.last_date) if d]
+    asof = min(dates) if dates else None
+    Wa, Ca = copy.deepcopy(W), copy.deepcopy(C)
+    if asof:
+        Wa.entries = [e for e in Wa.entries if not e.date or e.date <= asof]
+        Ca.entries = [e for e in Ca.entries if not e.date or e.date <= asof]
+    left_out = [e for led in (W, C) for e in led.entries if asof and e.date and e.date > asof]
+    out = reconcile_ledgers(Wa, Ca, name, check_swap=False)
+    br = out.bridge
+    w_bal, c_bal = br.w_closing, br.c_closing_w
+
+    # ---- why: the bridge in a few plain reasons
+    reasons: dict[str, dict] = {}
+
+    def add(reason: str, action: str, amount: int, refs: list[str]):
+        r = reasons.setdefault(reason, {"reason": reason, "amount": 0, "action": action, "entries": []})
+        r["amount"] += amount
+        for x in refs:
+            if x and x not in r["entries"]:
+                r["entries"].append(x)
+
+    tds_total, tds_refs = 0, []
+    for bl in br.lines:
+        reason, action = _reason(bl, name)
+        refs = [x for it in bl.items for x in _refs(it)]
+        if reason == "TDS":
+            tds_total += bl.amount
+            tds_refs += refs
+        elif bl.amount:
+            add(reason, action, bl.amount, refs)
+    if tds_total:
+        # TDS the customer cut that Walkover has not booked yet. Part of it Walkover booked after the as-on date
+        # (its 26AS entries come in lump sums, after the quarter); the rest is not in 26AS yet.
+        later = sum(e.cr - e.dr for e in W.entries if e.kind == TDS and asof and e.date and e.date > asof)
+        later_refs = [e.ref for e in W.entries if e.kind == TDS and asof and e.date and e.date > asof and e.ref]
+        if tds_total < 0 and later > 0:
+            part = -min(later, -tds_total)
+            add(f"TDS cut by {name}, booked by Walkover after {asof:%d-%b-%Y}", "None: already in Walkover's books",
+                part, later_refs)
+            tds_total -= part
+        if tds_total < 0:
+            add(f"TDS cut by {name}, not yet in Walkover's books (not in 26AS yet)",
+                f"Check 26AS; if it is not there, ask {name} to deposit or correct the TDS", tds_total, tds_refs)
+        elif tds_total > 0:
+            add(f"TDS booked by Walkover is more than {name} cut", "Check the TDS entries against 26AS",
+                tds_total, tds_refs)
+    reason_list = sorted(reasons.values(), key=lambda r: -abs(r["amount"]))
+
+    # ---- invoice by invoice
+    # What the customer booked for each Walkover invoice, net of its own TDS: either booked net, or booked gross
+    # with a separate TDS journal against the invoice (linked by our invoice number, or its own entry number).
+    booked, key_to_ref = {}, {}
+    for m in out.res.matches:
+        if m.w and m.c and m.w[0].kind == INVOICE:
+            booked[m.w[0].ref] = booked.get(m.w[0].ref, 0) + m.c_amount
+            for e in m.w + m.c:
+                if e.inv_key:
+                    key_to_ref[e.inv_key] = m.w[0].ref
+    o = out.res.orient
+    for e in out.res.C.entries:
+        ref = key_to_ref.get(e.inv_key) if e.kind == TDS and e.inv_key else None
+        if ref in booked:
+            booked[ref] += o * (e.dr - e.cr)
+    rows, _notes = ledger_rows(Wa)
+    invoices = []
+    for x in rows:
+        check_row(x)
+        if x.is_opening and x.remaining == 0:
+            continue
+        after = booked.get(x.invoice_no)
+        if after is None or not (0 <= x.invoice - after <= 0.15 * x.invoice):
+            after = x.expected if x.expected is not None else x.invoice
+        tds = x.invoice - after
+        received = x.payment or 0
+        remaining = after - received
+        if abs(remaining) <= ROUND_OK:
+            status, remaining = "Paid", 0
+        else:
+            status = "Not paid" if not received else ("Short paid" if remaining > 0 else "Excess paid")
+        pct = round(tds / (x.invoice / 1.18) * 100) if tds and x.invoice else 0
+        invoices.append({"date": x.invoice_date, "invoice": x.invoice_no or "Opening balance",
+                         "amount": _rs(x.invoice), "tds_pct": pct, "tds": _rs(tds), "after_tds": _rs(after),
+                         "received_on": x.received_date, "received": _rs(received), "remaining": _rs(remaining),
+                         "status": status})
+    pending = [i for i in invoices if i["status"] != "Paid"]
+    tot = lambda rows_, k: round(sum(r[k] for r in rows_), 2)
+    return {
+        "customer": name, "as_on": asof.isoformat() if asof else None, "walkover_file": w_file, "customer_file": c_file,
+        "balances": {"walkover": _rs(w_bal), "customer": _rs(c_bal), "difference": _rs(c_bal - w_bal)},
+        "reasons": [{**r, "amount": _rs(r["amount"])} for r in reason_list],
+        "explained": _rs(sum(r["amount"] for r in reason_list)), "unexplained": _rs(br.residual),
+        "invoices": invoices, "pending": pending,
+        "totals": {k: tot(pending, k) for k in ("amount", "tds", "after_tds", "received", "remaining")},
+        "all_totals": {k: tot(invoices, k) for k in ("amount", "tds", "after_tds", "received", "remaining")},
+        "left_out": [{"side": "Walkover" if e.side == "W" else name, "date": e.date.isoformat(),
+                      "ref": e.ref or e.ref2 or "", "amount": _rs(abs(e.dr - e.cr)), "narration": e.narration[:60]}
+                     for e in left_out],
+    }
+
+
+# ============================================================================== the Excel a person reads
+INVOICE_HEADERS = ["Invoice date", "Invoice no.", "Invoice amount", "TDS %", "TDS cut", "Amount after TDS",
+                   "Received on", "Received", "Remaining", "Status"]
+
+
+def write_excel(s: dict, path: str) -> None:
+    """Two sheets: 'Reconciliation' (balances, why they differ, what is still due) and 'All invoices'."""
+    import datetime as dt
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    name = s["customer"]
+    bold, title, part = Font(bold=True), Font(bold=True, size=15), Font(bold=True, size=13)
+    head_fill = PatternFill("solid", fgColor="E8EEF7")
+    due_fill = PatternFill("solid", fgColor="FFF4CC")
+    thin = Side(style="thin", color="B7C3D4")
+    box = Border(top=thin, bottom=thin, left=thin, right=thin)
+    money = "#,##,##0.00;-#,##,##0.00"
+    asof = dt.date.fromisoformat(s["as_on"]) if s.get("as_on") else None
+    d = lambda iso: dt.date.fromisoformat(iso) if iso else None
+
+    def table(ws, r, headers, rows, money_cols, total=False, due=None):
+        for c, h in enumerate(headers, 1):
+            cell = ws.cell(r, c, h)
+            cell.font, cell.fill, cell.border = bold, head_fill, box
+            cell.alignment = Alignment(wrap_text=True, vertical="center")
+        for i, row in enumerate(rows, 1):
+            last = total and i == len(rows)
+            for c, v in enumerate(row, 1):
+                cell = ws.cell(r + i, c, v)
+                cell.border = box
+                cell.alignment = Alignment(wrap_text=c == 4 and len(headers) == 4, vertical="top")
+                if c in money_cols:
+                    cell.number_format = money
+                if isinstance(v, dt.date):
+                    cell.number_format = "DD-MMM-YY"
+                if last:
+                    cell.font = bold
+                elif due and due(row):
+                    cell.fill = due_fill
+        return r + len(rows) + 1
+
+    def inv_row(i):
+        return [d(i["date"]), i["invoice"], i["amount"], f"{i['tds_pct']}%", i["tds"], i["after_tds"],
+                d(i["received_on"]), i["received"], i["remaining"], i["status"]]
+
+    def total_row(t):
+        return ["Total", "", t["amount"], "", t["tds"], t["after_tds"], "", t["received"], t["remaining"], ""]
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Reconciliation"
+    ws["A1"] = f"Reconciliation: Walkover Web Solutions and {name}"
+    ws["A1"].font = title
+    ws["A2"] = (f"Both books compared as on {asof:%d-%b-%Y}. " if asof else "") + \
+        f"Amounts in rupees. A positive balance means {name} owes Walkover."
+    if s.get("left_out"):
+        ws["A3"] = "Left out (dated after that day): " + "; ".join(
+            f"{x['side']} {x['ref'] or x['narration']} {x['amount']:,.2f}" for x in s["left_out"][:6])
+
+    ws["A5"] = "1. Balances"
+    ws["A5"].font = part
+    b = s["balances"]
+    r = table(ws, 6, ["", "Amount"], [["Balance as per Walkover's books", b["walkover"]],
+                                      [f"Balance as per {name}'s books", b["customer"]],
+                                      ["Difference", b["difference"]]], {2}, total=True)
+
+    ws.cell(r + 1, 1, "2. Why the two balances differ").font = part
+    rows = [[x["reason"], x["amount"], x["action"], ", ".join(x["entries"][:12]) +
+             (f" and {len(x['entries']) - 12} more" if len(x["entries"]) > 12 else "")] for x in s["reasons"]]
+    rows.append(["Total explained", s["explained"], "", ""])
+    r = table(ws, r + 2, ["Reason", "Amount", "What to do", "Entries"], rows, {2}, total=True)
+    ws.cell(r, 1, f"Unexplained difference: {s['unexplained']:,.2f}" +
+            ("   (0: every rupee is explained)" if not s["unexplained"] else "   CHECK: should be 0"))
+
+    ws.cell(r + 2, 1, f"3. Still to be received from {name}, invoice by invoice (after TDS)").font = part
+    pend = [inv_row(i) for i in s["pending"]]
+    if pend:
+        r = table(ws, r + 3, INVOICE_HEADERS, pend + [total_row(s["totals"])], {3, 5, 6, 8, 9}, total=True,
+                  due=lambda row: row[9] != "Paid")
+    else:
+        ws.cell(r + 3, 1, "Nothing: every invoice is paid.")
+        r += 4
+    ws.cell(r, 1, "Every invoice, the paid ones too, is on the sheet 'All invoices'.")
+    for col, w in zip("ABCDEFGHIJ", (48, 16, 40, 44, 13, 17, 13, 16, 14, 13)):
+        ws.column_dimensions[col].width = w
+
+    ws2 = wb.create_sheet("All invoices")
+    ws2["A1"] = f"Every invoice to {name}: TDS cut, received and remaining"
+    ws2["A1"].font = part
+    table(ws2, 3, INVOICE_HEADERS, [inv_row(i) for i in s["invoices"]] + [total_row(s["all_totals"])],
+          {3, 5, 6, 8, 9}, total=True, due=lambda row: row[9] != "Paid")
+    for col, w in zip("ABCDEFGHIJ", (13, 16, 16, 8, 13, 17, 13, 16, 14, 13)):
+        ws2.column_dimensions[col].width = w
+    wb.save(path)

@@ -67,7 +67,7 @@ class Sheet:
 
 
 # --------------------------------------------------------------------------- parsing helpers
-_AMT_RE = re.compile(r"^\(?-?\s*(?:₹|rs\.?|inr)?\s*-?\s*[\d,]*\.?\d+\s*\)?\s*(dr\.?|cr\.?|d|c)?$", re.I)
+_AMT_RE = re.compile(r"^\(?-?\s*(?:₹|rs\.?|inr)?\s*-?\s*[\d,]*\.?\d+\s*\)?\s*-?\s*(dr\.?|cr\.?|d|c)?$", re.I)
 
 
 def to_paise(x: float) -> int:
@@ -88,6 +88,8 @@ def parse_amount(s: str):
         drcr = "Dr" if m.group(1).lower().startswith("d") else "Cr"
         t = t[: m.start()]
     neg = t.strip().startswith("(") and t.strip().endswith(")")
+    if re.search(r"\d\s*-\s*$", t):            # SAP and other ERPs: '1,18,000.00-' is negative
+        neg, t = True, re.sub(r"-\s*$", "", t.rstrip())
     t = re.sub(r"[()₹,\s]|rs\.?|inr", "", t, flags=re.I)
     if t.count("-") > 1 or not re.search(r"\d", t):
         return None
@@ -275,18 +277,71 @@ def _load_xls(path: Path) -> list[Sheet]:
     return out
 
 
-def _load_csv(path: Path) -> list[Sheet]:
-    raw = path.read_bytes()
+def _decode_text(raw: bytes) -> str:
+    """CSV bytes to text: UTF-16 ('Unicode text' from Excel, with a byte-order mark or many zero bytes), UTF-8,
+    then Windows-1252."""
+    if raw[:2] in (b"\xff\xfe", b"\xfe\xff") or (raw[:400].count(b"\x00") > len(raw[:400]) // 4):
+        for enc in ("utf-16", "utf-16-le", "utf-16-be"):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
     for enc in ("utf-8-sig", "cp1252", "latin-1"):
         try:
-            text = raw.decode(enc)
-            break
+            return raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    dialect = csv.Sniffer().sniff(text[:4096], delimiters=",;\t|")
+    return raw.decode("latin-1", errors="replace")
+
+
+def _delimiter(text: str) -> str:
+    """The delimiter: Python's guess, else the one that splits the first lines into the same, largest number of
+    fields (a one-column file gets ',')."""
+    try:
+        return csv.Sniffer().sniff(text[:4096], delimiters=",;\t|").delimiter
+    except csv.Error:
+        lines = [l for l in text.splitlines()[:30] if l.strip()]
+        best, best_score = ",", 0
+        for d in (",", ";", "\t", "|"):
+            counts = [len(next(csv.reader([l], delimiter=d))) for l in lines]
+            if not counts:
+                continue
+            common = max(set(counts), key=counts.count)
+            score = (common - 1) * counts.count(common)
+            if common > 1 and score > best_score:
+                best, best_score = d, score
+        return best
+
+
+_EXCEL_EPOCH = dt.date(1899, 12, 30)
+
+
+def _serial_dates(grid: list[list[Cell]]) -> None:
+    """A column headed '...date...' that holds whole numbers such as 45752 holds Excel date numbers (a CSV saved
+    from a sheet whose date cells had no date format). Turned into dates in place."""
+    for h in range(min(len(grid), 15)):
+        for c, cell in enumerate(grid[h]):
+            if not (isinstance(cell.value, str) and re.search(r"\bdate\b|\bdt\b", cell.value, re.I)):
+                continue
+            below = [row[c] for row in grid[h + 1:] if c < len(row) and row[c].value not in (None, "")]
+            nums = [x for x in below if isinstance(x.value, str) and re.fullmatch(r"\d{5}", x.value.strip())
+                    and 36526 <= int(x.value) <= 55153]                   # 2000-01-01 .. 2050-12-31
+            if nums and len(nums) >= 0.8 * len(below):
+                for x in nums:
+                    d = _EXCEL_EPOCH + dt.timedelta(days=int(x.value))
+                    grid[x.r][x.c] = type_cell(Cell(x.r, x.c, d.isoformat()))
+        break_ok = any(isinstance(x.value, str) and re.search(r"\bdate\b", x.value, re.I) for x in grid[h])
+        if break_ok:
+            break
+
+
+def _load_csv(path: Path) -> list[Sheet]:
+    text = _decode_text(path.read_bytes())
+    delim = _delimiter(text)
     grid = []
-    for r, row in enumerate(csv.reader(text.splitlines(), dialect)):
+    for r, row in enumerate(csv.reader(text.splitlines(), delimiter=delim)):
         grid.append([type_cell(Cell(r, c, v if v != "" else None)) for c, v in enumerate(row)])
+    _serial_dates(grid)
     return [Sheet(path.stem, grid)]
 
 

@@ -37,7 +37,15 @@ These rules apply everywhere and explain most design choices.
 - **Google Sheets**: the link is fetched as an Excel workbook (`app/gsheets.py`). The sheet must be shared as
   "Anyone with the link can view". All tabs are fetched, so any tab can be picked.
 - **Every cell is typed**: date, amount, reference, text, status word ("paid", "pending") or empty.
-  Amounts accept Indian and Western grouping, brackets for negatives, ₹/Rs/INR, and Dr/Cr suffixes.
+  Amounts accept Indian and Western grouping, brackets or a trailing minus for negatives (SAP writes
+  `1,18,000.00-`), ₹/Rs/INR, and Dr/Cr suffixes.
+- **CSV**: UTF-8, Windows-1252 and UTF-16 (Excel's "Unicode text") are read; the delimiter is guessed, and when
+  Python's guess fails the one that splits the first lines most evenly is used. A column headed "date" that holds
+  5-digit numbers (45752) holds Excel date numbers and is read as dates.
+- **Headers**: a two-row header (a merged "Transactions" or "Amount" over "Debit | Credit") is read as one. A PDF
+  heading that names two columns ("Debit Credit", because headings are printed left-aligned and numbers
+  right-aligned) is split over the unlabelled number column beside it. In a short ledger a column with a single
+  amount still counts.
 
 ### 2.2 Reading dates correctly (`recon/grid.py`)
 
@@ -69,9 +77,30 @@ PDFs must be exported from accounting software (Tally, SAP, a portal). Scans are
 
 ## 3. Two-party reconciliation
 
-### 3.1 Step 1: Extraction (AI reads structure; code copies data)
+### 3.1 Step 1: Extraction (rules first; AI reads structure only when needed; code copies data)
 
-`recon/extract.py`, `recon/ai.py`, `recon/pipeline.py`
+`recon/autoread.py`, `recon/extract.py`, `recon/ai.py`, `recon/pipeline.py`
+
+**Which reader (`EXTRACTION=auto`, the default).** For each file:
+1. a layout AI once read and the file's own numbers proved is matched by its exact header row and reused: no AI;
+2. otherwise the rules read the file (reusing a saved rules layout). Proven by the file's own totals and balances,
+   with no doubt below: done, no AI;
+3. a doubt about the reading (not proven, no table found, an opening balance row among the entries, 30%+ of
+   Walkover's invoices without a number, dates that could be day- or month-first with nothing in the file to
+   settle it) → AI reads the whole file (steps A and B below; the page-image reader for a PDF). The AI's reading
+   is kept only if it scores better (proof level first, then fewer doubts); a proven AI layout is saved;
+   a doubt only about the labels (20%+ of rows no rule could label) → AI labels the rows (step B) and the rules'
+   reading stays;
+4. if AI does no better, the rules' reading is kept and the layout is remembered, so AI is not asked again for it.
+   If AI is unavailable or fails, the rules' reading is kept with a note.
+
+Step 1 of the web app shows for each ledger "Read by rules", "Read with AI", "Read by rules, rows labelled by AI"
+or "Read with a saved AI layout", and why AI was asked. Columns set by the user are always followed without AI.
+`EXTRACTION=ai` sends every file to AI (steps A and B); `EXTRACTION=rules` never sends anything to AI.
+On the three real ledger pairs, auto read every file with rules in about a second each and made no AI call; AI on
+every file took 10 to 15 seconds per file and gave the same result.
+
+The AI steps:
 
 **Step A: structure (one AI request per file).** The AI sees each sheet's top and bottom rows and returns a
 fixed extraction format: which sheet is the ledger, its table(s) (header row, first and last data row), which
@@ -169,6 +198,13 @@ When the double-check overrides the vote, the reconciliation notes say so.
 | **Self-cancelling sets** | Entries on one side, same date, net to zero | Entry and reversal |
 | **T9 Period totals** | Month or quarter totals agree when one side has no references | Summary-level ledgers |
 
+#### Credit notes and duplicates
+
+A credit or debit note whose reference column holds the number of an invoice in the same ledger adjusts that
+invoice: it refers to it but keeps its own number, so it pairs with the other side's note instead of being merged
+into the invoice. When the counterparty booked one invoice twice (two bookings with our number, each the whole
+invoice), the nearest booking is paired and the other is listed as "Booked twice by counterparty".
+
 #### T6: invoices booked under the counterparty's own number
 
 Some counterparties book our invoice:
@@ -208,8 +244,11 @@ If no ratio repeats on 3 invoices, nothing is paired and the entries stay open a
   wrong role can be typed wrongly) and reconciles them; the result shows a banner naming each file and the reason,
   and step 1 and the Excel report show each file in its right place. The command line does the same.
 - **Ledgers that do not belong together** (different companies, a wrong file, or periods that do not overlap):
-  when fewer than 20% of the entries of both ledgers together pair with the other side (each side with at least 2
-  entries, one with at least 4), the green "Reconciled" box is not shown. A red "Check before relying on this
+  when under 20% of the larger ledger's entries pair and under 60% of the smaller one's (each side with at least
+  2 entries, one with at least 4), the green "Reconciled" box is not shown. A real but short ledger (only the last
+  quarter) pairs mostly, so it is not flagged. For the swap check, SAP document codes count as words: RE/KZ/KG are
+  a vendor account (the customer's books), DR/DZ/DG a customer account (Walkover's); on a tiny file two telling
+  words are enough when they agree with the other file. A red "Check before relying on this
   result" box says so instead; every entry would otherwise be an open item and the bridge would still close.
 
 ### 3.5 Step 5: The bridge (`recon/bridge.py`)
@@ -226,6 +265,7 @@ problem, never to a silent reconciliation error.
 | Opening | Opening balance difference; counterparty invoice dated before Walkover's ledger period (sits in Walkover's opening balance) |
 | Posting | Invoice partly posted to another Walkover ledger |
 | Timing | Walkover invoice / receipt after the counterparty's last entry; counterparty entry after Walkover's last entry |
+| Period | One ledger starting more than 15 days after the other (a customer who sent only its last quarter): entries before its first date are "inside its opening balance" (category opening), not missing from it |
 | Not accounted | Invoice booked by Walkover, not yet accounted by counterparty · Credit note issued by Walkover, not yet accounted by counterparty · Receipt booked by Walkover, not shown in counterparty's ledger · Entry booked by counterparty, not yet accounted in Walkover's books · Payment made by counterparty, not yet accounted in Walkover's books · Credit/debit note raised by counterparty, not yet accounted in Walkover's books |
 | TDS | TDS deducted by counterparty on invoice (rate, base) · TDS deducted by counterparty (invoice booked net) · TDS as per 26AS booked by Walkover · Counterparty deduction / adjustment journal against an invoice |
 | Amount / rounding | Amount differs (with reference match); rounding |
@@ -238,34 +278,39 @@ problem, never to a silent reconciliation error.
 - **Per financial year**: deductions by the counterparty vs Walkover's TDS entries (26AS). A deduction is moved
   to the year of its provision month only when that makes the years agree better.
 
-### 3.7 What the user sees
+### 3.7 What the user sees: the simple reconciliation (`recon/simple.py`)
 
-- **Unexplained difference = 0**: one green **"Reconciled"** box with the Excel download. If any entry is still
-  not accounted by one side, it is listed inside the box under **"Open reconciling items"**; it is never hidden.
-  The other explained lines (opening balance difference with both openings, TDS, part-postings) are listed under
-  **"Other differences"**.
-- **Check before relying on this result** (`recon/health.py`): a bridge always closes, so a zero alone does not
-  prove the reading. A red box warns when Walkover's invoices were read without numbers, when the same invoices
-  are open on both sides (close dates, amounts a few percent apart), or when an opening balance sits among the
-  entries. The command line prints the same warnings.
-- **Otherwise**: closing balances, the bridge, TDS by year, and tabs for matched, unmatched and chains.
+The page and the main Excel download are in the accounts team's own format, three parts:
+
+1. **Balances**: both books on the **same date**, the earlier of the two ledgers' last dates (a customer's
+   statement usually ends before Walkover's ledger). Entries after that date are listed as left out. Then the
+   balance as per Walkover, as per the customer, and the difference.
+2. **Why the two balances differ**: the bridge in a few plain reasons, each with what to do, adding up to the
+   difference (unexplained must be 0). The TDS lines are one reason, split in two: TDS the customer cut that
+   Walkover booked after that date (its 26AS entries come in lump sums after the quarter), and TDS not yet in
+   Walkover's books (not in 26AS yet).
+3. **Still to be received**: invoice by invoice, only those with something left: invoice amount, TDS %, TDS cut,
+   amount after TDS, received on, received, remaining, status. The TDS cut is what the customer actually deducted
+   (booked net, or booked gross with its own TDS journal against the invoice); receipts are applied as in the
+   payment check (exact receipts first). Every invoice is listed too, the paid ones included.
+
+Numbers are shown plainly (a minus sign, not red): TDS on an invoice is how it was settled, not a mismatch. The
+green "Reconciled" box appears only when the reasons explain every rupee and the ledgers belong together.
+
+The engine's full breakdown (every pair and tier, every bridge line with where to find its entries, TDS by year)
+stays on the page, folded under "Detailed breakdown", and as the detailed workbook.
 
 **Where to find every difference** (`recon/details.py`): every bridge line carries the entries behind it, each
-described so it can be found without searching: the **uploaded file's own name**, its **tab** and the **row**
-number (for a PDF, the line of the statement), then the date, the voucher / invoice number (on the counterparty's
-side also their own voucher number), the amount and a short narration. For example:
-`Walkover ledger (1).xlsx › tab "Ledger" › rows 126-127 · 04-Dec-23 · CR-231204-1`. Matched pairs show both
-files, joined by ↔. On screen the open items list their entries under each line, and every line of the full
-bridge opens to show its entries.
+described so it can be found without searching: the uploaded file's own name, its tab and the row number (for a
+PDF, the line of the statement), then the date, the voucher / invoice number, the amount and a short narration.
 
-### 3.8 The Excel report (`recon/report.py`)
+### 3.8 The Excel downloads (`recon/simple.py`, `recon/report.py`)
 
-Rebuilt from the saved extractions on every download (never stored, always consistent with the current logic):
-summary bridge with live formulas and a "Where to find it" column, a **Bridge details** sheet listing every entry
-behind every bridge line, TDS by year, matches (with tier and explanation), unmatched entries, parse
-report, and both ledgers' normalised entries.
-
----
+- **Reconciliation** (the main download, two sheets): "Reconciliation" with the three parts above, and "All
+  invoices". Rebuilt from the saved extractions on every download.
+- **Detailed workbook, for checking** (`report-detailed.xlsx`): summary bridge with live formulas and "Where to
+  find it", Bridge details, TDS by year, matches with tier and explanation, unmatched entries, parse report, and
+  both ledgers' normalised entries.
 
 ## 4. Payment check (single ledger)
 
@@ -301,10 +346,12 @@ skipped.
 
 5. **Ledger files** (Tally, Zoho...: invoices and receipts on separate rows, no "payment received" column): when the
    columns above cannot be read, the file is read with the two-party reader (`parser.py`, proven by its own
-   balances and totals). Lines with the same invoice number and date are one invoice. Each receipt, oldest first,
-   is applied to: an invoice it pays exactly (less 2% / 10% TDS, TDS rounded or exact, or in full) or exactly what
-   is left on a part-paid one; else several invoices it pays together (up to 4); else one invoice it pays up to 10%
-   short (a part payment); else the oldest open invoices. Credit notes reduce the invoice they name. TDS booked from
+   balances and totals). Lines with the same invoice number and date are one invoice. First, across the whole
+   year, each receipt that pays one invoice exactly (less 2% / 10% TDS, TDS rounded or exact, or in full, within
+   Rs 2) is paired with it, nearest dates first, one receipt per invoice; so one receipt that over- or under-pays
+   cannot shift every later receipt. Then each remaining receipt, oldest first: exactly what is left on a part-paid
+   invoice; else several invoices it pays together (up to 4); else one invoice it pays up to 10% short (a part
+   payment); else the oldest open invoices, any excess staying on the last one it reached. Credit notes reduce the invoice they name. TDS booked from
    26AS, an opening credit and refunds are listed in the notes, not applied.
 
 ### 4.2 The check on each invoice (maths only)
@@ -313,7 +360,7 @@ skipped.
   Example: 1,18,000 ÷ 1.18 × 2% = 2,000, so the expected payment is 1,16,000.
 - **Expected payment** = invoice − TDS.
 
-The payment is compared, within ₹1, in this order:
+The payment is compared, within ₹2 (payers round the payment and the TDS separately), in this order:
 
 | Order | Payment equals | Result |
 | --- | --- | --- |
@@ -375,10 +422,14 @@ Embarko holds no data, only a cache that can be rebuilt.
 
 ## 8. Tests
 
-Run: `.venv/bin/python -m pytest -q` (about 570 tests, 1 minute). All data is synthetic; real customer files are
+Run: `.venv/bin/python -m pytest -q` (about 1,700 tests, 2 minutes). All data is synthetic; real customer files are
 never committed (keep them in `private-samples/`, which git ignores).
 
-- **Format matrix** (`tests/test_format_matrix.py`): 8 business scenarios with a worked answer
+- **Format matrix** (`tests/test_format_matrix.py`): 19 business scenarios (including a disputed amount, 0.1% TDS,
+  a duplicate booking, a bounced cheque, last year's invoice, GST left out, an unbooked credit note, mixed TDS rates
+  and a customer ledger covering only the last quarter) in 24 customer formats (including SAP with trailing minus,
+  UTF-16 CSV, Excel date numbers, two-row headers, old .xls and a ruled portal PDF); Walkover's own ledger in every
+  format too. Originally 8 business scenarios with a worked answer
   (`tests/scenario_truth.py`: net-of-TDS booking, 10% TDS journals, the customer's own numbering, opening
   difference, part and combined payments, cancel and re-bill, a year of volume, no references) written in 13
   customer formats and 3 Walkover formats (`tests/scenario_formats.py`: Tally Excel and PDF, Zoho, SAP, Busy,
@@ -391,6 +442,11 @@ never committed (keep them in `private-samples/`, which git ignores).
   against another customer's ledger must be flagged; correct uploads must never be swapped or flagged.
 - **Imperfect AI**: the AI answer is spoiled (invoice number dropped or misplaced, Debit/Credit swapped, header
   off by one, no balance, narration as the number, wrong sheet); the result must still be right.
+- **Speed**: the one-to-many search (T5) drops any branch that can no longer reach the target. It returns exactly
+  what the exhaustive search did (a test compares them), but two unrelated 2,000-entry ledgers take about 6 seconds
+  instead of a minute.
+- **Known limit**: a US-style (MM/DD) export whose every day is 12 or less reads equally well both ways; without
+  the AI's answer the rule-based reader cannot tell (marked as an expected failure in the tests).
 - **Payment check matrix** (`tests/paycheck_matrix.py`): invoice registers with different header wordings and
   ledgers in 8 formats; every outcome (2%, 10%, full, part payments, combined, short, unpaid, credit note).
 - Unit tests for each tier, the payment check, sign-in and the reading regressions from real files.

@@ -6,6 +6,7 @@ closing), subtotal rows, and GL dumps that contain every account (party filter).
 from __future__ import annotations
 
 import datetime as dt
+import contextvars
 import re
 from dataclasses import dataclass, field
 from typing import Optional
@@ -146,8 +147,9 @@ def _is_control(sheet: Sheet, r: int, t: Table, has_date: bool) -> Optional[str]
 
 
 def _untally(text: str) -> str:
-    """Tally prints 'To' (debit) and 'By' (credit) before the account: 'To Opening Balance', 'By Closing Balance'."""
-    return re.sub(r"^\s*(to|by)\s+", "", text or "", flags=re.I)
+    """Tally prints 'To' (debit) and 'By' (credit) before the account: 'To Opening Balance', 'By Closing Balance'.
+    Tally Prime prints 'Dr' and 'Cr' instead: 'Dr Opening Balance', 'Cr Closing Balance'."""
+    return re.sub(r"^\s*(to|by|dr\.?|cr\.?)\s+", "", text or "", flags=re.I)
 
 
 def _first_amount(sheet: Sheet, r: int, t: Table) -> Optional[int]:
@@ -361,6 +363,17 @@ def _new_entry(sheet: Sheet, r: int, t: Table, side: str, idx: int, date, dr: in
 
 
 # --------------------------------------------------------------------------- party filter
+# The counterparty's name as the user typed it, for picking its account out of a GL dump of Walkover's books.
+# Set by pipeline.extract for the duration of one extraction (a context variable, so threads do not mix).
+PARTY_HINT: "contextvars.ContextVar[str]" = contextvars.ContextVar("party_hint", default="")
+_NAME_NOISE = {"pvt", "private", "ltd", "limited", "llp", "the", "and", "co", "company", "india", "inc", "corp",
+               "corporation", "pvt.", "ltd.", "m/s", "ms"}
+
+
+def _name_words(name: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", (name or "").lower()) if len(w) >= 3 and w not in _NAME_NOISE}
+
+
 def party_filter(entries: list[Entry], t: Table) -> tuple[list[Entry], Optional[str], list[Entry]]:
     """For GL dumps that list every account: keep only the party (control) account rows."""
     if "account" not in t.roles:
@@ -376,6 +389,17 @@ def party_filter(entries: list[Entry], t: Table) -> tuple[list[Entry], Optional[
     accts: dict[str, list[Entry]] = {}
     for e in entries:
         accts.setdefault(e.account, []).append(e)
+    # Walkover's GL dump of every customer: the account named like the counterparty the user typed
+    hint = _name_words(PARTY_HINT.get())
+    if entries and entries[0].side == "W" and hint and len(accts) >= 2:
+        scored = sorted(((len(hint & _name_words(a)) / len(hint), a) for a in accts), reverse=True)
+        if scored[0][0] >= 0.5 and (len(scored) == 1 or scored[1][0] < scored[0][0]):
+            best = scored[0][1]
+            keep = accts[best]
+            rest = [e for e in entries if e.account != best]
+            for i, e in enumerate(keep):
+                e.idx = i
+            return keep, best, rest
     # the customer's ledger is about Walkover: in a dump of every vendor, Walkover's own account is the one
     named = [a for a in accts if re.search(r"walk\s*over", a or "", re.I)]
     if entries and entries[0].side == "C" and len(accts) >= 2 and len(named) == 1:

@@ -282,6 +282,15 @@ def start_reconcile(run_id: str, background: BackgroundTasks, user: dict = Depen
 
 @app.get("/api/runs/{run_id}/report.xlsx")
 def download(run_id: str, request: Request):
+    return _report(run_id, request, detailed=False)
+
+
+@app.get("/api/runs/{run_id}/report-detailed.xlsx")
+def download_detailed(run_id: str, request: Request):
+    return _report(run_id, request, detailed=True)
+
+
+def _report(run_id: str, request: Request, detailed: bool):
     try:
         auth.current_user(request)
     except HTTPException:            # a link opened from the reconciliations table: sign in, then the run page
@@ -290,12 +299,13 @@ def download(run_id: str, request: Request):
     if run.get("status") != "done":
         raise HTTPException(404, "Report not ready")
     try:
-        data = build_report(run)
+        data = build_report(run, detailed=detailed)
     except FileNotFoundError as exc:
         raise HTTPException(404, f"Report not available: {exc}")
     fname = re.sub(r"[^A-Za-z0-9]+", "_", run["counterparty"]).strip("_") or "counterparty"
+    kind = "Reconciliation_details" if detailed else "Reconciliation"
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    headers={"Content-Disposition": f'attachment; filename="Reconciliation_{fname}.xlsx"'})
+                    headers={"Content-Disposition": f'attachment; filename="{kind}_{fname}.xlsx"'})
 
 
 # ------------------------------------------------------------------------ payment checks (one Walkover ledger)

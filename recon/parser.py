@@ -89,6 +89,10 @@ def _parse_sheet(sheet: Sheet, side: str, path: str, store: Optional[ProfileStor
                 t.notes.append(f"Known format {fp} (seen {fmt.get('uses', 1)} time(s)); saved column roles reused.")
             else:
                 t.roles, t.layout = detected
+    for t in tables:              # how the date order (day or month first) was settled: proof, sequence or a guess
+        info = sheet.date_info.get(t.roles.get("date"))
+        if info:
+            t.meta["date_basis"] = info[1]
     tables = [t for t in tables if t.layout != "unknown"]
     if not tables:
         return None
@@ -193,7 +197,7 @@ def _newest_first(entries) -> bool:
     ds = [e.date for e in entries if e.date]
     down = sum(1 for a, b in zip(ds, ds[1:]) if b < a)
     up = sum(1 for a, b in zip(ds, ds[1:]) if b > a)
-    return down >= 2 and down > 2 * up
+    return (down >= 2 and down > 2 * up) or (down >= 1 and up == 0)   # dates that only ever go down
 
 
 def _implied_opening(entries, ctl, rd) -> Optional[int]:

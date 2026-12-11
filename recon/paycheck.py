@@ -9,7 +9,7 @@ Reading the file
 Checking each row (maths only, amounts in paise)
   TDS is a percentage of the taxable value (invoice / 1.18, i.e. before 18% GST), rounded to the rupee.
   Expected receipt = invoice - TDS. The payment is tried against 2% TDS, then 10% TDS, then 0% (paid in full).
-  Within Rs 1 of one of them -> remaining 0. Otherwise remaining = expected receipt - payment, using the rate the
+  Within Rs 2 of one of them -> remaining 0. Otherwise remaining = expected receipt - payment, using the rate the
   sheet's own TDS column shows for that row (2% when it shows none). No payment -> the whole expected receipt.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ from typing import Optional
 from .grid import AMOUNT, DATE, EMPTY, Cell, Sheet, load
 
 GST = 1.18
-TOL = 100                                   # Rs 1, in paise
+TOL = 200                                   # Rs 2, in paise: payers round the payment and the TDS separately
 TRY_RATES = (("2%", 2), ("10%", 10))        # tried in this order; then "paid in full" (0%)
 ROLES = ("invoice_date", "invoice_no", "invoice_amount", "tds", "net", "received_date", "payment", "remaining")
 LABELS = {"invoice_date": "Invoice date", "invoice_no": "Invoice number", "invoice_amount": "Invoice amount",
@@ -206,8 +206,9 @@ def check_row(x: Row) -> Row:
     x.rate, x.expected = default, expected[default]
     x.remaining = expected[default] - x.payment
     x.status = "short" if x.remaining > 0 else "excess"
-    x.note = (f"Short by {x.remaining / 100:,.2f} against invoice less {default} TDS" if x.remaining > 0
-              else f"Paid {-x.remaining / 100:,.2f} more than invoice less {default} TDS")
+    what = "the opening balance" if x.is_opening else f"invoice less {default} TDS"
+    x.note = (f"Short by {x.remaining / 100:,.2f} against {what}" if x.remaining > 0
+              else f"Paid {-x.remaining / 100:,.2f} more than {what}")
     return x
 
 
@@ -430,19 +431,12 @@ class _Ledgerish:
     confidence: str
 
 
-def read_ledger(path: str, sheet_name: Optional[str] = None) -> Optional[_Ledgerish]:
-    """Read a ledger file and turn it into invoice rows with the receipts applied. None if it is not a ledger."""
-    from .classify import CN, INVOICE, PAYMENT, REFUND, TDS, classify
-    from .parser import parse_file
-    try:
-        led = parse_file(path, "W", sheet_name)
-    except Exception:
-        return None
-    classify(led.entries, led.party_account or "")
+def ledger_rows(led) -> tuple[list[Row], list[str]]:
+    """Invoice rows of a classified Walkover ledger, with each receipt applied to the invoice(s) it pays. Used by the
+    payment check (read_ledger) and by the reconciliation's simple summary (recon/simple.py)."""
+    from .classify import CN, INVOICE, PAYMENT, REFUND, TDS
     invoices = [e for e in led.entries if e.kind == INVOICE and e.dr > e.cr]
     receipts = [e for e in led.entries if e.kind in (PAYMENT, REFUND) and e.cr > e.dr]
-    if not invoices or not receipts:
-        return None
     notes = [f"Read as a ledger: invoices and receipts are separate rows ({len(invoices)} invoice lines, "
              f"{len(receipts)} receipts). Each receipt is applied to the invoice(s) it pays."]
 
@@ -476,31 +470,62 @@ def read_ledger(path: str, sheet_name: Optional[str] = None) -> Optional[_Ledger
             return 0
         return net - (x.payment or 0)
 
-    for rc in sorted(receipts, key=lambda e: (e.date or dt.date.min, e.idx)):
+    # 1. Across the whole year first: each receipt that pays one invoice exactly (less 2% / 10% TDS, or in full)
+    #    is paired with it, nearest dates first, one receipt per invoice. Done before anything else, so one
+    #    receipt that over- or under-pays cannot shift every later receipt onto the wrong invoice.
+    import numpy as np
+    from scipy.optimize import linear_sum_assignment
+    receipts = sorted(receipts, key=lambda e: (e.date or dt.date.min, e.idx))
+    exact: dict[int, Row] = {}
+    if rows:
+        cost = np.full((len(receipts), len(rows)), 1e9)
+        for i, rc in enumerate(receipts):
+            for j, x in enumerate(rows):
+                if x.invoice_date and rc.date and x.invoice_date > rc.date.isoformat():
+                    continue                                  # a receipt does not pay a later invoice
+                if _fits(rc.cr - rc.dr, x.invoice, x.is_opening):
+                    gap = (rc.date - dt.date.fromisoformat(x.invoice_date)).days if x.invoice_date and rc.date else 0
+                    cost[i, j] = gap
+        for i, j in zip(*linear_sum_assignment(cost)):
+            if cost[i, j] < 1e9:
+                exact[i] = rows[j]
+
+    for i, rc in enumerate(receipts):
+        amount = rc.cr - rc.dr
+        if i in exact:
+            x = exact[i]
+            x.payment = (x.payment or 0) + amount
+            x.received_date = rc.date.isoformat() if rc.date else x.received_date
+            x.applied.append(f"{rc.ref or 'receipt'} {rc.date.strftime('%d-%b-%y') if rc.date else ''}".strip()
+                             + f": {amount / 100:,.2f}")
+            x.status = "closed"
+    for i, rc in enumerate(receipts):
+        if i in exact:
+            continue
         amount = rc.cr - rc.dr
         tag = f"{rc.ref or 'receipt'} {rc.date.strftime('%d-%b-%y') if rc.date else ''}".strip()
         due = [x for x in rows if owed(x) > TOL and (not x.invoice_date or not rc.date
                                                      or x.invoice_date <= rc.date.isoformat())]
         unpaid = [x for x in due if not x.payment]
-        # 1. exactly one invoice: less 2% / 10% TDS or in full, or exactly what is left on a part-paid one
+        # 2. exactly one invoice not yet paired, or exactly what is left on a part-paid one
         single = next((x for x in unpaid if _fits(amount, x.invoice, x.is_opening)), None) or \
             next((x for x in due if x.payment and abs(amount - owed(x)) <= TOL), None)
         targets: list = []
         closes = False
         if single is not None:
             targets, closes = [(single, amount)], True
-        # 2. several invoices paid together
+        # 3. several invoices paid together
         elif (combo := _together(amount, unpaid)) is not None:
             share = [x.invoice for x in combo]
             targets = [(x, amount * s // sum(share)) for x, s in zip(combo, share)]
             targets[-1] = (targets[-1][0], amount - sum(a for _, a in targets[:-1]))
             closes = True
-        # 3. a short payment of one invoice: up to 10% less than what is owed on it (oldest first)
+        # 4. a short payment of one invoice: up to 10% less than what is owed on it (oldest first)
         elif (near := next((x for x in due if 0.9 * owed(x) <= amount < owed(x)), None)) is not None:
             targets = [(near, amount)]
             notes.append(f"Receipt {tag} of {amount / 100:,.2f} is a part payment of "
                          f"{near.invoice_no or 'the opening balance'} (owed {owed(near) / 100:,.2f} after TDS).")
-        # 4. first in, first out over what is still owed
+        # 5. first in, first out over what is still owed; any excess stays on the last invoice it reached
         else:
             left = amount
             for x in due:
@@ -537,6 +562,23 @@ def read_ledger(path: str, sheet_name: Optional[str] = None) -> Optional[_Ledger
     if refunds:
         notes.append("Paid back to the customer: " + ", ".join(f"{e.ref or e.narration[:20]} "
                                                                f"{(e.dr - e.cr) / 100:,.2f}" for e in refunds) + ".")
+    return rows, notes
+
+
+def read_ledger(path: str, sheet_name: Optional[str] = None) -> Optional[_Ledgerish]:
+    """Read a ledger file and turn it into invoice rows with the receipts applied. None if it is not a ledger."""
+    from .classify import CN, INVOICE, PAYMENT, REFUND, TDS, classify
+    from .parser import parse_file
+    try:
+        led = parse_file(path, "W", sheet_name)
+    except Exception:
+        return None
+    classify(led.entries, led.party_account or "")
+    invoices = [e for e in led.entries if e.kind == INVOICE and e.dr > e.cr]
+    receipts = [e for e in led.entries if e.kind in (PAYMENT, REFUND) and e.cr > e.dr]
+    if not invoices or not receipts:
+        return None
+    rows, notes = ledger_rows(led)
     t0 = led.tables[0] if led.tables else None
     return _Ledgerish(True, rows, notes, (t0.header_row + 1) if t0 else None, led.sheet, led.confidence)
 
@@ -571,7 +613,7 @@ def write_output(src: str, ext: str, chk: "Check | dict", out: str) -> None:
     else:
         wb = openpyxl.Workbook()
         ws = wb.active
-        ws.title = (d["sheet"] or "Sheet1")[:31]
+        ws.title = (re.sub(r"[\\/?*:\[\]]", " ", d["sheet"] or "") or "Sheet1")[:31]
         for sh in load(src):
             if sh.name == d["sheet"]:
                 for r in sh.rows:
