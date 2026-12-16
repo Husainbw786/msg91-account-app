@@ -50,6 +50,17 @@ ACCOUNT_MAP = [
     (re.compile(r"bank|cash", re.I), PAYMENT),
     (re.compile(r"provision|igst|cgst|sgst|round", re.I), JOURNAL),
 ]
+# The GST charged on a sale: an entry with no voucher type whose own lines are the sale and its "IGST (GST18)" /
+# CGST / SGST line (Walkover's export without the Vch Type column). That is an invoice, not a tax journal. GST input
+# credit, reversals, provisions and round-offs stay journals.
+GST_LINE_RE = re.compile(r"\b(igst|cgst|sgst|utgst)\b", re.I)
+NOT_SALE_GST_RE = re.compile(r"input|itc|reversal|reverse|provision|round|payable|set\s*off|cash ledger|credit ledger",
+                             re.I)
+
+
+def _gst_on_sale(e: Entry) -> bool:
+    return bool(not e.vtype and e.account and GST_LINE_RE.search(e.account)
+                and not NOT_SALE_GST_RE.search(" ".join([e.account, e.narration])))
 
 # Walkover / most Indian invoice numbers: YYMMDD-N or YYYYMMDD-N
 DATE_KEY_RE = re.compile(r"(?<![\dA-Za-z])(?:20)?(\d{2})(\d{2})(\d{2})-(\d{1,5})(?!\d)")
@@ -142,11 +153,15 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
             if rx.search(text):
                 v[k] += w
                 why[e.idx].append(f"keyword ({k})")
-        for rx, k in ACCOUNT_MAP:
-            if e.account and rx.search(e.account):
-                v[k] += 2
-                why[e.idx].append(f"account '{e.account[:25]}'")
-                break
+        if _gst_on_sale(e):
+            v[INVOICE] += 2
+            why[e.idx].append("sale line with its GST line")
+        else:
+            for rx, k in ACCOUNT_MAP:
+                if e.account and rx.search(e.account):
+                    v[k] += 2
+                    why[e.idx].append(f"account '{e.account[:25]}'")
+                    break
         if invoice_key_in(e.ref) and not prefix_of(e.ref):
             v[INVOICE] += 1
         if e.status.lower() in ("o/s", "os", "unpaid", "pending"):
@@ -190,7 +205,11 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
                 why[e.idx].append("on the payment side")
         k = v.most_common(1)[0][0]
         # direction sanity: an 'invoice' on the payment side is a payment against that invoice (Oracle AP)
-        if k == INVOICE and not on_inv_side and (e.dr or e.cr):
+        if k == INVOICE and not on_inv_side and (e.dr or e.cr) and _gst_on_sale(e) and v[PAYMENT] == 0:
+            # GST reversed on the other side of the ledger: a credit note against a sale, not a payment
+            k = CN
+            why[e.idx].append("sale and GST reversed: credit note")
+        elif k == INVOICE and not on_inv_side and (e.dr or e.cr):
             k = PAYMENT
             why[e.idx].append("invoice-type line on the payment side")
         if k == PAYMENT and on_inv_side and v[REFUND] == 0 and v[PAYMENT] < 3 and v[INVOICE]:

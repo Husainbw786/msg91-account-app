@@ -50,6 +50,9 @@ def doubts(led: Optional[Ledger], side: str) -> list[tuple[str, str]]:
         out.append((READING, f"an opening balance row sits among the entries (row {stray[0].rows[0]})"))
     if side == "W":
         inv = [e for e in led.entries if e.kind == INVOICE]
+        debits = [e for e in led.entries if e.kind != OPENING and e.dr > e.cr]
+        if not inv and len(debits) >= MIN_ROWS:
+            out.append((READING, f"none of its {len(debits)} debit entries was read as an invoice"))
         bare = [e for e in inv if not (e.inv_key or e.ref or e.ref2)]
         if len(bare) >= MIN_ROWS and len(bare) >= UNNUMBERED_SHARE * len(inv):
             out.append((READING, f"{len(bare)} of {len(inv)} invoices were read without an invoice number"))

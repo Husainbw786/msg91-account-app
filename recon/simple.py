@@ -120,13 +120,19 @@ def summary(W, C, name: str, w_file: Optional[str] = None, c_file: Optional[str]
     # ---- invoice by invoice
     # What the customer booked for each Walkover invoice, net of its own TDS: either booked net, or booked gross
     # with a separate TDS journal against the invoice (linked by our invoice number, or its own entry number).
+    # An invoice is known by its number; one without a number (an export with no voucher-number column) by its date,
+    # as ledger_rows joins the unnumbered lines of one day into one invoice.
+    def inv_id(ref: str, d) -> str:
+        return ref or f"@{d.isoformat() if hasattr(d, 'isoformat') else d}"
+
     booked, key_to_ref = {}, {}
     for m in out.res.matches:
         if m.w and m.c and m.w[0].kind == INVOICE:
-            booked[m.w[0].ref] = booked.get(m.w[0].ref, 0) + m.c_amount
+            k = inv_id(m.w[0].ref, m.w[0].date)
+            booked[k] = booked.get(k, 0) + m.c_amount
             for e in m.w + m.c:
                 if e.inv_key:
-                    key_to_ref[e.inv_key] = m.w[0].ref
+                    key_to_ref[e.inv_key] = k
     o = out.res.orient
     for e in out.res.C.entries:
         ref = key_to_ref.get(e.inv_key) if e.kind == TDS and e.inv_key else None
@@ -138,7 +144,7 @@ def summary(W, C, name: str, w_file: Optional[str] = None, c_file: Optional[str]
         check_row(x)
         if x.is_opening and x.remaining == 0:
             continue
-        after = booked.get(x.invoice_no)
+        after = booked.get(inv_id(x.invoice_no, x.invoice_date))
         if after is None or not (0 <= x.invoice - after <= 0.15 * x.invoice):
             after = x.expected if x.expected is not None else x.invoice
         tds = x.invoice - after
@@ -149,7 +155,7 @@ def summary(W, C, name: str, w_file: Optional[str] = None, c_file: Optional[str]
         else:
             status = "Not paid" if not received else ("Short paid" if remaining > 0 else "Excess paid")
         pct = round(tds / (x.invoice / 1.18) * 100) if tds and x.invoice else 0
-        invoices.append({"date": x.invoice_date, "invoice": x.invoice_no or "Opening balance",
+        invoices.append({"date": x.invoice_date, "invoice": "Opening balance" if x.is_opening else (x.invoice_no or "No number"),
                          "amount": _rs(x.invoice), "tds_pct": pct, "tds": _rs(tds), "after_tds": _rs(after),
                          "received_on": x.received_date, "received": _rs(received), "remaining": _rs(remaining),
                          "status": status})
