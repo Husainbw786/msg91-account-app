@@ -100,7 +100,14 @@ As with the ideas: add the case to the test bench first, then fix.
 
 ## F1. A short Walkover export shows no invoices in "Still to be received"
 
-Found on staging, 2026-12-11.
+Found on staging, 2026-12-11. **Fixed 2026-12-16** (not deployed yet): sale + IGST lines are invoices
+(`recon/classify.py`), a day's unnumbered lines are one invoice in the list (`recon/paycheck.py`, `recon/simple.py`),
+new tier T4b pairs an unnumbered invoice with the counterparty's booking by amount (gross, or less an exact TDS) and
+date (`recon/match.py`), a red warning asks for the full export and auto mode counts it as "in doubt"
+(`recon/health.py`, `recon/autoread.py`). Tests: `tests/test_short_export.py` (every scenario in a synthetic short
+export, plus the real Snitch pair when `private-samples/` is present). With the short exports of Snitch and Credo the
+reasons and amounts now equal those of the full exports. Limits: two invoices raised the same day show as one row,
+and an invoice booked at a disputed amount stays open on both sides (only the invoice number can tie it together).
 
 **What the user sees.** For Credo, section 3 "Still to be received" and "All invoices (1)" show only one row:
 "Opening balance, 17,213.00, Excess paid −380.00". None of Walkover's 12 invoices are listed. For Snitch the same

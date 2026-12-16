@@ -136,9 +136,11 @@ def test_ratio_fallback_pairs_invoices_with_same_day_add_ons_when_numbers_are_mi
     classify(W.entries)
     classify(C.entries)
     res = reconcile(W, C)
-    t6 = [m for m in res.matches if m.tier.startswith("T6")]
-    assert len(t6) == 4
-    may = next(m for m in t6 if m.c[0].ref == "PB/2")
+    # each booking pairs with its invoice: T4b (unnumbered invoice less an exact TDS, within 45 days) takes them
+    # before the ratio fallback T6 would; either way the pairs must be these
+    paired = [m for m in res.matches if m.c and m.c[0].ref.startswith("PB/")]
+    assert len(paired) == 4 and all(m.tier.startswith(("T4b", "T6")) for m in paired)
+    may = next(m for m in paired if m.c[0].ref == "PB/2")
     assert sorted(e.dr for e in may.w) == [1180, 236000000]             # the add-on went with its invoice
     assert not [e for e in res.unmatched_w if e.kind == "invoice"]
 
@@ -197,11 +199,12 @@ def test_payment_check_ledger_output_file(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ warnings
 def test_warning_when_the_same_invoices_are_open_on_both_sides(tmp_path):
-    # two invoices only: too few for the ratio fallback, so they stay open on both sides
+    # two invoices only, booked about 3.4% lower (not a TDS deduction): too few for the ratio fallback and no exact
+    # TDS for T4b, so they stay open on both sides
     wp = walkover_csv(tmp_path / "w.csv", [("05-04-2025", "sales", "", "SMS", 1180000, 0),
                                            ("05-05-2025", "sales", "", "SMS", 2360000, 0)])
-    cp = counterparty_csv(tmp_path / "c.csv", [("06-04-2025", "Purchase", "PB/1", "Walkover", 0, 1160000),
-                                               ("06-05-2025", "Purchase", "PB/2", "Walkover", 0, 2320000)])
+    cp = counterparty_csv(tmp_path / "c.csv", [("06-04-2025", "Purchase", "PB/1", "Walkover", 0, 1140000),
+                                               ("06-05-2025", "Purchase", "PB/2", "Walkover", 0, 2280000)])
     W, C = parse_file(wp, "W"), parse_file(cp, "C")
     classify(W.entries)
     classify(C.entries)

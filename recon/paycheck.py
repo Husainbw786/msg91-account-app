@@ -443,7 +443,9 @@ def ledger_rows(led) -> tuple[list[Row], list[str]]:
     # one row per invoice: lines with the same number on the same day are one invoice (an add-on raised with it)
     groups: dict = {}
     for e in invoices:
-        groups.setdefault((e.ref or f"#{e.idx}", e.date), []).append(e)
+        # without a number (an export with no voucher-number column), the lines of one day are one invoice: a sale and
+        # the small add-on raised with it, as the voucher number would have joined them
+        groups.setdefault((e.ref or "", e.date), []).append(e)
     rows: list[Row] = []
     if led.opening and led.opening > 0:          # dues brought forward are paid first
         rows.append(Row(row=(led.tables[0].header_row + 2) if led.tables else 1, invoice_no="Opening balance",
@@ -524,7 +526,7 @@ def ledger_rows(led) -> tuple[list[Row], list[str]]:
         elif (near := next((x for x in due if 0.9 * owed(x) <= amount < owed(x)), None)) is not None:
             targets = [(near, amount)]
             notes.append(f"Receipt {tag} of {amount / 100:,.2f} is a part payment of "
-                         f"{near.invoice_no or 'the opening balance'} (owed {owed(near) / 100:,.2f} after TDS).")
+                         f"{'the opening balance' if near.is_opening else near.invoice_no or 'the invoice of ' + str(near.invoice_date)} (owed {owed(near) / 100:,.2f} after TDS).")
         # 5. first in, first out over what is still owed; any excess stays on the last invoice it reached
         else:
             left = amount
