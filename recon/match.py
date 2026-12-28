@@ -354,6 +354,52 @@ def _reconcile_with(W: Ledger, C: Ledger, orient: int) -> Result:
                 used_w.add(a.idx)
                 used_c.add(b.idx)
 
+    # ---------------------------------------------------------------- T4b: unnumbered invoice, booked later
+    # Walkover's export without a voucher-number column (bug F1) gives invoices no number, so T1/T2 cannot pair them.
+    # Pair such an invoice with a counterparty invoice dated from 7 days before to 45 days after it whose amount is
+    # the same (booked gross) or EXACTLY the invoice less a recognised TDS deduction (booked net, as T2 would have
+    # explained it), nearest dates first. Runs before T5 so one-to-many sums cannot mix lines of different days.
+    # Only for Walkover invoices without a number, so numbered ledgers are unchanged.
+    def _t4b(units: list) -> None:
+        """Pair each unit (a list of unnumbered Walkover invoice lines) with one counterparty invoice that is exactly
+        the unit's amount less a recognised TDS deduction, dated -7..+45 days from it; nearest dates first."""
+        c_open = [e for e in C.entries if e.idx not in used_c and e.kind == INVOICE and e.date and vc(e) > 0]
+        units = [u for u in units if all(x.idx not in used_w for x in u)]
+        if not units or not c_open:
+            return
+        cost = np.full((len(units), len(c_open)), 1e6)
+        labels: dict = {}
+        for i, ws in enumerate(units):
+            wa = sum(vw(x) for x in ws)
+            for j, b in enumerate(c_open):
+                gap = (b.date - ws[0].date).days
+                if not -7 <= gap <= 45:
+                    continue
+                diff = wa - vc(b)
+                lab = _tds_pattern(wa, diff) if diff > 0 else None
+                if lab and (diff > TOL or abs(round(wa / 1.18 * 0.02) - diff) <= 1):   # a tiny add-on less its TDS
+                    cost[i, j], labels[(i, j)] = abs(gap), [(f"TDS deducted by counterparty on invoice ({lab})", diff)]
+                elif abs(diff) <= TOL * len(ws):
+                    cost[i, j], labels[(i, j)] = abs(gap), [("Rounding", diff)] if diff else []
+        for i, j in zip(*linear_sum_assignment(cost)):
+            if cost[i, j] < 1e6:
+                ws, b = units[i], c_open[j]
+                wa = sum(vw(x) for x in ws)
+                matches.append(Match("T4b unnumbered invoice + date", ws, [b], wa, vc(b), labels[(i, j)],
+                                     f"invoice without a number; booked {int(cost[i, j])} day(s) apart"
+                                     + (", less TDS" if labels[(i, j)] and labels[(i, j)][0][0] != "Rounding" else "")))
+                used_w.update(x.idx for x in ws)
+                used_c.add(b.idx)
+
+    bare = [e for e in W.entries if e.idx not in used_w and e.kind == INVOICE and not e.inv_key and not e.ref
+            and e.date and vw(e) > 0]
+    _t4b([[e] for e in bare])                         # each line on its own: two invoices raised the same day
+    bare_by_day: dict = defaultdict(list)             # then a day's lines left as one invoice: a sale + its add-on
+    for e in bare:
+        if e.idx not in used_w:
+            bare_by_day[e.date].append(e)
+    _t4b([u for u in bare_by_day.values() if len(u) > 1])
+
     # ---------------------------------------------------------------- T5: one entry = several on the other side
     t5_kinds = pay_kinds + (TDS, INVOICE, CN, DN)
     for big_side in ("W", "C"):

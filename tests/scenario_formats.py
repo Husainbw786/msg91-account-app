@@ -659,3 +659,49 @@ NEW_FORMATS = {
 
 FORMATS.update(NEW_FORMATS)
 C_FORMATS += list(NEW_FORMATS)
+
+
+# ---------------------------------------------------------------------------------------------- Walkover short export
+def w_short_xlsx(s: Scenario, side: str, folder: Path) -> str:
+    """Walkover's export WITHOUT the Vch Type, Entry No., Voucher Number and Voucher Amount columns (only Date,
+    Particulars, Debit, Credit, Balance), as the accounts team sometimes downloads it: each sale is a dated
+    'Messaging Wallet (wallet1)' line plus an undated 'IGST (GST18) (igst)' line; receipts are the bank's name;
+    no invoice numbers anywhere. (Bug F1 in docs/IDEAS.md: its sales were read as journals.)"""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Ledger"
+    ws["A1"] = f"\n{owner(s, side).upper()}\n\n{party(s, side).upper()}\nLedger Account\n\nApr 01 2025 to Mar 31 2026"
+    ws.append([])
+    ws.append([])
+    ws.merge_cells("A1:E3")
+    ws.append(["Date", "Particulars", "Debit", "Credit", "Balance"])
+    bal = opening(s, side)
+    fmt = lambda b: f"{abs(b) / 100:.2f} {'Dr.' if b >= 0 else 'Cr.'}"
+    if bal:
+        ws.append(["Opening Balance", None, f"{western(bal)} {'Dr.' if bal > 0 else 'Cr.'}", None, None])
+    dr_t = cr_t = 0
+    for b in books(s, side):
+        acct = {"Receipt": "ICICI BANK LTD. (icici_bank_ltd.)", "Payment": "ICICI BANK LTD. (icici_bank_ltd.)",
+                "Journal": "Walkover Tds Receivable 2025-26 (tdsreceivable2025-26)"}.get(b.vtype, counter_account(b, side))
+        if b.vtype in ("Sales", "Credit Note"):
+            amt = b.dr or b.cr
+            base = b.base if b.base is not None else round(amt / 1.18)
+            gst = amt - base
+            sign = 1 if b.dr else -1
+            bal += sign * base
+            ws.append([b.date, acct, rs(base) if b.dr else None, None if b.dr else rs(base), fmt(bal)])
+            bal += sign * gst
+            ws.append([None, "IGST (GST18) (igst)", rs(gst) if b.dr else None, None if b.dr else rs(gst), fmt(bal)])
+        else:
+            bal += b.dr - b.cr
+            ws.append([b.date, acct, rs(b.dr) if b.dr else None, rs(b.cr) if b.cr else None, fmt(bal)])
+        dr_t += b.dr
+        cr_t += b.cr
+    ws.append(["Total", None, rs(dr_t), rs(cr_t), None])
+    ws.append([])
+    ws.append(["Closing Balance", None, fmt(bal), None, None])
+    return save(wb, folder, f"{side}_short.xlsx")
+
+
+FORMATS["w_short_xlsx"] = (w_short_xlsx, {"date": "Date", "narration": "Particulars", "debit": "Debit",
+                                          "credit": "Credit", "balance": "Balance"})

@@ -13,6 +13,8 @@ from .match import Result
 MIN = 3
 
 
+EXPORT_ADVICE = ("Export Walkover's ledger again with the Vch Type and Voucher Number columns (Date, Particulars, Vch "
+                 "Type, Entry No., Voucher Number, Voucher Amount, Debit, Credit, Balance) and reconcile that file.")
 MISMATCH_SHARE = 0.2      # under this share of entries paired on BOTH sides, the ledgers do not belong together
 MISMATCH_MIN = 4          # ...when each side has at least this many entries
 
@@ -54,10 +56,21 @@ def warnings(res: Result) -> list[str]:
     # 1. Walkover's invoices without a number cannot be paired by number (tiers T1/T2)
     w_inv = [e for e in W.entries if e.kind == INVOICE]
     unnumbered = [e for e in w_inv if not (e.inv_key or e.ref or e.ref2)]
-    if len(unnumbered) >= MIN and len(unnumbered) >= 0.3 * len(w_inv):
-        out.append(f"Walkover's ledger: {len(unnumbered)} of {len(w_inv)} invoices were read without an invoice "
-                   f"number, so they cannot be paired by number. Check that the invoice / voucher number column "
-                   f"was read (Check columns again).")
+    no_number_column = bool(W.tables) and not any({"ref", "ref2"} & set(t.roles) for t in W.tables)
+    debits = [e for e in W.entries if e.kind != OPENING and e.dr > e.cr]
+    if not w_inv and len(debits) >= MIN:
+        out.append(f"Walkover's ledger: none of its {len(debits)} debit entries was read as an invoice, so the "
+                   f"invoice list is empty. "
+                   + (EXPORT_ADVICE if no_number_column else "Check the columns (Check columns again)."))
+    elif len(unnumbered) >= MIN and len(unnumbered) >= 0.3 * len(w_inv):
+        if no_number_column:
+            out.append(f"Walkover's ledger has no invoice / voucher number column, so its {len(w_inv)} invoices "
+                       f"could only be paired by amount and date, and invoices raised on the same day show as one. "
+                       + EXPORT_ADVICE)
+        else:
+            out.append(f"Walkover's ledger: {len(unnumbered)} of {len(w_inv)} invoices were read without an invoice "
+                       f"number, so they cannot be paired by number. Check that the invoice / voucher number column "
+                       f"was read (Check columns again).")
 
     # 2. the same invoices left open on both sides: close dates, counterparty amount a little below Walkover's
     w_open = [e for e in res.unmatched_w if e.kind == INVOICE and e.date and e.dr > e.cr]
