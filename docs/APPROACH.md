@@ -450,3 +450,21 @@ never committed (keep them in `private-samples/`, which git ignores).
 - **Payment check matrix** (`tests/paycheck_matrix.py`): invoice registers with different header wordings and
   ledgers in 8 formats; every outcome (2%, 10%, full, part payments, combined, short, unpaid, credit note).
 - Unit tests for each tier, the payment check, sign-in and the reading regressions from real files.
+
+## TDS Reconciliation (26AS against the TDS receivable ledger)
+
+Code: `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_excel.py`. Everything runs on this server in integer paise.
+
+1. **Read.** Tables are found by their headings. An Annual Tax Statement has transaction rows nested under each deductor row;
+   both levels are kept and must agree. TCS and default parts are left out. Hidden rows are included. Printed totals and the
+   ledger's closing balance are checked against the rows read. A sheet with no recognisable heading asks the user for its columns.
+2. **Copies or more data?** Two sheets where at least 60% of the TDS is the same deductor and amount are the same statement: one
+   is used and the other is a cross-check. Otherwise (e.g. Q1 and Q2) they are added.
+3. **Period covered.** The last quarter holding at least 10% of the busiest quarter's 26AS lines, or the user's date. Later ledger
+   entries wait for the next 26AS; they are not errors.
+4. **Who is who.** TAN, then username (from the ledger's brackets and any name list), exact name without Pvt / Ltd, then a name at
+   least 92% alike. What is left is listed for the user (or proposed by the optional AI, then checked).
+5. **Balance each deductor.** The smallest set of entries equal to the credit is matched, in-period entries first. What remains is
+   named: possible duplicate, excess, short, an extra zero, swapped digits, or waiting.
+6. **Prove.** Every ledger rupee and every 26AS rupee is in exactly one bucket, and the ledger balance plus the buckets equals the
+   26AS. If any check fails, the page says "Not balanced".

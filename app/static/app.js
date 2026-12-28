@@ -3,6 +3,7 @@
 
 const $app = document.getElementById("app");
 const $user = document.getElementById("user");
+const $side = document.getElementById("side");
 const fmt = new Intl.NumberFormat("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 let pollTimer = null;
 let ME = null;
@@ -56,6 +57,9 @@ async function route() {
     ${ME.dev_mode ? "" : '<a href="#/password">Change password</a> <a href="#" id="signout">Sign out</a>'}`;
   const so = document.getElementById("signout");
   if (so) so.onclick = async ev => { ev.preventDefault(); await fetch("/auth/logout", { method: "POST" }); ME = null; renderSignIn(); };
+  const h = location.hash;
+  renderSidebar(u.must_change && !ME.dev_mode ? null : h.startsWith("#/users") || h.startsWith("#/password") ? ""
+    : h.startsWith("#/tds") ? "tds" : h.startsWith("#/payments") || h.startsWith("#/check/") ? "pay" : "recon");
   if (u.must_change && !ME.dev_mode) return renderPassword(true);
   if (location.hash.startsWith("#/users")) return renderUsers();
   if (location.hash.startsWith("#/password")) return renderPassword(false);
@@ -64,6 +68,9 @@ async function route() {
   const mc = location.hash.match(/^#\/check\/([\w-]+)/);
   if (mc) return renderCheck(mc[1]);
   if (location.hash.startsWith("#/payments")) return renderPayHome();
+  const mt = location.hash.match(/^#\/tds\/([\w-]+)/);
+  if (mt) return renderTds(mt[1]);
+  if (location.hash.startsWith("#/tds")) return renderTdsHome();
   return renderHome();
 }
 
@@ -71,6 +78,7 @@ function renderSignIn() {
   stopPolling();
   ME = null;
   $user.innerHTML = "";
+  renderSidebar(null);
   $app.innerHTML = `<div class="panel" style="max-width:420px;margin:60px auto">
     <h1>Ledger Reconciliation</h1><p class="muted">Sign in with the login ID and password your administrator gave you.</p>
     <form id="login"><label for="lu">Login ID</label><input type="text" id="lu" autocomplete="username" required>
@@ -150,7 +158,7 @@ async function renderUsers() {
 
 // ------------------------------------------------------------------ home
 async function renderHome() {
-  $app.innerHTML = `${featureTabs("recon")}
+  $app.innerHTML = `<h1>Two-party reconciliation</h1>
   <p class="muted">Upload Walkover's ledger and the counterparty's ledger. The tool reads both, shows how it understood them, then reconciles.</p>
   <div class="panel">
     <h2>New reconciliation</h2>
@@ -197,13 +205,15 @@ async function renderHome() {
       </tbody></table>`;
   } catch (e) { /* handled */ }
 }
-function featureTabs(active) {
-  return `<div class="features">
-    <a class="feature ${active === "recon" ? "active" : ""}" href="#/"><strong>Two-party reconciliation</strong>
-      <span class="small">Walkover's ledger against the counterparty's</span></a>
-    <a class="feature ${active === "pay" ? "active" : ""}" href="#/payments"><strong>Payment check</strong>
-      <span class="small">Walkover's ledger only: each invoice against the payment received</span></a>
-  </div>`;
+// The left sidebar. active: "recon", "pay", "tds", "" (none), or null to hide it (signed out, forced password change).
+function renderSidebar(active) {
+  $side.hidden = active === null;
+  const item = (key, href, title, note) => `<a class="feature ${active === key ? "active" : ""}" ${active === key ? 'aria-current="page"' : ""} href="${href}">
+    <strong>${title}</strong><span class="small">${note}</span></a>`;
+  $side.innerHTML = active === null ? "" :
+    item("recon", "#/", "Two-party reconciliation", "Walkover's ledger against the counterparty's")
+    + item("pay", "#/payments", "Payment check", "Walkover's ledger only: each invoice against the payment received")
+    + item("tds", "#/tds", "TDS Reconciliation", "26AS or TDS sheets against the TDS receivable ledger");
 }
 function statusBadge(s) {
   const map = { parsing: ["grey", "Reading"], parsed: ["amber", "Check columns"], reconciling: ["grey", "Reconciling"],
@@ -598,7 +608,7 @@ function bindRun(run) {
 
 // ------------------------------------------------------------------ payment check (one Walkover ledger)
 async function renderPayHome() {
-  $app.innerHTML = `${featureTabs("pay")}
+  $app.innerHTML = `<h1>Payment check</h1>
   <p class="muted">Upload Walkover's ledger with one row per invoice and the payment received against it. Each payment is checked against the invoice amount less 2% TDS, then 10% TDS, and the Remaining column is filled in.</p>
   <div class="panel">
     <h2>New payment check</h2>
@@ -737,3 +747,235 @@ function bindCheck(c) {
 }
 
 route();
+
+// ------------------------------------------------------------------ TDS reconciliation
+const TDS_TYPES = [["", "Detect the type"], ["tds", "26AS or TDS sheet"], ["books", "TDS receivable ledger"]];
+const rupees = p => plain(p / 100);
+
+function tdsBadge(d) {
+  if (d.status === "working") return '<span class="badge grey">Reconciling</span>';
+  if (d.status === "failed") return '<span class="badge red">Failed</span>';
+  if (d.status === "needs_columns") return '<span class="badge amber">Choose columns</span>';
+  return d.summary && d.summary.checks_ok && d.summary.difference === 0 ? '<span class="badge green">Balanced</span>' : '<span class="badge red">Check failed</span>';
+}
+
+// The settings shared by the upload form and the result page.
+function tdsRuleFields(r) {
+  return `<div class="grid2">
+      <div><label for="tupto">26AS covers up to <span class="muted small">(optional; worked out from the dates)</span></label>
+        <input type="date" id="tupto" value="${esc(r.covered_to || "")}"></div>
+      <div><label for="ttol">Ignore differences up to ₹</label><input type="number" id="ttol" min="0" max="1000" step="0.01" value="${(r.tolerance ?? 100) / 100}"></div>
+      <div><label for="tskip">Leave out these parties <span class="muted small">(one per line)</span></label>
+        <textarea id="tskip" placeholder="Test Customer">${esc((r.ignore_parties || []).join("\n"))}</textarea></div>
+      <div><label for="tsame">Same party, two names <span class="muted small">(ledger name = 26AS name or TAN, one per line)</span></label>
+        <textarea id="tsame" placeholder="Swiggy = Bundl Technologies Private Limited">${esc((r.same_party || []).map(p => p.join(" = ")).join("\n"))}</textarea></div>
+    </div>`;
+}
+function tdsRulesFromForm() {
+  const list = id => document.getElementById(id).value.split("\n").map(s => s.trim()).filter(Boolean);
+  const same = list("tsame").map(l => { const i = l.indexOf("="); return i < 0 ? [l, ""] : [l.slice(0, i).trim(), l.slice(i + 1).trim()]; });
+  const bad = same.find(p => !p[0] || !p[1]);
+  if (bad) throw new Error(`Write "${bad[0] || bad[1]}" as: ledger name = 26AS name`);
+  const tol = document.getElementById("ttol").value;
+  return { tolerance: tol === "" ? 1 : Number(tol), covered_to: document.getElementById("tupto").value || null, ignore_parties: list("tskip"), same_party: same };
+}
+
+async function renderTdsHome() {
+  const items = [];                                      // {name, role, file} or {name, role, url}
+  $app.innerHTML = `<h1>TDS Reconciliation</h1>
+  <p class="muted">Upload one or more 26AS or TDS sheets and the TDS receivable ledger. Every rupee is matched or explained, and you get a balanced Excel workbook with the entries to post.</p>
+  <div class="panel">
+    <h2>New TDS reconciliation</h2>
+    <form id="tdsform">
+      <label for="tname">Name <span class="muted small">(optional, e.g. Q1 FY26-27)</span></label>
+      <input type="text" id="tname" maxlength="200" placeholder="e.g. Q1 FY26-27">
+      <label for="tfiles">TDS sheets and TDS receivable ledger</label>
+      <input type="file" id="tfiles" multiple accept=".xlsx,.xls,.xlsm,.csv">
+      <div class="row" style="margin-top:8px"><input type="text" id="tlink" aria-label="Google Sheets link" style="flex:1;width:auto;min-width:200px" placeholder="or paste a Google Sheets link: https://docs.google.com/spreadsheets/d/…">
+        <button type="button" class="secondary" id="taddlink">Add link</button></div>
+      <div id="titems"></div>
+      <p class="small muted">Excel, CSV or a Google Sheet shared as "Anyone with the link can view". Add all files together, or one workbook that holds both. Two copies of the same 26AS are cross-checked, never added twice.</p>
+      <details><summary>Settings</summary>${tdsRuleFields({})}</details>
+      <div class="row" style="margin-top:14px"><button type="submit" id="tgo" disabled>Reconcile</button><span id="tmsg" class="muted"></span></div>
+    </form>
+  </div>
+  <div class="panel"><h2>Recent</h2><div id="trecent" class="muted">Loading…</div></div>`;
+  const $f = document.getElementById("tfiles"), msg = document.getElementById("tmsg"), go = document.getElementById("tgo");
+  const say = (t, bad) => { msg.innerHTML = bad ? `<span class="neg">${esc(t)}</span>` : esc(t); };
+  const draw = () => {
+    document.getElementById("titems").innerHTML = items.map((x, i) => `<div class="filerow"><span class="name">${esc(x.name)}</span>
+      <select data-i="${i}" aria-label="Type of ${esc(x.name)}">${TDS_TYPES.map(([v, l]) => `<option value="${v}" ${v === x.role ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <button type="button" class="secondary" data-del="${i}">Remove</button></div>`).join("");
+    go.disabled = !items.length;
+    document.querySelectorAll("#titems select").forEach(s => s.onchange = () => { items[+s.dataset.i].role = s.value; });
+    document.querySelectorAll("#titems [data-del]").forEach(b => b.onclick = () => { items.splice(+b.dataset.del, 1); draw(); });
+  };
+  $f.onchange = () => { for (const f of $f.files) items.push({ name: f.name, role: "", file: f }); $f.value = ""; say(""); draw(); };
+  $f.ondragover = () => $f.classList.add("over");
+  $f.ondragleave = $f.ondrop = () => $f.classList.remove("over");
+  document.getElementById("taddlink").onclick = () => {
+    const el = document.getElementById("tlink"), v = el.value.trim();
+    if (!/^https:\/\/docs\.google\.com\/spreadsheets\//.test(v)) return say("Paste a Google Sheets link that starts with https://docs.google.com/spreadsheets/", true);
+    items.push({ name: `Google Sheet ${items.filter(x => x.url).length + 1}`, role: "", url: v }); el.value = ""; say(""); draw();
+  };
+  document.getElementById("tdsform").onsubmit = async ev => {
+    ev.preventDefault();
+    if (document.getElementById("tlink").value.trim()) document.getElementById("taddlink").click();
+    if (!items.length) return;
+    try {
+      const up = items.filter(x => x.file), fd = new FormData();
+      fd.append("meta", JSON.stringify({ name: document.getElementById("tname").value, roles: up.map(x => x.role),
+        links: items.filter(x => x.url).map(x => ({ url: x.url, role: x.role })), rules: tdsRulesFromForm() }));
+      up.forEach(x => fd.append("files", x.file, x.name));
+      go.disabled = true; msg.innerHTML = '<span class="spinner"></span>Uploading…';
+      const r = await api("/api/tds", { method: "POST", body: fd });
+      location.hash = `#/tds/${r.id}`;
+    } catch (e) { if (e.message !== "signin") { say(e.message, true); go.disabled = false; } }
+  };
+  try {
+    const list = await api("/api/tds"), el = document.getElementById("trecent");
+    if (!el) return;
+    if (!list.length) { el.textContent = "No TDS reconciliations yet."; return; }
+    el.classList.remove("muted");
+    el.innerHTML = `<div style="overflow-x:auto"><table><thead><tr><th>Name</th><th>Files</th><th>Started</th><th>By</th><th>Result</th><th class="num">Ledger</th><th class="num">26AS</th></tr></thead><tbody>
+      ${list.map(d => `<tr><td><a href="#/tds/${esc(d.id)}">${esc(d.name)}</a></td><td class="small">${d.files.map(f => esc(f.name)).join("<br>")}</td>
+        <td>${esc((d.created_at || "").slice(0, 16).replace("T", " "))}</td><td class="small">${esc(d.created_by)}</td><td>${tdsBadge(d)}</td>
+        <td class="num">${d.summary ? rupees(d.summary.books) : ""}</td><td class="num">${d.summary ? rupees(d.summary.tax) : ""}</td></tr>`).join("")}</tbody></table></div>`;
+  } catch (e) { /* handled */ }
+}
+
+const TDS_GROUPS = [["Partially matched", s => s.startsWith("Partially")], ["In 26AS, not in books", s => s.startsWith("In 26AS")], ["In books, not in 26AS", s => s.startsWith("In books")],
+                    ["Awaiting next 26AS", s => s.startsWith("Awaiting")], ["Matched", s => s.startsWith("Matched")]];
+const TDS_VIEW = { id: "", tab: "" };
+const TDS_ROWS = 300;                                    // rows drawn per tab; the workbook always has all of them
+
+async function renderTds(id) {
+  let d;
+  try { d = await api(`/api/tds/${id}`); } catch (e) { if (e.message !== "signin") $app.innerHTML = `<div class="error">${esc(e.message)}</div>`; return; }
+  if (location.hash !== `#/tds/${id}`) return;           // the user moved on while it loaded
+  let html = `<div class="row"><div><a href="#/tds">← All TDS reconciliations</a><h1>${esc(d.name)}</h1>
+      <div class="muted small">${d.files.map(f => esc(f.name)).join(" · ")} · started ${esc((d.created_at || "").slice(0, 16).replace("T", " "))} by ${esc(d.created_by)}</div></div>
+      <div class="spacer"></div>${tdsBadge(d)}</div><div style="margin-top:16px"></div>`;
+  if (d.status === "working") {
+    $app.innerHTML = html + `<div class="panel"><span class="spinner"></span>Reading the sheets, matching every entry and balancing…</div>`;
+    pollTimer = setTimeout(() => renderTds(id), 1200);
+    return;
+  }
+  if (d.error) html += `<div class="error">${esc(d.error)}</div>`;
+  const R = d.result;
+  if (R && R.status === "needs_columns") {
+    html += `<div class="info">Could not find ${R.missing.map(esc).join(" and ")}. Say what each sheet is and which column holds what, then read it again.</div>${tdsSheets(d, true)}`;
+  } else if (R && R.status === "done" && d.status === "done") {
+    html += tdsResult(d);
+  }
+  if (R || d.error) html += `<details class="panel"><summary><strong>Settings</strong> <span class="muted small">(period, tolerance, parties to leave out, same party under two names)</span></summary>
+    ${tdsRuleFields(d.rules)}<div class="row" style="margin-top:12px"><button class="secondary" id="tagain">Reconcile again</button><span id="tsmsg"></span></div></details>`;
+  $app.innerHTML = html;
+  bindTds(d);
+}
+
+function tdsResult(d) {
+  const R = d.result, t = R.totals, failed = R.checks.filter(c => !c.ok), ok = !failed.length && t.difference === 0;
+  const line = (label, v, cls = "") => `<tr class="${cls}"><td class="wrap">${label}</td><td class="num">${rupees(v)}</td></tr>`;
+  const n = k => R.lines.filter(x => x[k]).length;
+  const groups = TDS_GROUPS.map(([label, test]) => [label, R.lines.filter(x => test(x.status))]).filter(g => g[1].length);
+  const A = k => R.adjustments.filter(a => a.type === k);
+  const twoNames = R.unplaced.length ? `<div class="panel"><h2>Ledger names with no deductor in 26AS</h2>
+    <p class="small muted">If one of these is a brand or old name of a deductor, add it under Settings as "ledger name = 26AS name" and reconcile again.</p>
+    <table><thead><tr><th>Name in ledger</th><th class="num">Booked</th><th>Similar name or same amount in 26AS</th></tr></thead><tbody>
+    ${R.unplaced.map(u => `<tr><td class="wrap">${esc(u.name)}</td><td class="num">${rupees(u.amount)}</td><td class="wrap small muted">${u.near.map(esc).join(", ") || "None"}</td></tr>`).join("")}</tbody></table></div>` : "";
+  return `
+  <div class="tile ${ok ? "ok" : "bad"}" style="padding:18px 20px;margin-bottom:16px"><div style="font-size:20px;font-weight:700">${ok ? "✓ Balanced" : "Not balanced"}</div>
+    <div style="margin-top:4px">${ok ? `Every rupee in the ledger and the 26AS is explained, and all ${R.checks.length} checks pass. Unexplained difference: ${rupees(0)}`
+      : `${failed.length} of ${R.checks.length} checks failed. Do not rely on this result until you have looked at them below.`}</div></div>
+  ${R.unknown_pairs.length ? `<div class="error">Not found in 26AS, so not used: ${R.unknown_pairs.map(esc).join("; ")}</div>` : ""}
+  <div class="row" style="margin-bottom:16px"><a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">Download Excel</a>
+    <span class="small muted">${R.covered_to ? `26AS covers up to ${dmy(R.covered_to)} (from ${esc(R.covered_by)}). Later ledger entries wait for the next 26AS.` : "The sheets are not dated, so all entries are compared."}</span></div>
+  <div class="grid2">
+    <div class="panel"><h2>Reconciliation</h2><table><tbody>
+      ${line("<strong>TDS receivable ledger</strong>", t.books)}
+      ${line(`Less: waiting for the next 26AS (${n("timing")})`, -t.timing)}${line(`Less: booked, not reported by the deductor (${n("only_books")})`, -t.only_books)}
+      ${line(`Less: booked in excess (${n("excess")})`, -t.excess)}${line(`Add: in 26AS, not booked (${n("only_tax")})`, t.only_tax)}${line(`Add: booked short (${n("short")})`, t.short)}
+      ${t.rounding ? line("Rounding", -t.rounding) : ""}${t.opening ? line("Less: opening balance (earlier years)", -t.opening) : ""}${t.left_out ? line("Less: parties left out", -t.left_out) : ""}
+      ${line("26AS", t.tax, "total")}${line("Difference", t.difference)}</tbody></table></div>
+    <div class="panel"><h2>Entries to post</h2>
+      <p class="small muted">Suggestions only. Confirm each one before posting; all of them are in the workbook.</p>
+      <table><thead><tr><th></th><th class="num">Entries</th><th class="num">Amount</th></tr></thead><tbody>
+      ${[["Book the credit", "Book", t.book], ["Reverse", "Reverse", t.reverse], ["On hold, follow up with the deductor", "Hold", t.hold]]
+        .map(([l, k, v]) => `<tr><td class="wrap">${l}</td><td class="num">${A(k).length}</td><td class="num">${rupees(v)}</td></tr>`).join("")}
+      <tr class="total"><td class="wrap">Ledger after booking and reversing</td><td></td><td class="num">${rupees(t.adjusted)}</td></tr></tbody></table></div>
+  </div>
+  ${R.flags.length ? `<div class="panel"><h2>Look at these</h2><div class="scroll" style="max-height:300px"><table><thead><tr><th>What</th><th>Party</th><th class="num">Amount</th><th>Detail</th></tr></thead><tbody>
+    ${R.flags.map(f => `<tr><td><span class="badge ${/Reversed|after the covered/.test(f.kind) ? "grey" : "amber"}">${esc(f.kind)}</span></td><td class="wrap">${esc(f.party)}</td>
+      <td class="num">${rupees(f.amount)}</td><td class="wrap small">${esc(f.detail)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
+  ${twoNames}
+  <div class="panel"><div class="tabs" role="tablist" style="overflow-x:auto">${groups.map(([l, r]) => `<div class="tab" role="tab" tabindex="0" data-tab="${esc(l)}" style="white-space:nowrap">${esc(l)} (${r.length})</div>`).join("")}</div>
+    <div id="tdsrows"></div></div>
+  ${R.ai_log.length ? `<div class="panel"><h2>Names matched by AI, please confirm</h2><table><thead><tr><th>Name in ledger</th><th>Deductor</th><th class="num">Confidence</th><th>Reason</th></tr></thead><tbody>
+    ${R.ai_log.map(a => `<tr><td class="wrap">${esc(a.ledger)}</td><td class="wrap">${esc(a.deductor)}</td><td class="num">${a.confidence}%</td><td class="wrap small">${a.used ? "Used" : "Not used"}. ${esc(a.reason)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+  <details class="panel" ${failed.length ? "open" : ""}><summary><strong>Checks</strong> <span class="muted small">(${R.checks.length - failed.length} of ${R.checks.length} pass)</span></summary>
+    ${R.checks.map(c => `<div class="check ${c.ok ? "ok" : "no"}"><span class="mark">${c.ok ? "✓" : "✗"}</span><div><strong>${esc(c.check)}</strong>
+      <div class="small muted">${esc(c.where)}: ${rupees(c.a)}${c.ok ? "" : ` against ${rupees(c.b)}`}</div></div></div>`).join("")}</details>
+  <details class="panel"><summary><strong>How the sheets were read</strong> <span class="muted small">(change a column if it is wrong)</span></summary>${tdsSheets(d, false)}</details>`;
+}
+
+function tdsRows(d) {
+  const R = d.result, g = TDS_GROUPS.find(x => x[0] === TDS_VIEW.tab), rows = R.lines.filter(x => g[1](x.status));
+  return `<div class="scroll"><table><thead><tr><th>Deductor</th><th>Name in ledger</th><th class="num">26AS</th><th class="num">Booked</th><th class="num">Matched</th><th class="num">Awaiting</th><th>Remark</th></tr></thead><tbody>
+    ${rows.slice(0, TDS_ROWS).map(x => `<tr><td class="wrap">${esc(x.party)}<div class="small muted">${esc(x.tan)}</div></td><td class="wrap small">${esc(x.ledger)}</td><td class="num">${rupees(x.tax)}</td>
+      <td class="num">${rupees(x.in_period + x.later)}</td><td class="num">${rupees(x.matched)}</td><td class="num">${x.timing ? rupees(x.timing) : ""}</td><td class="wrap small" style="min-width:260px">${esc(x.note)}</td></tr>`).join("")}
+    </tbody></table></div>${rows.length > TDS_ROWS ? `<p class="small muted">Showing ${TDS_ROWS} of ${rows.length}. The Excel workbook has all of them.</p>` : ""}`;
+}
+
+// One block per table found in the files: what it is, and which column holds what.
+function tdsSheets(d, open) {
+  const fields = Object.entries(d.fields);
+  return `<div id="tdssheets">${d.result.tables.map(t => {
+    const byCol = Object.fromEntries(Object.entries(t.cols).map(([k, c]) => [c, k]));
+    return `<div class="${open ? "panel" : ""}" data-table="${esc(t.id)}" style="${open ? "" : "margin-top:14px"}"><div class="row"><strong>${esc(t.file)} / ${esc(t.sheet)}</strong>
+      <span class="muted small">${esc((t.section || "").slice(0, 60))} ${t.records ? `${t.records} rows${t.lines ? ` and ${t.lines} transaction lines` : ""}` : ""}${t.hidden ? ` · ${t.hidden} hidden rows included` : ""}</span><div class="spacer"></div>
+      <select class="trole" aria-label="What this sheet is" style="width:240px">${Object.entries(d.roles).map(([v, l]) => `<option value="${v}" ${v === t.role ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
+      <div class="scroll" style="max-height:260px;margin-top:8px"><table><thead><tr><th>Column</th><th>Sample values</th><th>Read as</th></tr></thead><tbody>
+      ${t.columns.map(c => `<tr><td class="wrap">${esc(c.label) || `<span class="muted">Column ${c.col}</span>`}</td><td class="small muted wrap">${c.samples.map(esc).join(" · ")}</td>
+        <td><select class="role tcol" data-col="${c.col}" aria-label="Meaning of ${esc(c.label || "column " + c.col)}"><option value="">— not used —</option>${fields.map(([k, l]) =>
+          `<option value="${k}" ${byCol[c.col] === k ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></td></tr>`).join("")}</tbody></table></div></div>`;
+  }).join("")}</div><div class="row" style="margin:12px 0"><button class="secondary" id="tread">Read again with these columns</button><span id="tcmsg"></span></div>`;
+}
+
+function bindTds(d) {
+  const send = async (body, msg) => {
+    try { await jpost(`/api/tds/${d.id}/settings`, body); renderTds(d.id); }
+    catch (e) { if (e.message !== "signin") msg.innerHTML = `<span class="neg">${esc(e.message)}</span>`; }
+  };
+  const again = document.getElementById("tagain"), read = document.getElementById("tread"), box = document.getElementById("tdsrows");
+  if (again) again.onclick = () => {
+    const msg = document.getElementById("tsmsg");
+    try { send({ rules: tdsRulesFromForm() }, msg); } catch (e) { msg.innerHTML = `<span class="neg">${esc(e.message)}</span>`; }
+  };
+  const touched = new Set();
+  document.querySelectorAll("#tdssheets select").forEach(s => s.onchange = () => {
+    const t = s.closest("[data-table]");
+    touched.add(t.dataset.table);
+    if (s.classList.contains("tcol") && s.value) t.querySelectorAll(".tcol").forEach(o => { if (o !== s && o.value === s.value) o.value = ""; });   // one column per meaning
+  });
+  if (read) read.onclick = () => {
+    const setup = {}, msg = document.getElementById("tcmsg");
+    document.querySelectorAll("#tdssheets [data-table]").forEach(t => {
+      if (!touched.has(t.dataset.table)) return;
+      const cols = {};
+      t.querySelectorAll(".tcol").forEach(s => { if (s.value) cols[s.value] = +s.dataset.col; });
+      setup[t.dataset.table] = { role: t.querySelector(".trole").value, cols };
+    });
+    if (!Object.keys(setup).length) { msg.innerHTML = '<span class="muted">Nothing was changed.</span>'; return; }
+    send({ setup }, msg);
+  };
+  if (!box) return;
+  const tabs = [...document.querySelectorAll("[data-tab]")];
+  const show = l => {
+    TDS_VIEW.id = d.id; TDS_VIEW.tab = l;
+    tabs.forEach(t => { const on = t.dataset.tab === l; t.classList.toggle("active", on); t.setAttribute("aria-selected", on); });
+    box.innerHTML = tdsRows(d);
+  };
+  tabs.forEach(t => { t.onclick = () => show(t.dataset.tab); t.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); show(t.dataset.tab); } }; });
+  if (tabs.length) show(TDS_VIEW.id === d.id && tabs.some(t => t.dataset.tab === TDS_VIEW.tab) ? TDS_VIEW.tab : tabs[0].dataset.tab);
+}

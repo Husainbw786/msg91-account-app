@@ -73,13 +73,31 @@ select.role.changed { border-color: var(--accent); background: #eef3ff; }
 .panel { overflow-wrap: anywhere; }
 .scroll table { min-width: 100%; }
 
-.features { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 18px; }
-@media (max-width: 700px) { .features { grid-template-columns: 1fr; } }
-.feature { display: flex; flex-direction: column; gap: 2px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px;
-  background: var(--panel); color: var(--text); }
-.feature:hover { text-decoration: none; border-color: var(--accent); }
+/* left sidebar: the three features */
+.shell { display: flex; align-items: flex-start; }
+.shell > .container { flex: 1; min-width: 0; }
+.sidebar { flex: 0 0 248px; position: sticky; top: 50px; height: calc(100vh - 50px); overflow-y: auto; padding: 16px 12px;
+  background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; gap: 6px; }
+.sidebar[hidden] { display: none; }
+.feature { display: flex; flex-direction: column; gap: 2px; padding: 10px 12px; border: 1px solid transparent; border-radius: 8px; color: var(--text); }
+.feature:hover { text-decoration: none; border-color: var(--line); background: var(--bg); }
 .feature .small { color: var(--muted); }
-.feature.active { border: 2px solid var(--accent); background: #eef3ff; }
+.feature.active { border-color: var(--accent); background: #eef3ff; }
+.feature.active strong { color: var(--accent); }
+@media (max-width: 900px) {
+  .shell { display: block; }
+  .sidebar { position: static; height: auto; flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line); padding: 8px 16px; }
+  .sidebar .feature { flex: 0 0 auto; padding: 8px 12px; } .sidebar .feature .small { display: none; }
+}
+
+/* TDS reconciliation */
+textarea, input[type=date], input[type=number] { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit;
+  background: #fff; color: var(--text); }
+textarea { min-height: 64px; resize: vertical; }
+.filerow { display: grid; grid-template-columns: minmax(0, 1fr) 220px auto; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.filerow .name { overflow-wrap: anywhere; }
+@media (max-width: 700px) { .filerow { grid-template-columns: 1fr; } }
+input[type=file].over { border-color: var(--accent); background: #eef3ff; }
 
 ul.where { margin: 4px 0 0 0; padding: 0 0 0 16px; font-size: 12px; }
 ul.where li { margin: 2px 0; white-space: normal; }
