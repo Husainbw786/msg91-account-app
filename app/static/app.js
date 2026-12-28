@@ -756,8 +756,10 @@ function tdsBadge(d) {
   if (d.status === "working") return '<span class="badge grey">Reconciling</span>';
   if (d.status === "failed") return '<span class="badge red">Failed</span>';
   if (d.status === "needs_columns") return '<span class="badge amber">Choose columns</span>';
-  if (d.summary && d.summary.checks_ok && d.summary.cutoff_ok === false) return '<span class="badge amber">Check the cutoff</span>';
-  return d.summary && d.summary.checks_ok && d.summary.difference === 0 ? '<span class="badge green">Balanced</span>' : '<span class="badge red">Check failed</span>';
+  const x = d.summary || {};
+  if (!x.checks_ok || x.difference !== 0) return '<span class="badge red">Arithmetic check failed</span>';
+  if (x.cutoff_ok === false) return '<span class="badge amber">Check the cutoff</span>';
+  return x.to_confirm ? `<span class="badge amber">${x.to_confirm} to confirm</span>` : '<span class="badge grey">Ready for review</span>';
 }
 
 // The settings shared by the upload form and the result page.
@@ -784,7 +786,7 @@ function tdsRulesFromForm() {
 async function renderTdsHome() {
   const items = [];                                      // {name, role, file} or {name, role, url}
   $app.innerHTML = `<h1>TDS Reconciliation</h1>
-  <p class="muted">Upload one or more 26AS or TDS sheets and the TDS receivable ledger. Every rupee is matched or explained, and you get a balanced Excel workbook with the entries to post.</p>
+  <p class="muted">Upload one or more 26AS or TDS sheets and the TDS receivable ledger. Every rupee is matched or put under a named reason. Uncertain party names and later entries are left for you to confirm, and the Excel workbook starts with the final reconciled receivable.</p>
   <div class="panel">
     <h2>New TDS reconciliation</h2>
     <form id="tdsform">
@@ -845,7 +847,7 @@ async function renderTdsHome() {
   } catch (e) { /* handled */ }
 }
 
-const TDS_GROUPS = [["Partially matched", s => s.startsWith("Partially")], ["In 26AS, not in books", s => s.startsWith("In 26AS")], ["In books, not in 26AS", s => s.startsWith("In books")],
+const TDS_GROUPS = [["Timing to confirm", s => s.startsWith("Potential timing")], ["Party to confirm", s => s.startsWith("Party match")], ["Partially matched", s => s.startsWith("Partially")], ["In 26AS, not in books", s => s.startsWith("In 26AS")], ["In books, not in 26AS", s => s.startsWith("In books")],
                     ["Awaiting next 26AS", s => s.startsWith("Awaiting")], ["Matched", s => s.startsWith("Matched")]];
 const TDS_VIEW = { id: "", tab: "" };
 const TDS_ROWS = 300;                                    // rows drawn per tab; the workbook always has all of them
@@ -877,7 +879,7 @@ async function renderTds(id) {
 
 function tdsResult(d) {
   const R = d.result, t = R.totals, failed = R.checks.filter(c => !c.ok), ok = !failed.length && t.difference === 0;
-  const cutoff = R.flags.find(f => f.kind === "Check the cutoff date"), confirm = R.flags.filter(f => /please confirm/.test(f.kind)).length + R.ai_log.filter(a => a.used).length;
+  const open = R.reviews.parties.concat(R.reviews.timing).filter(r => !r.decision).length;
   const line = (label, v, cls = "") => `<tr class="${cls}"><td class="wrap">${label}</td><td class="num">${rupees(v)}</td></tr>`;
   const n = k => R.lines.filter(x => x[k]).length;
   const groups = TDS_GROUPS.map(([label, test]) => [label, R.lines.filter(x => test(x.status))]).filter(g => g[1].length);
@@ -887,46 +889,79 @@ function tdsResult(d) {
     <table><thead><tr><th>Name in ledger</th><th class="num">Booked</th><th>Similar name or same amount in 26AS</th></tr></thead><tbody>
     ${R.unplaced.map(u => `<tr><td class="wrap">${esc(u.name)}</td><td class="num">${rupees(u.amount)}</td><td class="wrap small muted">${u.near.map(esc).join(", ") || "None"}</td></tr>`).join("")}</tbody></table></div>` : "";
   return `
-  <div class="tile ${ok && !cutoff ? "ok" : "bad"}" style="padding:18px 20px;margin-bottom:16px"><div style="font-size:20px;font-weight:700">${ok ? (cutoff ? "Adds up, but check the cutoff date" : "✓ Balanced") : "Not balanced"}</div>
-    <div style="margin-top:4px">${ok ? (cutoff ? esc(cutoff.detail) : `Every rupee is accounted for, and all ${R.checks.length} checks pass. Unexplained difference: ${rupees(0)}.
-      This proves the arithmetic, not the dates or names${confirm ? `: <strong>${confirm} item${confirm === 1 ? "" : "s"} to confirm</strong> below` : ""}.`)
-      : `${failed.length} of ${R.checks.length} checks failed. Do not rely on this result until you have looked at them below.`}</div></div>
+  <div class="grid2" style="margin-bottom:16px">
+    <div class="tile ${ok ? "ok" : "bad"}"><div class="k">Arithmetic check</div><div class="v">${ok ? "✓ Passed" : "Failed"}</div>
+      <div style="margin-top:6px">${ok ? `The figures add up: all ${R.checks.length} checks pass and the unexplained difference is ${rupees(0)}. This does not prove that dates, party names or invoices are right.`
+        : `${failed.length} of ${R.checks.length} checks failed. Do not rely on this result until you have looked at them below.`}</div></div>
+    <div class="tile warn"><div class="k">Accounting review</div><div class="v">${open ? `Needed: ${open} to confirm` : "Needed: approve the entries"}</div>
+      <div style="margin-top:6px">${open ? "Some party names or later entries are uncertain. They are not matched, and no entry is proposed for them, until you confirm." : "Nothing is waiting for confirmation. An accountant still has to approve the proposed entries."}
+        <strong>Expected TDS: not determined.</strong></div></div>
+  </div>
+  ${R.flags.filter(f => f.kind === "Check the cutoff date").map(f => `<div class="error" style="margin-bottom:16px">${esc(f.detail)}</div>`).join("")}
   ${R.unknown_pairs.length ? `<div class="error">Not found in 26AS, so not used: ${R.unknown_pairs.map(esc).join("; ")}</div>` : ""}
   <div class="row" style="margin-bottom:16px"><a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">Download Excel</a>
     <span class="small muted">${R.covered_to ? `26AS covers up to ${dmy(R.covered_to)} (from ${esc(R.covered_by)}). Later ledger entries wait for the next 26AS.` : "The sheets are not dated, so all entries are compared."}</span></div>
   <div class="grid2">
     <div class="panel"><h2>Reconciliation</h2><table><tbody>
       ${line("<strong>TDS receivable ledger</strong>", t.books)}
-      ${line(`Less: waiting for the next 26AS (${n("timing")})`, -t.timing)}${line(`Less: booked, not reported by the deductor (${n("only_books")})`, -t.only_books)}
+      ${line(`Less: waiting for the next 26AS (${n("timing")})`, -t.timing)}${line(`Less: later entries, timing to confirm (${n("confirm_books")})`, -t.confirm_books)}${line(`Less: ledger entries, party to confirm (${n("alias_books")})`, -t.alias_books)}
+      ${line(`Less: booked, not reported by the deductor (${n("only_books")})`, -t.only_books)}
       ${line(`Less: booked in excess (${n("excess")})`, -t.excess)}${line(`Add: in 26AS, not booked (${n("only_tax")})`, t.only_tax)}${line(`Add: booked short (${n("short")})`, t.short)}
+      ${line(`Add: 26AS credits, timing to confirm (${n("confirm_tax")})`, t.confirm_tax)}${line(`Add: 26AS credits, party to confirm (${n("alias_tax")})`, t.alias_tax)}
       ${t.rounding ? line("Rounding", -t.rounding) : ""}${t.opening ? line("Less: opening balance (earlier years)", -t.opening) : ""}${t.left_out ? line("Less: parties left out", -t.left_out) : ""}
       ${line("26AS", t.tax, "total")}${line("Difference", t.difference)}</tbody></table></div>
     <div class="panel"><h2>Entries to post</h2>
-      <p class="small muted">Suggestions only. Confirm each one before posting; all of them are in the workbook.</p>
+      <p class="small muted">Suggestions only. Confirm each one before posting; all of them are in the workbook. Nothing is proposed for items still to be confirmed.</p>
       <table><thead><tr><th></th><th class="num">Entries</th><th class="num">Amount</th></tr></thead><tbody>
       ${[["Book the credit", "Book", t.book], ["Reverse", "Reverse", t.reverse], ["On hold, follow up with the deductor", "Hold", t.hold]]
         .map(([l, k, v]) => `<tr><td class="wrap">${l}</td><td class="num">${A(k).length}</td><td class="num">${rupees(v)}</td></tr>`).join("")}
-      <tr class="total"><td class="wrap">Ledger after booking and reversing</td><td></td><td class="num">${rupees(t.adjusted)}</td></tr></tbody></table></div>
+      <tr class="total"><td class="wrap">Final reconciled receivable${open ? " (provisional)" : ""}</td><td></td><td class="num">${rupees(t.adjusted)}</td></tr></tbody></table></div>
   </div>
+  ${tdsReviews(R)}
+  <div class="panel"><h2>Accounting review</h2><p class="small muted">${esc(R.review_note)}</p>
+    <table><thead><tr><th>Item</th><th class="num">Count</th><th class="num">Amount</th><th>What is needed</th></tr></thead><tbody>
+    ${R.review_items.map(([a, c, p, w]) => `<tr><td class="wrap">${esc(a)}</td><td class="num">${c ?? ""}</td><td class="num">${p === null ? "" : rupees(p)}</td><td class="wrap small">${esc(w)}</td></tr>`).join("")}</tbody></table></div>
   ${R.flags.length ? `<div class="panel"><h2>Look at these</h2><div class="scroll" style="max-height:300px"><table><thead><tr><th>What</th><th>Party</th><th class="num">Amount</th><th>Detail</th></tr></thead><tbody>
     ${R.flags.map(f => `<tr><td><span class="badge ${/Reversed|after the covered/.test(f.kind) ? "grey" : "amber"}">${esc(f.kind)}</span></td><td class="wrap">${esc(f.party)}</td>
       <td class="num">${rupees(f.amount)}</td><td class="wrap small">${esc(f.detail)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
   ${twoNames}
   <div class="panel"><div class="tabs" role="tablist" style="overflow-x:auto">${groups.map(([l, r]) => `<div class="tab" role="tab" tabindex="0" data-tab="${esc(l)}" style="white-space:nowrap">${esc(l)} (${r.length})</div>`).join("")}</div>
     <div id="tdsrows"></div></div>
-  ${R.ai_log.length ? `<div class="panel"><h2>Names matched by AI, please confirm</h2><table><thead><tr><th>Name in ledger</th><th>Deductor</th><th class="num">Confidence</th><th>Reason</th></tr></thead><tbody>
-    ${R.ai_log.map(a => `<tr><td class="wrap">${esc(a.ledger)}</td><td class="wrap">${esc(a.deductor)}</td><td class="num">${a.confidence}%</td><td class="wrap small">${a.used ? "Used" : "Not used"}. ${esc(a.reason)}</td></tr>`).join("")}</tbody></table></div>` : ""}
-  <details class="panel" ${failed.length ? "open" : ""}><summary><strong>Checks</strong> <span class="muted small">(${R.checks.length - failed.length} of ${R.checks.length} pass)</span></summary>
+  <details class="panel" ${failed.length ? "open" : ""}><summary><strong>Arithmetic checks</strong> <span class="muted small">(${R.checks.length - failed.length} of ${R.checks.length} pass)</span></summary>
     ${R.checks.map(c => `<div class="check ${c.ok ? "ok" : "no"}"><span class="mark">${c.ok ? "✓" : "✗"}</span><div><strong>${esc(c.check)}</strong>
       <div class="small muted">${esc(c.where)}: ${rupees(c.a)}${c.ok ? "" : ` against ${rupees(c.b)}`}</div></div></div>`).join("")}</details>
   <details class="panel"><summary><strong>How the sheets were read</strong> <span class="muted small">(change a column if it is wrong)</span></summary>${tdsSheets(d, false)}</details>`;
 }
 
+// What only an accountant can decide. Nothing here is applied until it is answered and saved.
+function tdsReviews(R) {
+  const P = R.reviews.parties, T = R.reviews.timing;
+  if (!P.length && !T.length) return "";
+  const pick = (kind, i, now, a, b) => `<select data-review="${kind}" data-i="${i}" data-was="${now}" aria-label="Decision" style="min-width:190px">
+    ${[["", "Not decided"], a, b].map(([v, l]) => `<option value="${v}" ${v === now ? "selected" : ""}>${l}</option>`).join("")}</select>`;
+  const by = r => r.decided ? `<div class="small muted">${esc(r.decided)}</div>` : "";
+  const shape = { equal: "A later entry has the same amount as the credit.", larger: "The later entries are larger than the credit.", smaller: "The later entries are smaller than the credit." };
+  return `<div class="panel" id="tdsreviews"><h2>To confirm</h2>
+    ${P.length ? `<h3>Are these the same party? (${P.filter(r => !r.decision).length} open)</h3>
+      <p class="small muted">The names differ, so they are not merged. "Different party" leaves the credit as not booked.</p>
+      <div style="overflow-x:auto"><table><thead><tr><th>Name in ledger</th><th class="num">Booked</th><th>Deductor in 26AS</th><th class="num">26AS</th><th>Why it is suggested</th><th>Your decision</th></tr></thead><tbody>
+      ${P.map((r, i) => `<tr><td class="wrap">${esc(r.ledger)}<div class="small muted">row ${r.rows.slice(0, 6).join(", ")}</div></td><td class="num">${rupees(r.booked)}</td>
+        <td class="wrap">${esc(r.deductor)}<div class="small muted">${esc(r.tan)}</div></td><td class="num">${rupees(r.tax)}</td><td class="wrap small">${esc(r.why)}.${r.same_amount ? " One entry has the same amount." : ""}</td>
+        <td>${pick("party", i, r.decision, ["same", "Same party"], ["different", "Different party"])}${by(r)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+    ${T.length ? `<h3>Do the later entries include the earlier credit? (${T.filter(r => !r.decision).length} open)</h3>
+      <p class="small muted">These credits are not booked inside the covered period, but there are later entries. This may be timing. "Later period only" proposes booking the credit.</p>
+      <div style="overflow-x:auto"><table><thead><tr><th>Deductor</th><th class="num">26AS credit</th><th class="num">Booked later</th><th>Later entries</th><th>Your decision</th></tr></thead><tbody>
+      ${T.map((r, i) => `<tr><td class="wrap">${esc(r.deductor)}<div class="small muted">${esc(r.tan)}</div></td><td class="num">${rupees(r.gap)}</td><td class="num">${rupees(r.later)}</td>
+        <td class="wrap small">${shape[r.shape]} ${r.later_rows.slice(0, 5).map(x => `Row ${x[0]}, ${dmy(x[1])}: ${rupees(x[2])}`).join("; ")}</td>
+        <td>${pick("timing", i, r.decision, ["includes", "Includes this credit"], ["separate", "Later period only"])}${by(r)}</td></tr>`).join("")}</tbody></table></div>` : ""}
+    <div class="row" style="margin-top:12px"><button id="tdecide" disabled>Save decisions and reconcile again</button><span id="tdmsg" class="small muted"></span></div></div>`;
+}
+
 function tdsRows(d) {
   const R = d.result, g = TDS_GROUPS.find(x => x[0] === TDS_VIEW.tab), rows = R.lines.filter(x => g[1](x.status));
-  return `<div class="scroll"><table><thead><tr><th>Deductor</th><th>Name in ledger</th><th class="num">26AS</th><th class="num">Booked</th><th class="num">Matched</th><th class="num">Awaiting</th><th>Remark</th></tr></thead><tbody>
+  return `<div class="scroll"><table><thead><tr><th>Deductor</th><th>Name in ledger</th><th class="num">26AS</th><th class="num">Booked</th><th class="num">Matched</th><th class="num">Awaiting</th><th class="num">Booked, to confirm</th><th>Remark</th></tr></thead><tbody>
     ${rows.slice(0, TDS_ROWS).map(x => `<tr><td class="wrap">${esc(x.party)}<div class="small muted">${esc(x.tan)}</div></td><td class="wrap small">${esc(x.ledger)}</td><td class="num">${rupees(x.tax)}</td>
-      <td class="num">${rupees(x.in_period + x.later)}</td><td class="num">${rupees(x.matched)}</td><td class="num">${x.timing ? rupees(x.timing) : ""}</td><td class="wrap small" style="min-width:260px">${esc(x.note)}</td></tr>`).join("")}
+      <td class="num">${rupees(x.in_period + x.later)}</td><td class="num">${rupees(x.matched)}</td><td class="num">${x.timing ? rupees(x.timing) : ""}</td><td class="num">${x.confirm_books + x.alias_books ? rupees(x.confirm_books + x.alias_books) : ""}</td><td class="wrap small" style="min-width:260px">${esc(x.note)}</td></tr>`).join("")}
     </tbody></table></div>${rows.length > TDS_ROWS ? `<p class="small muted">Showing ${TDS_ROWS} of ${rows.length}. The Excel workbook has all of them.</p>` : ""}`;
 }
 
@@ -949,6 +984,16 @@ function bindTds(d) {
   const send = async (body, msg) => {
     try { await jpost(`/api/tds/${d.id}/settings`, body); renderTds(d.id); }
     catch (e) { if (e.message !== "signin") msg.innerHTML = `<span class="neg">${esc(e.message)}</span>`; }
+  };
+  const decide = document.getElementById("tdecide"), picks = [...document.querySelectorAll("[data-review]")], changed = () => picks.filter(s => s.value !== s.dataset.was);
+  picks.forEach(s => s.onchange = () => { const c = changed().length; decide.disabled = !c; document.getElementById("tdmsg").textContent = c ? `${c} change${c === 1 ? "" : "s"} not saved yet` : ""; });
+  if (decide) decide.onclick = async () => {
+    const V = d.result.reviews, body = { parties: [], timing: {} };
+    changed().forEach(s => { const r = (s.dataset.review === "party" ? V.parties : V.timing)[+s.dataset.i];
+      if (s.dataset.review === "party") body.parties.push({ ledger: r.ledger, key: r.key, decision: s.value }); else body.timing[r.key] = s.value; });
+    decide.disabled = true;
+    try { await jpost(`/api/tds/${d.id}/decisions`, body); renderTds(d.id); }
+    catch (e) { if (e.message !== "signin") { document.getElementById("tdmsg").innerHTML = `<span class="neg">${esc(e.message)}</span>`; decide.disabled = false; } }
   };
   const again = document.getElementById("tagain"), read = document.getElementById("tread"), box = document.getElementById("tdsrows");
   if (again) again.onclick = () => {

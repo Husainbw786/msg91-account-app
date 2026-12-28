@@ -1,4 +1,4 @@
-"""The TDS reconciliation workbook: the statement with live formulas, one sheet per result, proposed entries, flags,
+"""The TDS reconciliation workbook: the final receivable, the statement with live formulas, what to confirm, one sheet per result, proposed entries, flags,
 every ledger row marked, and how each file was read. Written as plain XML so large results stay small in memory."""
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import re
 import zipfile
 from xml.sax.saxutils import escape
 
-from .tdsreco import LATE, ROLES
+from .tdsreco import LATE, ROLES, inr
 
 TITLE, HEAD, AMT, DATE, BOLD, SUM, OK, AMBER, RED, GREY, WRAP, BLUE, NOTE = range(1, 14)
 PLAIN = 20                                    # plain text, aligned to the top like the wrapped cells
@@ -44,7 +44,30 @@ def D(iso):
 
 
 def _tone(s: str) -> int:
-    return OK if s.startswith("Matched") else AMBER if s.startswith("Partially") else BLUE if s.startswith("Awaiting") else GREY if s.startswith("Left out") else RED
+    return OK if s.startswith("Matched") else AMBER if s.startswith("Partially") else BLUE if s.startswith("Awaiting") else AMBER if s.endswith("(to confirm)") else GREY if s.startswith(("Left out", "Opening")) else RED
+
+
+REVIEW_NOTE = ("The checks prove arithmetic only: every rupee is counted once and the totals add up. They do not prove that a date, a party match, "
+               "an invoice or the 26AS itself is right. That is the accountant's review.")
+
+
+def review_items(R: dict) -> list[tuple]:
+    """What an accountant still has to settle: (item, count or None, paise or None, what is needed). Also shown on the page."""
+    X, J, fl = R["lines"], R["adjustments"], R["flags"]
+    open_p = [r for r in R["reviews"]["parties"] if not r["decision"]]
+    open_t = [r for r in R["reviews"]["timing"] if not r["decision"]]
+    of = lambda *kinds: [f for f in fl if f["kind"] in kinds]        # noqa: E731
+    out = [(f"Cutoff date: {f['detail']}", 1, None, "Check the period the 26AS covers") for f in of("Check the cutoff date")]
+    out += [("Party matches to confirm", len(open_p), sum(r["booked"] for r in open_p), "Say whether the two names are the same party"),
+            ("Potential timing differences to confirm", len(open_t), sum(r["gap"] for r in open_t), "Say whether the later entries include the earlier credit"),
+            ("Credits proposed for booking", sum(a["type"] == "Book" for a in J), sum(a["amount"] for a in J if a["type"] == "Book"), "Confirm the invoice for each before posting"),
+            ("Entries proposed for reversal", sum(a["type"] == "Reverse" for a in J), sum(a["amount"] for a in J if a["type"] == "Reverse"), "Check the invoice before correcting"),
+            ("Booked, but not supported by 26AS", sum(a["type"] == "Hold" for a in J), sum(a["amount"] for a in J if a["type"] == "Hold"), "Follow up with the deductor"),
+            ("Credits not final in 26AS", len(of("Credit not final")), sum(f["amount"] for f in of("Credit not final")), "The deductor must correct the challan or return"),
+            ("Ledger entries waiting for the next 26AS", sum(1 for x in X if x["timing"]), sum(x["timing"] for x in X), "Check again when the next quarter is updated")]
+    out = [r for r in out if r[1]]
+    out.append(("Expected TDS: not determined", None, None, R["expected_tds"]["why"] + " " + R["expected_tds"]["note"]))
+    return out
 
 
 def build_workbook(R: dict) -> bytes:
@@ -65,44 +88,45 @@ def build_workbook(R: dict) -> bytes:
             body.append(last)
         if not rows:
             body.append([T("None", NOTE)])
-        sheets.append((name, [c[1] for c in cols], body, f"A1:{_col(len(cols))}{len(rows) + 1}" if rows else None))
+        sheets.append((name, [c[1] for c in cols], body, f"A1:{_col(len(cols))}{len(rows) + 1}" if rows else None, 1))
 
+    # ---- every party, every bucket
     many, n = len(src) > 1, len(X) + 1
-    pc = [("Status", 33), ("Deductor", 44), ("TAN", 13), ("Name in ledger", 44)]
+    pc = [("Status", 38), ("Deductor", 44), ("TAN", 13), ("Name in ledger", 44)]
     if many:
         pc += [(f"TDS sheet {i}: {s['file']}", 18) for i, s in enumerate(src, 1)]
     c0 = len(pc)
-    pc += [("26AS TDS used", 16), ("Booked in period", 16), ("Booked later", 16), ("Books less 26AS", 16), ("Matched", 16), ("Awaiting next 26AS", 16),
-           ("Booked, not in 26AS", 16), ("Booked in excess", 16), ("In 26AS, not booked", 16), ("Booked short", 16), ("Rounding", 11), ("Unexplained", 12),
-           ("How it was matched", 34), ("Confidence %", 11), ("Remark", 70)]
-    at = lambda i: _col(c0 + i + 1)                                  # noqa: E731
+    amounts = [("tax", "26AS TDS used"), ("in_period", "Booked in period"), ("later", "Booked later"), ("diff", "Books less 26AS"), ("matched", "Matched"), ("timing", "Awaiting next 26AS"),
+               ("only_books", "Booked, not in 26AS"), ("excess", "Booked in excess"), ("confirm_books", "Later entries, timing to confirm"), ("alias_books", "Ledger, party to confirm"),
+               ("only_tax", "In 26AS, not booked"), ("short", "Booked short"), ("confirm_tax", "26AS credit, timing to confirm"), ("alias_tax", "26AS credit, party to confirm"),
+               ("rounding", "Rounding"), ("open", "Unexplained")]
+    at = {k: _col(c0 + i + 1) for i, (k, _) in enumerate(amounts)}
+    less, more = ("timing", "only_books", "excess", "confirm_books", "alias_books", "rounding"), ("only_tax", "short", "confirm_tax", "alias_tax")
+    pc += [(h, 17) for _, h in amounts] + [("How it was matched", 34), ("Confidence %", 11), ("Remark", 70)]
     rows = []
     for r, x in enumerate(X, 2):
-        g = lambda k, r=r: f"{at(k)}{r}"                             # noqa: E731
-        rows.append([T(x["status"], _tone(x["status"])), T(x["party"]), T(x["tan"]), T(x["ledger"]),
-                     *([A(x["by_sheet"].get(s["id"], 0)) for s in src] if many else []),
-                     A(x["tax"]), A(x["in_period"]), A(x["later"]), F(f"{g(1)}+{g(2)}-{g(0)}", x["in_period"] + x["later"] - x["tax"]),
-                     *(A(x[k]) for k in ("matched", "timing", "only_books", "excess", "only_tax", "short", "rounding")),
-                     F(f"ROUND({g(3)}-{g(5)}-{g(6)}-{g(7)}+{g(8)}+{g(9)}-{g(10)},2)", 0),
-                     T(x["basis"], WRAP), None if x["sure"] is None else ("n", x["sure"], 0), T(x["note"], WRAP)])
-    grid("Party Reco", pc, rows, range(4, c0 + 12))
-    lc = [("Ledger row", 10), ("Date", 12), ("Name in ledger", 48), ("Username / code", 28), ("Amount", 16), ("Status", 32), ("Matched deductor", 44), ("TAN", 13),
+        g = {k: f"{c}{r}" for k, c in at.items()}
+        cells = {k: A(x[k]) for k, _ in amounts if k in x}
+        cells["diff"] = F(f"{g['in_period']}+{g['later']}-{g['tax']}", x["in_period"] + x["later"] - x["tax"])
+        cells["open"] = F(f"ROUND({g['diff']}" + "".join(f"-{g[k]}" for k in less) + "".join(f"+{g[k]}" for k in more) + ",2)", 0)
+        rows.append([T(x["status"], _tone(x["status"])), T(x["party"]), T(x["tan"]), T(x["ledger"]), *([A(x["by_sheet"].get(s["id"], 0)) for s in src] if many else []),
+                     *(cells[k] for k, _ in amounts), T(x["basis"], WRAP), None if x["sure"] is None else ("n", x["sure"], 0), T(x["note"], WRAP)])
+    grid("Party Reco", pc, rows, range(4, c0 + len(amounts)))
+    lc = [("Ledger row", 10), ("Date", 12), ("Name in ledger", 48), ("Username / code", 28), ("Amount", 16), ("Status", 38), ("Matched deductor", 44), ("TAN", 13),
           ("How it was matched", 40), ("Confidence %", 12)]
 
     def ledger_row(e, amount=None, status=None, tone=None):
         st = status or e.get("status") or e["basis"]
         return [("n", e["row"], 0), D(e["date"]), T(e["name"]), T(e["user"]), A(e["amount"] if amount is None else amount), T(st, tone or _tone(st)),
-                T(e.get("to") or e["official"]), T(e.get("to_tan") or e["tan"])]
+                T(e.get("to") or ""), T(e.get("to_tan") or "")]
 
     grid("Ledger Marked", lc, [ledger_row(e) + [T(e["basis"], WRAP), ("n", e["sure"], 0) if e["sure"] else None] for e in E], [4])
 
-    # the statement, first in the workbook
-    S = lambda i: f"SUM('Party Reco'!{at(i)}2:{at(i)}{n})"           # noqa: E731
+    # ---- the statement, with arithmetic validation and accounting review kept apart
+    S = lambda k: f"SUM('Party Reco'!{at[k]}2:{at[k]}{n})"           # noqa: E731
     cover = R["covered_to"]
-    st: list = [[T("TDS Reconciliation Statement", TITLE)],
-                [T(f"26AS period covered: up to {'-'.join(reversed(cover.split('-')))} (from {R['covered_by']})" if cover
-                   else "26AS period covered: not dated, so all entries are compared", NOTE)], [],
-                [T("Particulars", HEAD), T("Parties", HEAD), T("Amount (₹)", HEAD)]]
+    period = (f"26AS period covered: up to {'-'.join(reversed(cover.split('-')))} (from {R['covered_by']})" if cover else "26AS period covered: not dated, so all entries are compared")
+    st: list = [[T("TDS Reconciliation Statement", TITLE)], [T(period, NOTE)], [], [T("Particulars", HEAD), T("Parties", HEAD), T("Amount (₹)", HEAD)]]
 
     def line(label, count, cell, bold=False):
         st.append([T(label, BOLD if bold else 0), None if count is None else ("n", count, 0), cell])
@@ -110,36 +134,49 @@ def build_workbook(R: dict) -> bytes:
 
     cnt = lambda k: sum(1 for x in X if x[k])                        # noqa: E731
     r1 = line("Balance as per TDS Receivable ledger", None, F(f"SUM('Ledger Marked'!E2:E{len(E) + 1})+{t['opening'] / 100}", t["books"], SUM), True)
-    line("Less: ledger entries waiting for the next 26AS", cnt("timing"), F("-" + S(5), -t["timing"]))
-    line("Less: booked, but the deductor has not reported it", cnt("only_books"), F("-" + S(6), -t["only_books"]))
-    line("Less: booked in excess of 26AS", cnt("excess"), F("-" + S(7), -t["excess"]))
-    line("Add: in 26AS, not booked", cnt("only_tax"), F(S(8), t["only_tax"]))
-    line("Add: booked short of 26AS", cnt("short"), F(S(9), t["short"]))
-    line("Rounding differences", cnt("rounding"), F("-" + S(10), -t["rounding"]))
+    for label, k in (("Less: ledger entries waiting for the next 26AS", "timing"), ("Less: later entries that may include an earlier credit (to confirm)", "confirm_books"),
+                     ("Less: ledger entries whose party is to be confirmed", "alias_books"), ("Less: booked, but the deductor has not reported it", "only_books"),
+                     ("Less: booked in excess of 26AS", "excess")):
+        line(label, cnt(k), F("-" + S(k), -t[k]))
+    for label, k in (("Add: in 26AS, not booked", "only_tax"), ("Add: booked short of 26AS", "short"), ("Add: 26AS credits that a later entry may include (to confirm)", "confirm_tax"),
+                     ("Add: 26AS credits whose party is to be confirmed", "alias_tax")):
+        line(label, cnt(k), F(S(k), t[k]))
+    line("Rounding differences", cnt("rounding"), F("-" + S("rounding"), -t["rounding"]))
     if t["opening"]:
         line("Less: opening balance brought forward (earlier years)", None, A(-t["opening"]))
     if t["left_out"]:
         line("Less: ledger parties left out by your setting", None, A(-t["left_out"]))
     r3 = line("Reconciled balance", None, F(f"SUM(C{r1}:C{len(st)})", t["reconciled"], SUM), True)
-    r4 = line("Balance as per 26AS" + (" (without the parties left out)" if t["left_tax"] else ""), cnt("tax"), F(S(0), t["tax"], SUM), True)
+    r4 = line("Balance as per 26AS" + (" (without the parties left out)" if t["left_tax"] else ""), cnt("tax"), F(S("tax"), t["tax"], SUM), True)
     st.append([T("Difference", BOLD), None, ("f", f"ROUND(C{r3}-C{r4},2)", t["difference"] / 100, RED if t["difference"] else SUM)])
-    kind = lambda k: [a for a in J if a["type"] == k]                # noqa: E731
-    js = lambda k: f"SUMIF('Adjustments'!A2:A{len(J) + 1},\"{k}\",'Adjustments'!F2:F{len(J) + 1})"     # noqa: E731
-    st += [[], [T("Ledger after the proposed entries", HEAD), T("Entries", HEAD), T("Amount (₹)", HEAD)]]
-    a1 = line("Balance as per TDS Receivable ledger", None, F(f"C{r1}", t["books"], SUM), True)
-    line("Add: credits to book", len(kind("Book")), F(js("Book"), t["book"]))
-    line("Less: entries to reverse", len(kind("Reverse")), F("-" + js("Reverse"), -t["reverse"]))
-    line("Adjusted ledger balance", None, F(f"SUM(C{a1}:C{a1 + 2})", t["adjusted"], SUM), True)
-    line("Of which on hold, to follow up with deductors", len(kind("Hold")), F(js("Hold"), t["hold"]))
-    line("Of which waiting for the next 26AS", cnt("timing"), F(S(5), t["timing"]))
-    st += [[], [T(h, HEAD) for h in ("Result by status", "Parties", "26AS TDS (₹)", "Ledger (₹)")]]
+    st += [[], [T(h, HEAD) for h in ("Result by status", "Lines", "26AS TDS (₹)", "Ledger (₹)")]]
     st += [[T(k, _tone(k)), ("n", c["parties"], 0), A(c["tax"]), A(c["books"])] for k, c in R["counts"].items()]
-    st += [[], [T(h, HEAD) for h in ("Checks", "Result", "Figure A (₹)", "Figure B (₹)", "Where")]]
+    good = all(c["ok"] for c in R["checks"])
+    st += [[], [T("A. Arithmetic validation: " + ("passed" if good else "FAILED"), TITLE)], [T("Do the figures add up? " + REVIEW_NOTE, NOTE)],
+           [T(h, HEAD) for h in ("Check", "Result", "Figure A (₹)", "Figure B (₹)", "Where")]]
     st += [[T(c["check"], WRAP), T("Pass" if c["ok"] else "FAIL", OK if c["ok"] else RED), A(c["a"]), A(c["b"]), T(c["where"], WRAP)] for c in R["checks"]]
-    sheets.insert(0, ("Reconciliation", [58, 11, 20, 20, 60], st, None))
+    st += [[], [T("B. Accounting review: needed", TITLE)], [T("Is it right? Only an accountant can answer these. They are not covered by the checks above.", NOTE)],
+           [T(h, HEAD) for h in ("Item", "Count", "Amount (₹)", "", "What is needed")]]
+    st += [[T(a, WRAP), ("n", c, 0) if c is not None else None, A(p) if p is not None else None, None, T(w, WRAP)] for a, c, p, w in review_items(R)]
+    sheets.insert(0, ("Reconciliation", [62, 11, 20, 20, 80], st, None, 0))
+
+    # ---- what the user has to confirm
+    say = {"same": "Same party", "different": "Different party", "includes": "Includes the earlier credit", "separate": "Later period only", "": "NOT DECIDED"}
+    mark = lambda d: T(say[d], OK if d else AMBER)                   # noqa: E731
+    shape = {"equal": "A later entry has the same amount", "larger": "The later entries are larger", "smaller": "The later entries are smaller"}
+    conf = [[T("Party match"), mark(r["decision"]), T(r["ledger"] + (f" ({', '.join(r['users'])})" if r["users"] else "")), A(r["booked"]), T(r["deductor"]), T(r["tan"]), A(r["tax"]),
+             T(r["why"] + (". One entry has the same amount as the credit." if r["same_amount"] else "."), WRAP), T("The ledger entries are set against this deductor's credit", WRAP),
+             T("The credit is proposed for booking, and the ledger entries stay without a 26AS credit", WRAP), T(r["decided"])] for r in R["reviews"]["parties"]]
+    conf += [[T("Timing"), mark(r["decision"]), T(r["ledger"], WRAP), A(r["later"]), T(r["deductor"]), T(r["tan"]), A(r["gap"]),
+              T(shape[r["shape"]] + ": " + "; ".join(f"row {a}, {'-'.join(reversed(b.split('-')))}, {inr(c)}" for a, b, c in r["later_rows"]), WRAP),
+              T("The credit is matched, and what is left of the later entries waits for the next 26AS", WRAP), T("The credit is proposed for booking, and the later entries wait for the next 26AS", WRAP),
+              T(r["decided"])] for r in R["reviews"]["timing"]]
+    grid("To Confirm", [("Type", 13), ("Decision", 26), ("Name in ledger", 44), ("Ledger amount", 16), ("Deductor in 26AS", 44), ("TAN", 13), ("26AS credit in question", 18), ("Why it is asked", 52),
+                        ("If yes (same party / includes the credit)", 42), ("If no", 42), ("Decided by", 26)], conf)
+    sheets.insert(1, sheets.pop())
 
     def part(name, keep, amounts):
-        grid(name, [("Status", 32), ("Deductor", 44), ("TAN", 13), ("Name in ledger", 44), *((a, 17) for a, _ in amounts), ("How it was matched", 34), ("Remark", 80)],
+        grid(name, [("Status", 38), ("Deductor", 44), ("TAN", 13), ("Name in ledger", 44), *((a, 17) for a, _ in amounts), ("How it was matched", 34), ("Remark", 80)],
              [[T(x["status"], _tone(x["status"])), T(x["party"]), T(x["tan"]), T(x["ledger"]), *(A(f(x)) for _, f in amounts), T(x["basis"], WRAP), T(x["note"], WRAP)]
               for x in X if keep(x)], range(4, 4 + len(amounts)))
 
@@ -148,12 +185,14 @@ def build_workbook(R: dict) -> bytes:
     part("Matched", lambda x: x["status"].startswith("Matched"), [("26AS TDS", f("tax")), booked, ("Matched", f("matched")), wait])
     part("Partially Matched", lambda x: x["status"].startswith("Partially"),
          [("26AS TDS", f("tax")), booked, ("Matched", f("matched")), wait, ("Booked in excess", f("excess")), ("Booked short", f("short"))])
-    part("In 26AS not in Books", f("only_tax"), [("Amount paid / credited", f("gross")), ("26AS TDS", f("tax"))])
+    part("In 26AS not in Books", f("only_tax"), [("Amount paid / credited", f("gross")), ("26AS TDS", f("tax")), ("Not booked", f("only_tax"))])
     part("In Books not in 26AS", f("only_books"), [("Booked in period", f("only_books")), wait])
+    # one later entry can be partly used by a confirmed credit, so the split is shown per party
+    whole = {e["id"] for e in E if e.get("status") == LATE}
+    left = [(x, x["timing"] - sum(e["amount"] for e in E if e["id"] in whole and e["id"] in x["entries"])) for x in X]
     by_id = {e["id"]: e for e in E}
-    split = [x for x in X if x["timing"] and not x["in_period"] and x["status"] == "Partially matched"]
-    grid("Awaiting 26AS", lc[:8], [ledger_row(e) for e in E if e.get("status") == LATE]
-         + [ledger_row(by_id[x["entries"][0]], x["timing"], "Balance of a part-matched entry", AMBER) for x in split], [4])
+    grid("Awaiting 26AS", lc[:8], [ledger_row(e) for e in E if e["id"] in whole]
+         + [ledger_row(by_id[x["entries"][-1]], v, "Balance of a confirmed later entry", AMBER) for x, v in left if v], [4])
     adj = []
     for a in J:
         hold, rev = a["type"] == "Hold", a["type"] == "Reverse" or a["amount"] < 0
@@ -174,16 +213,62 @@ def build_workbook(R: dict) -> bytes:
     info += [[], [T("TDS sheets compared", TITLE)], head("File", "Sheet", "Use", "", "Deductors", "Total (₹)", "Dates")]
     info += [[T(s["file"], WRAP), T(s["sheet"]), T("Same statement, used as a cross-check" if s["copy"] else "Used", WRAP), None, ("n", s["parties"], 0), A(s["total"]),
               T(f"{s['from']} to {s['to']}" if s["from"] else "No dates")] for s in src]
-    if R["ai_log"]:
-        info += [[], [T("Names matched by AI", TITLE)], head("Name in ledger", "Deductor suggested", "Confidence %", "", "", "", "Reason and result")]
-        info += [[T(a["ledger"], WRAP), T(a["deductor"], WRAP), ("n", a["confidence"], 0), None, None, None,
-                  T(("Used, please confirm. " if a["used"] else "Not used, for your review. ") + a["reason"], WRAP)] for a in R["ai_log"]]
     ru = R["rules"]
     info += [[], [T("Settings used", TITLE)], [T("Ignore differences up to (₹)"), ("n", ru["tolerance"] / 100, 0)],
              [T("Left out"), T(", ".join(ru["ignore_parties"]) or "None", WRAP)],
-             [T("Same party, two names"), T("; ".join(f"{a} = {b}" for a, b in ru["same_party"]) or "None", WRAP)]]
-    sheets.append(("How It Was Read", [40, 30, 24, 18, 18, 18, 90], info, None))
+             [T("Same party, two names"), T("; ".join(f"{a} = {b}" for a, b in ru["same_party"]) or "None", WRAP)],
+             [T("Confirmed as different parties"), T("; ".join(f"{a} / {b}" for a, b in ru["not_same"]) or "None", WRAP)]]
+    sheets.append(("How It Was Read", [40, 30, 24, 18, 18, 18, 90], info, None, 0))
+    sheets.insert(0, _final_sheet(R, period))
     return _write(sheets)
+
+
+def _final_sheet(R: dict, period: str) -> tuple:
+    """The first tab: one consolidated receivable per party, and what it is made of."""
+    t, X = R["totals"], R["lines"]
+    open_n = [sum(1 for r in R["reviews"][k] if not r["decision"]) for k in ("parties", "timing")]
+    cols = [("Status", 38), ("Deductor", 46), ("TAN", 14), ("Name in ledger", 44), ("Per ledger", 17), ("Add: to book", 17), ("Less: to reverse", 17), ("Final receivable", 18),
+            ("Supported by 26AS", 18), ("Waiting for next 26AS", 18), ("To be confirmed", 18), ("On hold, no 26AS support", 18), ("Per 26AS", 17), ("26AS credit to confirm, not included", 20), ("What to do", 80)]
+    data = []
+    for x in X:
+        data.append((x["status"], x["party"], x["tan"], x["ledger"], x["in_period"] + x["later"], x["book"], x["reverse"], x["matched"] + x["rounding"] + x["book"], x["timing"],
+                     x["confirm_books"] + x["alias_books"], x["hold"], x["tax"], x["confirm_tax"] + x["alias_tax"], x["note"]))
+    if t["opening"]:
+        data.append(("Opening balance", "Opening balance brought forward (earlier years)", "", "", t["opening"], 0, 0, 0, 0, 0, t["opening"], 0, 0, "Earlier years. Not compared with this 26AS."))
+    if t["left_out"]:
+        data.append(("Left out", "Parties left out by your setting", "", "", t["left_out"], 0, 0, 0, 0, 0, t["left_out"], 0, 0, "Not reconciled."))
+    top = 21                                                          # heading row of the party table
+    first, last = top + 1, top + len(data)
+    rng = lambda c: f"SUM({c}{first}:{c}{last})"                     # noqa: E731
+    tot = [sum(d[i] for d in data) for i in range(4, 13)]
+    books, book, rev, sup, wait, conf, hold, tax, later = tot
+    final = books + book - rev
+    prov = any(open_n)
+    good = all(c["ok"] for c in R["checks"])
+    status = (f"PROVISIONAL. Still to be confirmed by an accountant: {open_n[0]} party match(es) and {open_n[1]} potential timing difference(s). See the To Confirm sheet." if prov
+              else "No open confirmations. An accountant must still approve the proposed entries.")
+    rows = [[T("Final Reconciled TDS Receivable", TITLE)], [T(period, NOTE)], [T(status, AMBER if prov else BLUE)], [],
+            [T("Summary", HEAD), T("", HEAD), T("", HEAD), T("", HEAD), T("Amount (₹)", HEAD)]]
+    line = lambda label, cell, bold=0: rows.append([T(label, BOLD if bold else 0), None, None, None, cell])     # noqa: E731
+    line("Balance as per TDS Receivable ledger", F(rng("E"), books, SUM), 1)
+    line("Add: credits in 26AS proposed for booking", F(rng("F"), book))
+    line("Less: entries proposed for reversal", F("-" + rng("G"), -rev))
+    line("Final reconciled TDS receivable" + (" (provisional)" if prov else ""), F("SUM(E6:E8)", final, SUM), 1)
+    line("   of which supported by 26AS", F(rng("I"), sup))
+    line("   of which waiting for the next 26AS", F(rng("J"), wait))
+    line("   of which to be confirmed (party or timing)", F(rng("K"), conf))
+    line("   of which on hold: no 26AS support, earlier years or left out", F(rng("L"), hold))
+    line("26AS credits not included until confirmed", F(rng("N"), later))
+    rows += [[], [T("Arithmetic validation", BOLD), None, None, None, T("Passed" if good else "FAILED", OK if good else RED), T("The figures add up. This does not prove that dates, parties or invoices are right.", NOTE)],
+             [T("Accounting review", BOLD), None, None, None, T("Needed", AMBER), T("See section B of the Reconciliation sheet for the open items.", NOTE)],
+             [T("Expected TDS", BOLD), None, None, None, T("Not determined", AMBER), T(R["expected_tds"]["why"] + " Whether each deductor cut the right TDS has not been checked.", NOTE)], []]
+    while len(rows) < top - 1:
+        rows.append([])
+    rows.append([T(c[0], HEAD) for c in cols])
+    for r, d in enumerate(data, first):
+        rows.append([T(d[0], _tone(d[0])), T(d[1]), T(d[2]), T(d[3]), A(d[4]), A(d[5]), A(d[6]), F(f"E{r}+F{r}-G{r}", d[4] + d[5] - d[6]), *(A(v) for v in d[7:13]), T(d[13], WRAP)])
+    rows.append([T("Total", BOLD), T("", BOLD), T("", BOLD), T("", BOLD), *(F(rng(c), v, SUM) for c, v in zip("EFGHIJKLMN", (books, book, rev, final, sup, wait, conf, hold, tax, later))), T("", BOLD)])
+    return ("Final Reconciled Receivable", [c[1] for c in cols], rows, f"A{top}:{_col(len(cols))}{last}", top)
 
 
 # ------------------------------------------------------------------------------------------------ xlsx parts
@@ -245,8 +330,8 @@ def _write(sheets: list) -> bytes:
                    + "".join(f'<Relationship Id="rId{i}" Type="{_RN}/worksheet" Target="worksheets/sheet{i}.xml"/>' for i in ids)
                    + f'<Relationship Id="rId{len(sheets) + 1}" Type="{_RN}/styles" Target="styles.xml"/></Relationships>')
         z.writestr("xl/styles.xml", _styles())
-        for i, (_name, widths, rows, flt) in zip(ids, sheets):
-            pane = '<pane xSplit="2" ySplit="1" topLeftCell="C2" activePane="bottomRight" state="frozen"/>' if i > 1 and i < len(sheets) else ""
+        for i, (_name, widths, rows, flt, top) in zip(ids, sheets):
+            pane = '<pane xSplit="2" ySplit="1" topLeftCell="C2" activePane="bottomRight" state="frozen"/>' if top == 1 else ""
             cols = "".join(f'<col min="{k}" max="{k}" width="{w}" customWidth="1"/>' for k, w in enumerate(widths, 1))
             body = "".join(f'<row r="{r}">{"".join(_cell(c, f"{_col(k)}{r}") for k, c in enumerate(row, 1))}</row>' for r, row in enumerate(rows, 1))
             z.writestr(f"xl/worksheets/sheet{i}.xml", f'{_XML}<worksheet {_NS}><sheetPr><pageSetUpPr fitToPage="1"/></sheetPr><sheetViews><sheetView showGridLines="0" workbookViewId="0"'

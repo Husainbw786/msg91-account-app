@@ -12,7 +12,7 @@ import secrets
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
@@ -489,7 +489,12 @@ def set_tds_settings(tds_id: str, body: TdsSettingsIn, background: BackgroundTas
         raise HTTPException(409, "Still working on this reconciliation; try again in a moment.")
     fields: dict = {"status": "working"}
     if body.rules is not None:
-        fields["rules"] = body.rules.stored()
+        old, new = doc.get("rules") or {}, body.rules.stored()
+        keep = {k: old.get(k) or {} for k in ("timing", "decided")} | {"not_same": old.get("not_same") or []}
+        if new["covered_to"] != old.get("covered_to"):         # what counts as "later" changed: ask about timing again
+            keep["timing"] = {}
+            keep["decided"] = {k: v for k, v in keep["decided"].items() if not k.startswith("timing:")}
+        fields["rules"] = {**keep, **new}
     if body.setup is not None:
         setup = dict(doc.get("setup") or {})
         for tid, s in body.setup.items():
@@ -502,6 +507,29 @@ def set_tds_settings(tds_id: str, body: TdsSettingsIn, background: BackgroundTas
             setup[tid] = {"role": role, "cols": cols}
         fields["setup"] = setup
     tds.update(tds_id, **fields)
+    background.add_task(tds.run, tds_id)
+    return {"ok": True}
+
+
+class TdsPartyDecision(BaseModel):
+    ledger: str = Field(max_length=300)
+    key: str = Field(max_length=300)                            # the deductor's TAN
+    decision: Literal["same", "different", ""]
+
+
+class TdsDecisionsIn(BaseModel):
+    parties: list[TdsPartyDecision] = Field(default_factory=list, max_length=2000)
+    timing: dict[str, Literal["includes", "separate", ""]] = Field(default_factory=dict)
+
+
+@app.post("/api/tds/{tds_id}/decisions")
+def set_tds_decisions(tds_id: str, body: TdsDecisionsIn, background: BackgroundTasks, user: dict = Depends(auth.current_user)):
+    """An accountant's answers: are two names the same party, and do later entries include an earlier credit."""
+    doc = _get_tds(tds_id)
+    if doc["status"] == "working":
+        raise HTTPException(409, "Still working on this reconciliation; try again in a moment.")
+    rules = tds.decide(doc, [p.model_dump() for p in body.parties], body.timing, user["username"])
+    tds.update(tds_id, status="working", rules=rules)
     background.add_task(tds.run, tds_id)
     return {"ok": True}
 

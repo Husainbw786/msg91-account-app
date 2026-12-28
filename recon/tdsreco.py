@@ -3,10 +3,13 @@ the TDS receivable ledger.
 
   build_records   tables -> 26AS records, ledger entries, a name map, and the totals printed in the sheets
   match_parties   which sheets are copies of the same statement, the period covered, ledger entry -> deductor
-  settle          balances every deductor, names every difference, proposes entries, runs the checks
+  settle          balances every deductor, names every difference, proposes entries, runs the arithmetic checks
 
-Rules and maths only, in integer paise. An AI may propose a layout or who is who (recon/tdsreco_ai.py); it never
-sees totals, never supplies a figure, and every proposal is checked here before it is used.
+Rules and maths only, in integer paise. Two things are never decided here, only put in front of an accountant (reviews):
+  - whether an entry dated after the covered period includes an earlier credit (a potential timing difference), and
+  - whether two different names are the same party (a username, a similar name or an AI proposal is only a suggestion).
+Until someone decides, those amounts stay in buckets of their own: nothing is matched and no entry is proposed. The checks
+prove the arithmetic. They do not prove that dates, parties or the 26AS itself are right.
 """
 from __future__ import annotations
 
@@ -16,8 +19,11 @@ from typing import Any, Optional
 from .tdsreco_read import FIELD_LABELS, TAN, UnreadableFile, find_tables, iso_date, paise, read_sheets
 
 LATE = "Awaiting 26AS (later period)"
-RANK = ["Matched", "Matched (grouped)", "Matched (booked in a later period)", "Partially matched",
-        "In books, not in 26AS", "In 26AS, not in books", LATE]
+TIMING = "Potential timing difference (to confirm)"
+ALIAS = "Party match (to confirm)"
+CONFIRMED = "Matched (later entry, confirmed)"
+RANK = [TIMING, ALIAS, "Partially matched", "In books, not in 26AS", "In 26AS, not in books", LATE, "Matched", "Matched (grouped)", CONFIRMED]
+BUCKETS = ("matched", "timing", "only_books", "excess", "only_tax", "short", "rounding", "confirm_books", "confirm_tax", "alias_books", "alias_tax")
 ROLES = {"tax_statement": "26AS / TDS sheet", "books": "TDS receivable ledger", "name_map": "Name list", "ignore": "Not used"}
 _SAID = {"tds": "tax_statement", "tax_statement": "tax_statement", "books": "books", "name_map": "name_map", "ignore": "ignore"}
 MONEY = ("tax", "deposited", "debit", "credit", "amount")
@@ -220,8 +226,7 @@ def _samples(t: dict, col: int) -> list[str]:
 
 # ================================================================================================ who is who
 _DROP = {"PRIVATE", "PVT", "LIMITED", "LTD", "LLP", "THE", "AND", "MS", "P"}
-_LONG = {"CO": "COMPANY", "ENGG": "ENGINEERING", "INTL": "INTERNATIONAL", "CORP": "CORPORATION", "TECHNOLOGY": "TECHNOLOGIES",
-         "SOLUTION": "SOLUTIONS", "SERVICE": "SERVICES"}
+_LONG = {"CO": "COMPANY", "ENGG": "ENGINEERING", "INTL": "INTERNATIONAL", "CORP": "CORPORATION"}
 
 
 def name_key(s: Any) -> str:
@@ -230,6 +235,17 @@ def name_key(s: Any) -> str:
     s = re.sub(r"[^A-Z0-9]+", " ", re.sub(r"['’.]", "", s)).strip()
     k = "".join(_LONG.get(w, w) for w in s.split(" ") if w not in _DROP)
     return re.sub(r"(PRIVATE|PVT)?(LIMITED|LTD)$", "", k)
+
+
+def _legal_form(s: str) -> str:
+    s = str(s).upper().replace(".", "")
+    return "LLP" if re.search(r"\bLLP\b", s) else "PVT" if re.search(r"\b(PRIVATE|PVT)\b|(PVT|PRIVATE)(LTD|LIMITED)\b", s) else "LTD" if re.search(r"\b(LIMITED|LTD)\b", s) else ""
+
+
+def same_company(a: str, b: str) -> bool:
+    """The same name, and not two different legal forms: 'Acme LLP' and 'Acme Pvt Ltd' are different companies."""
+    fa, fb = _legal_form(a), _legal_form(b)
+    return name_key(a) == name_key(b) and (not fa or not fb or fa == fb)
 
 
 def _pairs(s: str) -> dict:
@@ -343,26 +359,29 @@ def match_parties(rec: dict, rules: dict) -> dict:
             covered = [f"{fy}-06-30", f"{fy}-09-30", f"{fy}-12-31", f"{fy + 1}-03-31"][int(q[1]) - 1]
             by = "the quarter in the file name"
 
-    # 4. ledger entry -> deductor: TAN, username, exact name, then a very close name
-    by_name: dict = {}
+    # 4. ledger entry -> deductor. Certain: the TAN, or the same name. Anything else is a suggestion for the user to confirm.
+    by_name: dict = {}                                         # name key -> [(name, deductor key)]
     for p in parties.values():
-        by_name.setdefault(name_key(p["name"]), p["key"])
+        by_name.setdefault(name_key(p["name"]), []).append((p["name"], p["key"]))
     by_user: dict = {}
+    by_list: dict = {}
     for m in names:
-        k = m["tan"] if m["tan"] in parties else by_name.get(name_key(m["party"]))
+        k = m["tan"] if m["tan"] in parties else next((k for n, k in by_name.get(name_key(m["party"]), []) if same_company(n, m["party"])), None)
         if m["user"]:
             u = by_user.setdefault(m["user"].lower(), {"keys": [], "official": m["party"], "tan": m["tan"]})
             if k and k not in u["keys"]:
                 u["keys"].append(k)
-        if k:
-            by_name.setdefault(name_key(m["party"]), k)
-    forced, unknown_pairs = {}, []
+        if m["tan"] in parties and not same_company(m["party"], parties[m["tan"]]["name"]):
+            by_list.setdefault(name_key(m["party"]), m["tan"])   # the user's list gives a different name this deductor's TAN
+    yes, no, unknown_pairs = {}, set(), []
     for a, b in rules.get("same_party") or []:
-        k = by_name.get(name_key(b)) or (b.strip().upper() if b.strip().upper() in parties else None)
+        k = b.strip().upper() if b.strip().upper() in parties else next((k for _, k in by_name.get(name_key(b), [])), None)
         if k:
-            forced[name_key(a)] = k
+            yes[name_key(a)] = k
         else:
             unknown_pairs.append(f"{a} = {b}")
+    for a, b in rules.get("not_same") or []:
+        no.add((name_key(a), b.strip().upper()))
     grams = [(p["key"], _pairs(name_key(p["name"])), len(name_key(p["name"]))) for p in parties.values()]
 
     def alike(nk):
@@ -372,47 +391,59 @@ def match_parties(rec: dict, rules: dict) -> dict:
                 res.append((2 * sum(min(v, h.get(x, 0)) for x, v in g.items()) / (n + m - 2), k))
         return sorted(res, key=lambda x: -x[0])
 
-    entries, near = [], {}
+    entries, near, suggested = [], {}, {}
     for i, b in enumerate(books, 1):
         nk, u = name_key(b["name"]), by_user.get(b["user"].lower()) if b["user"] else None
         e = {"id": f"L{i}", "row": b["row"], "file": b["file"], "sheet": b["sheet"], "date": b["date"], "name": b["name"], "user": b["user"],
              "amount": b["tax"], "doc": b["doc"], "tan": b["tan"] or (u or {}).get("tan") or tan_of.get(nk, ""),
              "official": (u or {}).get("official", ""), "key": None, "basis": "", "sure": 0, "skip": False}
         entries.append(e)
-
-        def found(key, basis, sure):
-            e.update(key=key, basis=basis, sure=sure)
-
         uk = u["keys"] if u else []
+        exact = [k for n, k in by_name.get(nk, []) if same_company(n, b["name"])]
         if nk in ignored:
             e.update(basis="Left out by your setting", skip=True)
-        elif nk in forced:
-            found(forced[nk], "Your setting", 100)
-        elif b["tan"] in parties:
-            found(b["tan"], "TAN", 100)
-        elif len(uk) == 1:
-            same = by_name.get(nk) == uk[0]
-            found(uk[0], "Username and name" if same else f"Username (name differs: {parties[uk[0]]['name']})", 100 if same else 95)
-        elif nk in by_name:
-            found(by_name[nk], "Name", 98)
-        elif len(uk) > 1:
-            found(uk[0], "Username (more than one deductor)", 80)
-            e["options"] = uk
-        else:
+            continue
+        if b["tan"] in parties:
+            e.update(key=b["tan"], basis="TAN", sure=100)
+            continue
+        if exact:
+            k = next((k for k in uk if k in exact), exact[0])
+            e.update(key=k, basis="Username and name" if k in uk else "Name", sure=100 if k in uk else 98)
+            if uk and not set(uk) & set(exact):
+                e["basis"] += f" (its username belongs to {parties[uk[0]]['name']})"
+            continue
+        if nk not in suggested:                                # not certain: suggest, never merge
             if nk not in near:
                 near[nk] = alike(nk)
             best = near[nk]
-            if best and best[0][0] >= 0.92 and (len(best) == 1 or best[0][0] - best[1][0] > 0.05):
-                found(best[0][1], f"Similar name ({round(best[0][0] * 100)}%)", round(best[0][0] * 100))
+            if nk in by_list:
+                suggested[nk] = (by_list[nk], "Your name list gives this name the deductor's TAN, but the names differ", "Name list", 85)
+            elif uk:
+                k = min(uk, key=lambda k: abs(parties[k]["tax"] - b["tax"]))
+                suggested[nk] = (k, f"Username {b['user']} is listed for this deductor, but the names differ", "Username list", 80)
+            elif by_name.get(nk):
+                suggested[nk] = (by_name[nk][0][1], "Same name with a different legal form (LLP, Pvt Ltd or Ltd)", "Name", 60)
+            elif best and best[0][0] >= 0.88 and (len(best) == 1 or best[0][0] - best[1][0] > 0.05):
+                suggested[nk] = (best[0][1], f"The names are {round(best[0][0] * 100)}% alike", "Similar name", round(best[0][0] * 100))
+            else:
+                suggested[nk] = None
+        if nk in yes:
+            e.update(key=yes[nk], basis="Confirmed by the user", sure=100)
+        else:                                                  # never show a deductor's TAN or name on an entry that is not matched to it
+            if e["tan"] in parties:
+                e["tan"] = ""
+            if uk:
+                e["official"] = ""
     _share_between_tans(entries, parties, late=lambda e: bool(covered and e["date"] and e["date"] > covered), tol=tol)
     used = {e["key"] for e in entries if e["key"]}
     free = [p for p in parties.values() if p["key"] not in used and p["tax"]]
-    ask: dict = {}
+    ask: dict = {}                                             # ledger names with no certain deductor
     for e in entries:
-        if e["key"] or e["skip"]:
-            continue
         nk = name_key(e["name"])
-        a = ask.setdefault(nk, {"id": f"B{len(ask) + 1}", "name": e["name"], "other_name": e["official"], "entries": [], "amounts": [], "near": []})
+        if e["skip"] or (e["key"] and nk not in yes):
+            continue
+        a = ask.setdefault(nk, {"id": f"B{len(ask) + 1}", "name": e["name"], "other_name": e["official"], "entries": [], "amounts": [], "near": [],
+                                "suggest": suggested.get(nk), "yes": yes.get(nk)})
         a["entries"].append(e["id"])
         a["amounts"].append(e["amount"])
         for k in [k for s, k in near.get(nk, [])[:4] if s > 0.35] + [p["key"] for p in free if abs(p["tax"] - e["amount"]) <= tol]:
@@ -420,7 +451,7 @@ def match_parties(rec: dict, rules: dict) -> dict:
                 a["near"].append(k)
     return {"parties": parties, "entries": entries, "ask": list(ask.values()), "free": [(p["key"], p["name"], p["tax"]) for p in free],
             "sheet_diffs": diffs, "repeated": repeated, "covered_to": covered, "covered_by": by if covered else "",
-            "unknown_pairs": unknown_pairs, "cutoff_note": cutoff_note, "left_tax": sum(p["tax"] for p in left_tax.values()),
+            "unknown_pairs": unknown_pairs, "no": no, "cutoff_note": cutoff_note, "left_tax": sum(p["tax"] for p in left_tax.values()),
             "sources": [{**{k: s[k] for k in ("id", "file", "sheet", "total", "lines", "from", "to")}, "parties": len(s["p"]),
                          "copy": any(c is s for c, _ in copies)} for s in order]}
 
@@ -451,8 +482,9 @@ def _share_between_tans(entries: list, parties: dict, late: Any, tol: int) -> No
         same.setdefault(name_key(p["name"]), []).append(p["key"])
     groups: dict = {}
     for e in entries:
-        if e["key"] and e["basis"] not in ("TAN", "Your setting"):
-            opts = sorted({s for k in e.get("options") or [e["key"]] for s in same[name_key(parties[k]["name"])]})
+        if e["key"] and e["basis"] != "TAN":
+            mine = parties[e["key"]]["name"]
+            opts = sorted(k for k in same[name_key(mine)] if same_company(parties[k]["name"], mine))
             if len(opts) > 1:
                 groups.setdefault(tuple(opts), []).append(e)
     for opts, es in groups.items():
@@ -485,22 +517,31 @@ def settle(rec: dict, m: dict, rules: dict, proposals: Optional[list] = None) ->
     late = lambda e: bool(upto and e["date"] and e["date"] > upto)      # noqa: E731
     total = lambda es: sum(e["amount"] for e in es)                      # noqa: E731
 
-    ai_log = []
-    for p in proposals or []:                                            # AI proposals: used only when they hold up
-        a, d = next((x for x in m["ask"] if x["id"] == p.get("id")), None), parties.get(p.get("deductor"))
-        if not a or not d:
+    reviews: dict = {"parties": [], "timing": []}
+    decided, by_id = rules.get("decided") or {}, {e["id"]: e for e in entries}
+    told = {str(p.get("id")): p for p in proposals or [] if p.get("deductor") in parties}
+    pending: dict = {}                                                   # deductor -> ledger names waiting for a decision
+    for a in m["ask"]:
+        sug, ai = a["suggest"], told.get(a["id"])
+        if not sug and ai:                                               # an AI proposal is a suggestion like any other
+            try:
+                sure = round(min(1.0, max(0.0, float(ai.get("confidence") or 0))) * 100)
+            except (TypeError, ValueError):
+                sure = 0
+            sug = (ai["deductor"], "AI: " + str(ai.get("reason") or "")[:160], "AI", sure) if sure >= 50 else None
+        key = a["yes"] or (sug[0] if sug else None)
+        if not key:
             continue
-        try:
-            sure = min(1.0, max(0.0, float(p.get("confidence") or 0)))
-        except (TypeError, ValueError):
-            continue
-        mine = [e for e in entries if e["id"] in a["entries"]]
-        ok = sure >= 0.85 or (sure >= 0.6 and any(abs(e["amount"] - d["tax"]) <= tol for e in mine))
-        why = str(p.get("reason") or "")[:160]
-        ai_log.append({"ledger": a["name"], "deductor": d["name"], "confidence": round(sure * 100), "reason": why, "used": ok})
-        if ok:
+        p, mine = parties[key], [by_id[i] for i in a["entries"]]
+        verdict = "same" if a["yes"] else "different" if (name_key(a["name"]), key) in m["no"] else ""
+        reviews["parties"].append({"ledger": a["name"], "users": sorted({e["user"] for e in mine if e["user"]}), "rows": [e["row"] for e in mine], "booked": total(mine),
+                                   "key": key, "deductor": p["name"], "tan": p["tan"], "tax": p["tax"], "decision": verdict,
+                                   "why": sug[1] if sug and sug[0] == key else "Entered in the settings", "source": sug[2] if sug and sug[0] == key else "You",
+                                   "same_amount": any(abs(e["amount"] - p["tax"]) <= tol for e in mine), "decided": decided.get(f"party:{name_key(a['name'])}", "")})
+        if not verdict:
+            pending.setdefault(key, []).append(a["name"])
             for e in mine:
-                e.update(key=d["key"], basis=f"AI: {why[:120]}", sure=round(sure * 100), ai=True)
+                e["suggested"] = key
 
     groups: dict = {k: (p, []) for k, p in parties.items()}
     for e in entries:
@@ -509,6 +550,7 @@ def settle(rec: dict, m: dict, rules: dict, proposals: Optional[list] = None) ->
     adj, flags, lines = [], [], []
 
     def journal(kind, x, amount, why, action):
+        x[kind.lower()] += amount
         adj.append({"type": kind, "party": x["party"], "tan": x["tan"], "amount": amount, "why": why, "action": action})
 
     def mark(es, status, p):
@@ -522,9 +564,16 @@ def settle(rec: dict, m: dict, rules: dict, proposals: Optional[list] = None) ->
         x = {"party": p["name"] if p else es[0]["official"] or es[0]["name"], "tan": p["tan"] if p else es[0]["tan"],
              "ledger": "; ".join(dict.fromkeys(e["name"] + (f" ({e['user']})" if e["user"] else "") for e in es)),
              "by_sheet": p["by_sheet"] if p else {}, "gross": p["gross"] if p else 0, "tax": T, "in_period": total(inn), "later": total(lat),
-             "matched": 0, "timing": 0, "only_books": 0, "excess": 0, "only_tax": 0, "short": 0, "rounding": 0,
+             **dict.fromkeys((*BUCKETS, "book", "reverse", "hold"), 0),
              "basis": "; ".join(dict.fromkeys(e["basis"] for e in es if e["basis"])), "sure": min((e["sure"] for e in es), default=None), "note": ""}
-        if not es:
+        waits = pending.get(p["key"]) if p else None                     # a ledger name that may be this deductor
+        if es and es[0].get("suggested"):                                # the ledger side of an unconfirmed party match
+            d = parties[es[0]["suggested"]]
+            x.update(status=ALIAS, alias_books=total(es), note=f"May be {d['name']} ({d['tan'] or 'no TAN'}), 26AS credit {inr(d['tax'])}. Not merged until you confirm.")
+            mark(es, ALIAS, None)
+        elif not es and waits:
+            x.update(status=ALIAS, alias_tax=T, note=f"May be {', '.join(waits)} in the ledger. Not merged, and no entry proposed, until you confirm.")
+        elif not es:
             x.update(status="In 26AS, not in books", only_tax=T,
                      note="Tax credit is available but not booked." if T > 0 else "The deductor reversed this credit in 26AS.")
             journal("Book", x, T, "Credit is in 26AS and not in the ledger",
@@ -538,9 +587,12 @@ def settle(rec: dict, m: dict, rules: dict, proposals: Optional[list] = None) ->
             if inn:
                 journal("Hold", x, x["only_books"], "Booked, but the deductor has not reported it", "No entry yet. Follow up with the deductor")
         else:
-            _settle_one(x, T, es, inn, lat, p, tol, total, late, mark, journal, flags)
-        if any(e.get("ai") for e in es):
-            x["note"] = ("AI matched the names, please confirm. " + x["note"]).strip()
+            verdict = (rules.get("timing") or {}).get(p["key"], "")
+            ask_timing = _settle_one(x, T, es, inn, lat, p, tol, total, mark, journal, flags, verdict, waits)
+            if ask_timing:
+                reviews["timing"].append({"key": p["key"], "deductor": p["name"], "tan": p["tan"], "ledger": x["ledger"], "tax": T, "in_period": x["in_period"],
+                                          "later": x["later"], "later_rows": [[e["row"], e["date"], e["amount"]] for e in lat], **ask_timing,
+                                          "decision": verdict, "decided": decided.get(f"timing:{p['key']}", "")})
         x["entries"] = [e["id"] for e in es]
         lines.append(x)
 
@@ -548,9 +600,10 @@ def settle(rec: dict, m: dict, rules: dict, proposals: Optional[list] = None) ->
     s = lambda k: sum(x[k] for x in lines)                               # noqa: E731
     opening = sum(t["opening"] for t in rec["tables"] if t["role"] == "books")
     t = {"opening": opening, "left_out": sum(e["amount"] for e in entries if e["skip"]), "books": opening + total(entries),
-         **{k: s(k) for k in ("timing", "only_books", "excess", "only_tax", "short", "rounding", "matched")},
+         **{k: s(k) for k in BUCKETS},
          "tax": sum(p["tax"] for p in parties.values()), "left_tax": m["left_tax"]}
-    t["reconciled"] = t["books"] - t["opening"] - t["left_out"] - t["timing"] - t["only_books"] - t["excess"] + t["only_tax"] + t["short"] - t["rounding"]
+    t["reconciled"] = (t["books"] - t["opening"] - t["left_out"] - t["timing"] - t["only_books"] - t["excess"] - t["confirm_books"] - t["alias_books"]
+                       + t["only_tax"] + t["short"] + t["confirm_tax"] + t["alias_tax"] - t["rounding"])
     t["difference"] = t["reconciled"] - t["tax"]
     for k in ("Book", "Reverse", "Hold"):
         t[k.lower()] = sum(a["amount"] for a in adj if a["type"] == k)
@@ -562,37 +615,36 @@ def settle(rec: dict, m: dict, rules: dict, proposals: Optional[list] = None) ->
                        "a": m["sources"][0]["total"], "b": twin["total"]})
     checks += [
         {"check": "Every ledger rupee is classified once", "where": "All ledger rows", "b": t["books"],
-         "a": t["matched"] + t["rounding"] + t["timing"] + t["only_books"] + t["excess"] + t["left_out"] + t["opening"]},
-        {"check": "Every 26AS rupee is classified once", "where": "All deductors", "a": t["matched"] + t["only_tax"] + t["short"], "b": t["tax"]},
+         "a": sum(t[k] for k in ("matched", "rounding", "timing", "only_books", "excess", "confirm_books", "alias_books", "left_out", "opening"))},
+        {"check": "Every 26AS rupee is classified once", "where": "All deductors", "a": sum(t[k] for k in ("matched", "only_tax", "short", "confirm_tax", "alias_tax")), "b": t["tax"]},
         {"check": "Reconciled balance equals 26AS", "where": "Reconciliation", "a": t["reconciled"], "b": t["tax"]},
-        {"check": "Adjusted ledger less open items equals 26AS", "where": "After proposed entries", "b": t["tax"],
-         "a": t["adjusted"] - t["opening"] - t["left_out"] - t["timing"] - t["hold"] - t["rounding"]}]
+        {"check": "Final receivable less open items equals 26AS less credits to confirm", "where": "After proposed entries",
+         "a": t["adjusted"] - t["opening"] - t["left_out"] - t["timing"] - t["hold"] - t["rounding"] - t["confirm_books"] - t["alias_books"],
+         "b": t["tax"] - t["confirm_tax"] - t["alias_tax"]}]
     for c in checks:
         c["ok"] = abs(c["a"] - c["b"]) <= (100 if re.search("printed|each deductor", c["check"]) else 0)
-    lines.sort(key=lambda x: (RANK.index(x["status"]), -abs(x["tax"] or x["later"])))
+    lines.sort(key=lambda x: (RANK.index(x["status"]), -abs(x["tax"] or x["in_period"] + x["later"])))
     counts: dict = {}
     for x in lines:
         c = counts.setdefault(x["status"], {"parties": 0, "books": 0, "tax": 0})
         c["parties"] += 1
         c["books"] += x["in_period"] + x["later"]
         c["tax"] += x["tax"]
-    return {"totals": t, "counts": counts, "lines": lines, "entries": entries, "adjustments": adj, "flags": flags, "checks": checks, "ai_log": ai_log}
+    return {"totals": t, "counts": counts, "lines": lines, "entries": entries, "adjustments": adj, "flags": flags, "checks": checks, "reviews": reviews}
 
 
-def _settle_one(x, T, es, inn, lat, p, tol, total, late, mark, journal, flags) -> None:
-    """One deductor with both a 26AS credit and ledger entries."""
-    best = _pick(T, inn, lat, tol)
+def _settle_one(x, T, es, inn, lat, p, tol, total, mark, journal, flags, verdict, waits) -> Optional[dict]:
+    """One deductor with both a 26AS credit and ledger entries. Entries inside the covered period settle the credit. If they fall
+    short and there are later entries, whether those include the rest is the accountant's call: returns what to ask."""
+    best = _pick(T, inn, [], tol)
     if best:
-        rest = [e for e in es if e not in best]
-        left, wait = [e for e in rest if not late(e)], [e for e in rest if late(e)]
-        x.update(matched=T, rounding=total(best) - T, excess=total(left), timing=total(wait))
-        status = "Matched (booked in a later period)" if any(late(e) for e in best) else "Matched (grouped)" if len(best) > 1 else "Matched"
-        mark(best, status, p)
-        mark(wait, LATE, p)
-        x["status"] = "Partially matched" if left else status
-        note = [f"{len(best)} ledger entries add up to one 26AS credit." if len(best) > 1 else
-                "Same amount, but the ledger entry is dated after the quarter it belongs to." if late(best[0]) else ""]
-        if x["timing"]:
+        left = [e for e in inn if e not in best]
+        x.update(matched=T, rounding=total(best) - T, excess=total(left), timing=total(lat))
+        mark(best, "Matched (grouped)" if len(best) > 1 else "Matched", p)
+        mark(lat, LATE, p)
+        x["status"] = "Partially matched" if left else "Matched (grouped)" if len(best) > 1 else "Matched"
+        note = [f"{len(best)} ledger entries add up to one 26AS credit." if len(best) > 1 else ""]
+        if lat:
             note.append(f"{inr(x['timing'])} of later entries waits for the next 26AS.")
         for e in left:
             twin = any(b["amount"] == e["amount"] for b in best)
@@ -603,24 +655,39 @@ def _settle_one(x, T, es, inn, lat, p, tol, total, late, mark, journal, flags) -
             else:
                 journal("Hold", x, e["amount"], "Booked over the 26AS amount", "Check the invoice and ask the deductor")
         x["note"] = " ".join(n for n in note if n)
-        return
-    x["status"] = "Partially matched"
-    if not inn:
-        mark(lat, "Partially matched (later entry)", p)
-        if x["later"] >= T:
-            x.update(matched=T, timing=x["later"] - T)
-            only = "only entry is" if len(lat) == 1 else "entries are"
-            flags.append({"kind": "Timing assumed, please confirm", "party": x["party"], "tan": x["tan"], "amount": T,
-                          "detail": f"Booked {inr(x['later'])} after the covered period, against a 26AS credit of {inr(T)}. Assumed to include that credit. "
-                                    f"If the entry is only for the later period, {inr(T)} is still to be booked."})
-            x["note"] = (f"The {only} dated after the covered period and larger than the 26AS credit. It looks cumulative: {inr(T)} is matched "
-                         f"and {inr(x['timing'])} waits for the next 26AS. Please confirm.")
+        return None
+    have, later = x["in_period"], x["later"]
+    gap = T - have
+    if gap > 0 and later > 0:                                            # may be timing: ask, never assume
+        exact, over = any(abs(e["amount"] - gap) <= tol for e in lat) or abs(later - gap) <= tol, later - gap
+        ask = {"gap": gap, "shape": "equal" if exact else "larger" if over > 0 else "smaller"}
+        mark(inn, "Partially matched", p)
+        x["matched"] = have
+        if verdict == "includes":
+            used, rounding = min(later, gap), later - gap if abs(over) <= tol else 0
+            x.update(matched=have + (gap if rounding else used), rounding=rounding, timing=0 if rounding else later - used, short=0 if rounding else gap - used)
+            x["status"] = "Partially matched" if x["short"] else CONFIRMED
+            hit = next((e for e in lat if abs(e["amount"] - gap) <= tol), None)
+            mark([hit] if hit else lat, CONFIRMED, p)
+            mark([e for e in lat if hit and e is not hit], LATE, p)
+            x["note"] = f"You confirmed that the later entries include {inr(min(used, gap))} of this credit." + (f" {inr(x['timing'])} waits for the next 26AS." if x["timing"] else "")
+            if x["short"]:
+                journal("Book", x, x["short"], f"Booked {inr(have + later)}, 26AS shows {inr(T)}", "Confirm the invoice, then post")
+        elif verdict == "separate":
+            x["timing"] = later
+            x["only_tax" if not have else "short"] = gap
+            x["status"] = "Partially matched" if have else "In 26AS, not in books"
+            mark(lat, LATE, p)
+            x["note"] = f"You confirmed that the later entries are for the later period only. {inr(gap)} of this credit is not booked."
+            journal("Book", x, gap, "Credit is in 26AS; the later entries do not include it", "Confirm the invoice, then post")
         else:
-            x.update(matched=x["later"], short=T - x["later"])
-            x["note"] = f"Booked in a later period and {inr(x['short'])} less than 26AS."
-            journal("Book", x, x["short"], f"Booked {inr(x['later'])}, 26AS shows {inr(T)}", "Confirm the invoice, then post")
-        return
-    d = x["in_period"] - T
+            x.update(confirm_books=later, confirm_tax=gap, status=TIMING)
+            mark(lat, TIMING, p)
+            shape = {"equal": "A later entry has the same amount", "larger": f"The later entries are {inr(over)} more", "smaller": f"The later entries are {inr(-over)} less"}[ask["shape"]]
+            x["note"] = (f"{inr(gap)} of this 26AS credit is not booked inside the covered period. {inr(later)} is booked later. {shape}. "
+                         "Not matched, and no entry proposed, until you confirm what the later entries cover.")
+        return ask
+    d = -gap
     zero = next((e for e in inn if any(abs(e["amount"] - (e["amount"] - d) * k) <= tol or abs(e["amount"] * k - (e["amount"] - d)) <= tol
                                        for k in (10, 100))), None)
     swap = next((e for e in inn if d % 900 == 0 and e["amount"] != d and _digits(e["amount"]) == _digits(e["amount"] - d)), None)
@@ -629,21 +696,24 @@ def _settle_one(x, T, es, inn, lat, p, tol, total, late, mark, journal, flags) -
         slip = (f" Row {e['row']} shows {inr(e['amount'])} where {inr(e['amount'] - d)} would agree, so "
                 + ("a zero too many or too few is likely." if zero else "the digits look swapped."))
         flags.append({"kind": "Likely keying error", "party": x["party"], "tan": x["tan"], "amount": abs(d), "detail": slip.strip()})
-    x.update(matched=T if d > 0 else x["in_period"], timing=x["later"])
+    x.update(matched=T if d > 0 else have, timing=later, status="Partially matched")
     mark(inn, "Partially matched", p)
     mark(lat, LATE, p)
     if d > 0:
         x["excess"] = d
         x["note"] = f"Books are {inr(d)} more than 26AS." + (slip or " Short reporting by the deductor or a wrong booking.")
         if slip:
-            journal("Reverse", x, d, f"Likely keying error: booked {inr(x['in_period'])}, 26AS shows {inr(T)}", "Check the invoice, then correct")
+            journal("Reverse", x, d, f"Likely keying error: booked {inr(have)}, 26AS shows {inr(T)}", "Check the invoice, then correct")
         else:
             journal("Hold", x, d, "Booked more than the deductor reported", "Check the invoice and ask the deductor")
+    elif waits:
+        x.update(alias_tax=-d, status=ALIAS)
+        x["note"] = f"Books are {inr(-d)} less than 26AS. The rest may be {', '.join(waits)} in the ledger. No entry proposed until you confirm."
     else:
         x["short"] = -d
-        x["note"] = f"Books are {inr(-d)} less than 26AS." + slip + (" A later entry may include it, so check before posting." if lat else "")
-        journal("Book", x, -d, f"Booked {inr(x['in_period'])}, 26AS shows {inr(T)}",
-                "Check later entries first, then post" if lat else "Confirm the invoice, then post")
+        x["note"] = f"Books are {inr(-d)} less than 26AS." + slip
+        journal("Book", x, -d, f"Booked {inr(have)}, 26AS shows {inr(T)}", "Confirm the invoice, then post")
+    return None
 
 
 def _flags(parties, entries, m, flags, tol, upto) -> None:
@@ -681,12 +751,25 @@ def _flags(parties, entries, m, flags, tol, upto) -> None:
             add("Deducted but not deposited", p["tax"] - p["deposited"], "Tax deducted is more than tax deposited.")
 
 
+def expected_tds(rec: dict) -> dict:
+    """Expected TDS = taxable value of each invoice x the rate for its section. This feature never has all of that, so it says so."""
+    gross = [x for x in rec["books"] if x["gross"]]
+    section = any("section" in t["cols"] for t in rec["tables"] if t["role"] == "books")
+    if not gross:
+        why = "The ledger has only the TDS booked. It has no invoice amounts, taxable values or TDS rates."
+    else:
+        why = (f"The ledger has invoice amounts on {len(gross)} of {len(rec['books'])} rows, but " + ("" if section else "no TDS section or rate, and ")
+               + "it does not say whether they include GST.")
+    return {"determined": False, "why": why, "note": "The amounts paid in 26AS come from the deductors themselves, so they cannot serve as an independent test. "
+            "Whether each deductor cut the right TDS has not been checked. That needs an invoice list with taxable value and section or rate."}
+
+
 # ================================================================================================ entry point
 def reconcile(files: list[dict], rules: Optional[dict] = None, setup: Optional[dict] = None, assist: Any = None) -> dict:
     """files: [{name, data (bytes), role ('', 'tds', 'books')}].  setup: {table id: {role, cols}} chosen by the user.
     assist: optional object with layouts(tables) and names(ask, free), see recon/tdsreco_ai.py.
     Returns a JSON-ready dict; status 'needs_columns' when the 26AS or the ledger could not be recognised."""
-    rules = {"tolerance": 100, "covered_to": None, "ignore_parties": [], "same_party": [], **(rules or {})}
+    rules = {"tolerance": 100, "covered_to": None, "ignore_parties": [], "same_party": [], "not_same": [], "timing": {}, "decided": {}, **(rules or {})}
     read = []
     for f in files:
         try:
@@ -710,8 +793,8 @@ def reconcile(files: list[dict], rules: Optional[dict] = None, setup: Optional[d
     if not m["parties"]:
         return {**out, "status": "needs_columns", "missing": ["a 26AS / TDS sheet"]}
     res = settle(rec, m, rules, assist.names(m["ask"], m["free"]) if assist and m["ask"] and m["free"] else None)
-    placed = {e["id"] for e in res["entries"] if e["key"]}
+    known = {r["ledger"] for r in res["reviews"]["parties"] if r["decision"] != "different"}
     unplaced = [{"name": a["name"], "amount": sum(a["amounts"]), "near": [m["parties"][k]["name"] for k in a["near"][:5]]}
-                for a in m["ask"] if not placed & set(a["entries"])]
+                for a in m["ask"] if a["name"] not in known]
     return {**out, "status": "done", "covered_to": m["covered_to"], "covered_by": m["covered_by"], "sources": m["sources"],
-            "unknown_pairs": m["unknown_pairs"], "unplaced": unplaced, **res}
+            "unknown_pairs": m["unknown_pairs"], "unplaced": unplaced, "expected_tds": expected_tds(rec), **res}

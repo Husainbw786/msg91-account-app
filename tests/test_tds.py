@@ -87,14 +87,14 @@ def test_the_nested_statement_and_its_working_copy_are_one_statement():
     assert r["totals"]["tax"] == 435046 and r["totals"]["difference"] == 0 and all(c["ok"] for c in r["checks"])     # not doubled; TCS and defaults left out
     assert [s["copy"] for s in r["sources"]] == [False, True] and r["covered_to"] == "2025-06-30"
     assert L["ALPHA FOODS PRIVATE LIMITED"]["status"] == "Matched (grouped)"
-    b = L["BRIGHT RETAIL VENTURES LIMITED"]                                            # placed by username; the later entry covers more
-    assert (b["status"], b["matched"], b["timing"]) == ("Partially matched", 100000, 150000) and "name differs" in b["basis"]
+    b = L["BRIGHT RETAIL VENTURES LIMITED"]                                            # only a username links it: asked, not merged
+    assert (b["status"], b["matched"], b["alias_tax"]) == (tdsreco.ALIAS, 0, 100000) and [x["ledger"] for x in r["reviews"]["parties"]] == ["Shiny Stores"]
 
 
 def test_settings_change_the_result_not_the_balance():
     files = [f("26AS_Q1.csv", Q1), f("26AS_Q2.csv", Q2), f("Tally export.csv", TALLY)]
     r = tdsreco.reconcile(files, {"tolerance": 100, "covered_to": "2025-06-30", "ignore_parties": ["omega labs"], "same_party": []})
-    assert r["totals"]["left_out"] == 100000 and r["totals"]["timing"] > 0 and r["totals"]["difference"] == 0
+    assert r["totals"]["left_out"] == 100000 and r["totals"]["confirm_books"] == 2540000 and r["totals"]["difference"] == 0
     r = tdsreco.reconcile(files, {"same_party": [["Omega Labs", "PNEG11111D"], ["Omega Labs", "Nobody"]]})
     assert lines(r)["GAMMA & SONS LLP"]["matched"] == 100000 and r["unknown_pairs"] == ["Omega Labs = Nobody"] and r["totals"]["difference"] == 0
 
@@ -109,12 +109,71 @@ def test_one_company_under_two_tans():
     assert got == {"DELP17171P": ("Matched (grouped)", 200000, 0), "MUMP18181P": ("Matched", 300000, 0), "CHEP19191P": ("Partially matched", 85000, 5000)}
 
 
-def test_a_wrong_cutoff_and_timing_assumptions_are_pointed_out():
-    led = f("ledger.csv", csv("Date,Particulars,Debit,Credit", "30-06-2025,Alpha Foods Pvt Ltd,20000,", "30-09-2025,Beta Steel Ltd,9000,", "30-09-2025,Alpha Foods Pvt Ltd,7000,"))
+LATER = f("ledger.csv", csv("Date,Particulars,Debit,Credit", "30-06-2025,Alpha Foods Pvt Ltd,20000,", "30-09-2025,Beta Steel Ltd,9000,", "30-09-2025,Alpha Foods Pvt Ltd,7000,"))
+
+
+def test_later_entries_are_asked_about_never_assumed():
+    files = [f("26AS_Q1.csv", Q1), LATER]
+    r = tdsreco.reconcile(files)
+    b, t = lines(r)["BETA STEEL LTD"], r["totals"]
+    assert (b["status"], b["matched"], b["confirm_tax"], b["confirm_books"], b["book"]) == (tdsreco.TIMING, 0, 540000, 900000, 0)
+    assert [(x["key"], x["shape"], x["decision"]) for x in r["reviews"]["timing"]] == [("DELB54321C", "larger", "")] and t["difference"] == 0
+    assert lines(r)["ALPHA FOODS PRIVATE LIMITED"]["timing"] == 700000                        # its Q1 credit is fully booked: plain timing
+    yes, no = (tdsreco.reconcile(files, {"timing": {"DELB54321C": v}}) for v in ("includes", "separate"))
+    b = lines(yes)["BETA STEEL LTD"]
+    assert (b["status"], b["matched"], b["timing"], b["book"]) == (tdsreco.CONFIRMED, 540000, 360000, 0)
+    b = lines(no)["BETA STEEL LTD"]
+    assert (b["status"], b["only_tax"], b["timing"], b["book"]) == ("In 26AS, not in books", 540000, 900000, 540000)
+    assert all(c["ok"] for x in (r, yes, no) for c in x["checks"])
+
+
+def test_the_same_amount_booked_later_is_also_asked_about():
+    led = f("ledger.csv", csv("Date,Particulars,Debit,Credit", "30-06-2025,Alpha Foods Pvt Ltd,20000,", "30-09-2025,Beta Steel Ltd,5400,", "30-09-2025,Beta Steel Ltd,6000,"))
     r = tdsreco.reconcile([f("26AS_Q1.csv", Q1), led])
-    assert r["covered_to"] == "2025-06-30" and [x["party"] for x in r["flags"] if x["kind"].startswith("Timing assumed")] == ["BETA STEEL LTD"]
-    w = tdsreco.reconcile([f("26AS_Q1.csv", Q1), led], {"covered_to": "2025-09-30"})
-    assert w["totals"]["difference"] == 0 and w["totals"]["excess"] == 1060000                  # balances, but for the wrong reason
+    assert [x["shape"] for x in r["reviews"]["timing"]] == ["equal"] and lines(r)["BETA STEEL LTD"]["matched"] == 0
+    r = tdsreco.reconcile([f("26AS_Q1.csv", Q1), led], {"timing": {"DELB54321C": "includes"}})
+    assert {e["amount"]: e["status"] for e in r["entries"] if e["name"] == "Beta Steel Ltd"} == {540000: tdsreco.CONFIRMED, 600000: tdsreco.LATE}
+
+
+def test_part_booked_in_time_and_the_rest_later():
+    led = f("ledger.csv", csv("Date,Particulars,Debit,Credit", "30-06-2025,Alpha Foods Pvt Ltd,12000,", "30-09-2025,Alpha Foods Pvt Ltd,3000,"))
+    a = lines(tdsreco.reconcile([f("26AS_Q1.csv", Q1), led]))["ALPHA FOODS PRIVATE LIMITED"]
+    assert (a["status"], a["matched"], a["confirm_tax"], a["confirm_books"], a["short"]) == (tdsreco.TIMING, 1200000, 800000, 300000, 0)
+    a = lines(tdsreco.reconcile([f("26AS_Q1.csv", Q1), led], {"timing": {"MUMA12345B": "includes"}}))["ALPHA FOODS PRIVATE LIMITED"]
+    assert (a["matched"], a["short"], a["timing"], a["book"]) == (1500000, 500000, 0, 500000)
+
+
+def test_uncertain_names_are_suggested_never_merged():
+    tax = csv("Name of Deductor,TAN of Deductor,Total Tax Deducted", "ACME WORKS LLP,DELA00001A,1000", "BRIGHTLINE MEDIA PRIVATE LIMITED,DELB00002B,2000", "STONE CAPITAL PRIVATE LIMITED,DELC00003C,3000",
+              "KESTREL INDIA PRIVATE LIMITED,DELK00004D,4000")
+    names = csv("Customer Code,Company Name,TAN", "ST1,Stone Investments Private Limited,DELC00003C", "KE1,Kestrel India Private Limited,DELK00004D")
+    led = csv("Date,Particulars,Customer Code,Debit,Credit", "30-06-2025,Acme Works Pvt Ltd,,1000,", "30-06-2025,Brightlines Media Pvt Ltd,,2000,", "30-06-2025,Stone Investments Pvt Ltd,,3000,",
+              "30-06-2025,Blue Falcon,KE1,4000,")
+    files = [f("26AS.csv", tax), f("customers.csv", names), f("TDS receivable ledger.csv", led)]
+    r = tdsreco.reconcile(files)
+    P = r["reviews"]["parties"]
+    assert [(x["ledger"], x["source"]) for x in P] == [("Acme Works Pvt Ltd", "Name"), ("Brightlines Media Pvt Ltd", "Similar name"), ("Stone Investments Pvt Ltd", "Name list"), ("Blue Falcon", "Username list")]
+    t = r["totals"]
+    assert (t["matched"], t["alias_books"], t["alias_tax"], t["book"], t["hold"], t["difference"]) == (0, 1000000, 1000000, 0, 0, 0)
+    own = {x["ledger"]: (x["party"], x["tan"]) for x in r["lines"] if x["alias_books"]}
+    assert own == {n: (n, "") for n in own if "(" not in n} | {"Blue Falcon (KE1)": ("Blue Falcon", "")}                   # no TAN or name borrowed from the suggestion
+    rules = {"same_party": [["Blue Falcon", "DELK00004D"]], "not_same": [["Acme Works Pvt Ltd", "DELA00001A"]]}
+    r = tdsreco.reconcile(files, rules)
+    L = lines(r)
+    assert L["KESTREL INDIA PRIVATE LIMITED"]["status"] == "Matched" and L["ACME WORKS LLP"]["book"] == 100000 and L["Acme Works Pvt Ltd"]["only_books"] == 100000 and L["Acme Works Pvt Ltd"]["tan"] == ""
+    assert [x["decision"] for x in r["reviews"]["parties"]] == ["different", "", "", "same"] and r["totals"]["difference"] == 0
+
+
+def test_expected_tds_is_never_claimed():
+    r = tdsreco.reconcile([f("26AS_Q1.csv", Q1), LATER])
+    assert r["expected_tds"]["determined"] is False and "only the TDS booked" in r["expected_tds"]["why"]
+    inv = csv("Invoice No,Invoice Date,Customer Name,Invoice Value,TDS Amount", "I1,30-06-2025,Beta Steel Ltd,270000,5400")
+    assert "invoice amounts on 1 of 1 rows" in tdsreco.reconcile([f("26AS_Q1.csv", Q1), f("invoice register.csv", inv)])["expected_tds"]["why"]
+
+
+def test_a_wrong_cutoff_is_pointed_out():
+    w = tdsreco.reconcile([f("26AS_Q1.csv", Q1), LATER], {"covered_to": "2025-09-30"})
+    assert w["totals"]["difference"] == 0 and w["totals"]["excess"] == 1060000                  # adds up, but for the wrong reason
     assert w["flags"][0]["kind"] == "Check the cutoff date" and "0 of 4 lines" in w["flags"][0]["detail"]
 
 
@@ -154,10 +213,11 @@ def test_ai_proposals_are_checked_and_ids_are_masked():
     assert "CHES00001A" not in ai.asked[0][1]
     tax = csv("Name of Deductor,TAN of Deductor,Total Tax Deducted", "ONE BIG HOLDCO LIMITED,MRTO00001A,10000", "SUNRISE POLYMERS LIMITED,MUMS00003C,10000")
     led = csv("Date,Particulars,Debit,Credit", "30-06-2025,PayBrand,10000,", "30-06-2025,Kite Tours,777,")
-    ai = FakeAI({"matches": [{"id": "B1", "deductor": "D0", "confidence": 0.95, "reason": "brand"}, {"id": "B2", "deductor": "D1", "confidence": 0.4, "reason": "guess"},
+    ai = FakeAI({"matches": [{"id": "B1", "deductor": "D0", "confidence": 0.99, "reason": "brand"}, {"id": "B2", "deductor": "D1", "confidence": 0.4, "reason": "guess"},
                              {"id": "B2", "deductor": "D9", "confidence": 1, "reason": "no such id"}]})
     r = tdsreco.reconcile([f("26AS.csv", tax), f("ledger.csv", led)], assist=tdsreco_ai.Assistant(ai))
-    assert lines(r)["ONE BIG HOLDCO LIMITED"]["status"] == "Matched" and [a["used"] for a in r["ai_log"]] == [True, False] and r["totals"]["difference"] == 0
+    assert r["totals"]["matched"] == 0 and [(x["ledger"], x["source"], x["decision"]) for x in r["reviews"]["parties"]] == [("PayBrand", "AI", "")]     # even at 99%
+    assert lines(r)["ONE BIG HOLDCO LIMITED"]["status"] == tdsreco.ALIAS and r["totals"]["difference"] == 0
     assert [u["name"] for u in r["unplaced"]] == ["Kite Tours"]
 
 
@@ -177,8 +237,13 @@ def test_bad_files_say_what_to_do():
 def test_workbook_ties_to_the_result():
     r = json.loads(json.dumps(tdsreco.reconcile([f("26AS_Q1.csv", Q1), f("26AS_Q2.csv", Q2), f("Tally export.csv", TALLY)])))
     wb = load_workbook(io.BytesIO(build_workbook(r)), data_only=True)
-    assert wb.sheetnames == ["Reconciliation", "Party Reco", "Ledger Marked", "Matched", "Partially Matched", "In 26AS not in Books", "In Books not in 26AS",
+    assert wb.sheetnames == ["Final Reconciled Receivable", "Reconciliation", "To Confirm", "Party Reco", "Ledger Marked", "Matched", "Partially Matched", "In 26AS not in Books", "In Books not in 26AS",
                              "Awaiting 26AS", "Adjustments", "Duplicates and Flags", "How It Was Read"]
+    first = wb.worksheets[0]
+    top = {row[0]: row[4] for row in first.iter_rows(max_row=19, values_only=True) if row[0]}
+    assert top["Final reconciled TDS receivable"] == r["totals"]["adjusted"] / 100 == 71600 and top["Expected TDS"] == "Not determined" and top["Accounting review"] == "Needed"
+    body = [row for row in first.iter_rows(min_row=22, values_only=True) if row[0] and row[0] != "Total"]
+    assert round(sum(row[7] for row in body), 2) == 71600 and all(abs(row[7] - sum(row[8:12])) < 0.005 for row in body)      # each line is fully made up of its parts
     st = {row[0]: row[2] for row in wb["Reconciliation"].iter_rows(values_only=True) if row[0]}
     assert st["Balance as per 26AS"] == 45600 and st["Reconciled balance"] == 45600 and st["Difference"] == 0
     assert sum(row[4] for row in wb["Ledger Marked"].iter_rows(min_row=2, values_only=True) if row[1]) == 50900
@@ -218,6 +283,27 @@ def test_api_flow(client, monkeypatch):
     assert client.get(f"/api/checks/{tid}").status_code == 404
 
 
+def test_api_decisions(client):
+    names = f("customers.csv", csv("Customer Code,Company Name,TAN", "SH1,Beta Steel Limited,DELB54321C"))
+    led = f("ledger.csv", csv("Date,Particulars,Customer Code,Debit,Credit", "30-06-2025,Alpha Foods Pvt Ltd,,20000,", "30-09-2025,Shiny Rods,SH1,9000,"))
+    tid = post(client, [f("26AS_Q1.csv", Q1), names, led]).json()["id"]
+    get, decide = (lambda: client.get(f"/api/tds/{tid}").json()), (lambda **b: client.post(f"/api/tds/{tid}/decisions", json=b).status_code)
+    d = get()
+    assert d["summary"]["to_confirm"] == 1 and d["result"]["reviews"]["parties"][0]["ledger"] == "Shiny Rods" and any("Expected TDS" in x[0] for x in d["result"]["review_items"])
+    assert decide(parties=[{"ledger": "Shiny Rods", "key": "DELB54321C", "decision": "same"}]) == 200
+    d = get()                                                              # once merged, its later entry raises the timing question
+    assert d["result"]["reviews"]["parties"][0]["decided"].startswith("dev, ") and [x["decision"] for x in d["result"]["reviews"]["timing"]] == [""]
+    assert decide(timing={"DELB54321C": "includes"}) == 200
+    d = get()
+    assert d["summary"]["to_confirm"] == 0 and d["result"]["totals"]["timing"] == 360000
+    assert client.post(f"/api/tds/{tid}/settings", json={"rules": {"tolerance": 2, "same_party": [["Shiny Rods", "DELB54321C"]]}}).status_code == 200
+    assert get()["summary"]["to_confirm"] == 0                               # other settings keep the decisions
+    assert client.post(f"/api/tds/{tid}/settings", json={"rules": {"covered_to": "2025-05-31", "same_party": [["Shiny Rods", "DELB54321C"]]}}).status_code == 200
+    assert [x["decision"] for x in get()["result"]["reviews"]["timing"]][-1] == ""                                         # a new cutoff asks again
+    assert decide(parties=[{"ledger": "Shiny Rods", "key": "DELB54321C", "decision": ""}]) == 200 and get()["result"]["reviews"]["parties"][0]["decision"] == ""
+    assert decide(timing={"DELB54321C": "maybe"}) == 422
+
+
 def test_api_choosing_columns(client):
     tid = post(client, ODD).json()["id"]
     assert client.get(f"/api/tds/{tid}").json()["status"] == "needs_columns"
@@ -248,5 +334,6 @@ def test_sign_in_is_required(tmp_path, monkeypatch):
     c = TestClient(importlib.import_module("app.main").app)
     assert c.get("/api/tds").status_code == 401 and post(c, [f("a.csv", Q1)]).status_code == 401
     assert c.get("/api/tds/x").status_code == 401 and c.post("/api/tds/x/settings", json={}).status_code == 401
+    assert c.post("/api/tds/x/decisions", json={}).status_code == 401
     r = c.get("/api/tds/x/report.xlsx", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/#/tds/x"

@@ -91,6 +91,7 @@ select.role.changed { border-color: var(--accent); background: #eef3ff; }
 }
 
 /* TDS reconciliation */
+.tile.warn { border-color: #e9cf8f; background: var(--warn-bg); }
 textarea, input[type=date], input[type=number] { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit;
   background: #fff; color: var(--text); }
 textarea { min-height: 64px; resize: vertical; }

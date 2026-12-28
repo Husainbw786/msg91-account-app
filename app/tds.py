@@ -13,13 +13,14 @@ from typing import Optional
 
 from recon import tdsreco
 from recon.tdsreco_ai import assistant
-from recon.tdsreco_excel import build_workbook
+from recon.tdsreco_excel import REVIEW_NOTE, build_workbook, review_items
 from recon.tdsreco_read import UnreadableFile
 
 from .store import get_json, get_store, put_json
 
 COLL = "checks"
 KIND = "tds"
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 _lock = threading.Lock()
 _one_at_a_time = threading.Lock()              # the server has 256 MB: large statements are worked on one by one
 
@@ -86,7 +87,8 @@ def run(tds_id: str) -> None:
         if res["status"] == "done":
             t = res["totals"]
             summary = {"books": t["books"], "tax": t["tax"], "difference": t["difference"], "checks_ok": all(c["ok"] for c in res["checks"]),
-                       "cutoff_ok": not any(f["kind"] == "Check the cutoff date" for f in res["flags"]),
+                       "cutoff_ok": not any(f["kind"] == "Check the cutoff date" for f in res["flags"]), "final": t["adjusted"],
+                       "to_confirm": sum(1 for k in ("parties", "timing") for r in res["reviews"][k] if not r["decision"]),
                        "open": sum(c["parties"] for k, c in res["counts"].items() if not k.startswith("Matched"))}
         update(tds_id, status=res["status"], error=None, has_result=True, summary=summary)
     except UnreadableFile as exc:
@@ -96,15 +98,47 @@ def run(tds_id: str) -> None:
         traceback.print_exc()
 
 
+def decide(doc: dict, parties: list[dict], timing: dict, by: str) -> dict:
+    """The rules with the user's answers added: same party or not, and what later entries cover. '' takes an answer back."""
+    r = {**(doc.get("rules") or {})}
+    key, now = tdsreco.name_key, dt.datetime.now(IST).strftime("%d %b %Y, %H:%M")
+    same, diff = [list(x) for x in r.get("same_party") or []], [list(x) for x in r.get("not_same") or []]
+    times, who = dict(r.get("timing") or {}), dict(r.get("decided") or {})
+
+    def note(k, answer, before):
+        if answer != before:
+            who.pop(k, None)
+            if answer:
+                who[k] = f"{by}, {now}"
+
+    for p in parties:
+        nk, k = key(p["ledger"]), p["key"].strip().upper()
+        before = "same" if any(key(a) == nk and b.strip().upper() == k for a, b in same) else "different" if any(key(a) == nk and b.upper() == k for a, b in diff) else ""
+        same, diff = [x for x in same if key(x[0]) != nk], [x for x in diff if (key(x[0]), x[1].upper()) != (nk, k)]
+        if p["decision"] == "same":
+            same.append([p["ledger"], p["key"]])
+        elif p["decision"] == "different":
+            diff.append([p["ledger"], p["key"]])
+        note(f"party:{nk}", p["decision"], before)
+    for k, answer in timing.items():
+        note(f"timing:{k}", answer, times.get(k, ""))
+        times.pop(k, None)
+        if answer:
+            times[k] = answer
+    return {**r, "same_party": same, "not_same": diff, "timing": times, "decided": who}
+
+
 def view(doc: dict) -> dict:
     """What the page shows. Ledger rows stay on the server; the workbook has them."""
     out = {**public(doc), "rules": doc.get("rules") or {}, "result": None, "roles": tdsreco.ROLES, "fields": tdsreco.FIELD_LABELS}
     res = get_json(f"tds/{doc['id']}/result.json") if doc.get("has_result") else None
     if res:
         keep = ("status", "missing", "tables", "covered_to", "covered_by", "sources", "totals", "counts", "adjustments", "flags", "checks",
-                "ai_log", "unplaced", "unknown_pairs")
+                "reviews", "expected_tds", "unplaced", "unknown_pairs")
         out["result"] = {k: res[k] for k in keep if k in res}
-        cols = ("status", "party", "tan", "ledger", "tax", "in_period", "later", "matched", "timing", "only_books", "excess", "only_tax", "short", "note")
+        cols = ("status", "party", "tan", "ledger", "tax", "in_period", "later", "matched", "timing", "only_books", "excess", "only_tax", "short", "confirm_books", "confirm_tax", "alias_books", "alias_tax", "note")
+        if res["status"] == "done":
+            out["result"].update(review_items=review_items(res), review_note=REVIEW_NOTE)
         out["result"]["lines"] = [{k: x[k] for k in cols} for x in res.get("lines", [])]
     return out
 

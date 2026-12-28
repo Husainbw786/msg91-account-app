@@ -462,9 +462,21 @@ Code: `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_excel.py`. Eve
    is used and the other is a cross-check. Otherwise (e.g. Q1 and Q2) they are added.
 3. **Period covered.** The last quarter holding at least 10% of the busiest quarter's 26AS lines, or the user's date. Later ledger
    entries wait for the next 26AS; they are not errors.
-4. **Who is who.** TAN, then username (from the ledger's brackets and any name list), exact name without Pvt / Ltd, then a name at
-   least 92% alike. What is left is listed for the user (or proposed by the optional AI, then checked).
-5. **Balance each deductor.** The smallest set of entries equal to the credit is matched, in-period entries first. What remains is
-   named: possible duplicate, excess, short, an extra zero, swapped digits, or waiting.
-6. **Prove.** Every ledger rupee and every 26AS rupee is in exactly one bucket, and the ledger balance plus the buckets equals the
-   26AS. If any check fails, the page says "Not balanced".
+4. **Who is who.** Certain: the TAN, or the same company name (Pvt / Private, Ltd / Limited, Engg / Engineering and similar are the
+   same word). Everything else is only a **suggestion**: a username or name list that points to a deductor with a different name, a
+   different legal form, a name at least 88% alike, or a proposal from the optional AI. The two sides stay on separate lines, no
+   entry is proposed, and the suggested TAN is not shown on the ledger line until the user says "same party".
+5. **Balance each deductor.** The smallest set of in-period entries equal to the credit is matched. What remains is named: possible
+   duplicate, excess, short, an extra zero, swapped digits, or waiting for the next 26AS.
+6. **Later entries are asked about, not assumed.** If a credit is not fully booked inside the covered period and there are later
+   entries, even one of the same amount, it is a "Potential timing difference (to confirm)". The user answers "includes the earlier
+   credit" (it is matched, the rest waits) or "later period only" (the credit is proposed for booking, the later entries wait).
+7. **Decisions** are saved with the user and the time in the run's `rules` (`same_party`, `not_same`, `timing`, `decided`), can be
+   taken back, and are applied by reconciling again. Changing the cutoff date clears the timing answers.
+8. **Arithmetic validation.** Every ledger rupee and every 26AS rupee is in exactly one bucket, and the ledger balance plus the
+   buckets equals the 26AS. This proves the sums and nothing else, so the page and the workbook show it apart from the
+   **accounting review**: open confirmations, proposed entries, credits that are not final, and the cutoff.
+9. **Expected TDS** (invoice value x rate) is never worked out. The page and workbook say that it was not determined, and why.
+
+The workbook starts with "Final Reconciled Receivable": the ledger balance, proposed entries and final receivable, split into
+supported by 26AS, waiting, to be confirmed and on hold, for every party. It is marked provisional while anything is unconfirmed.

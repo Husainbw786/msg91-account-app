@@ -15,9 +15,10 @@ A web app for Walkover's accounts team. It answers three questions (the left sid
 - **Payment check.** Walkover's ledger only: each invoice against the payment received for it, at 2% or 10% TDS
   or in full, with Remaining filled in.
 - **TDS Reconciliation.** Does the TDS receivable ledger agree with Form 26AS? Upload one or more 26AS / TDS sheets and
-  the ledger (Excel, CSV or Google Sheets links). Every rupee is matched or put in a named bucket (waiting for the next
-  26AS, in 26AS but not booked, booked but not reported, booked in excess or short), with proposed entries, likely keying
-  errors, duplicates and credits that are not final. The Excel download has the balance statement with live formulas.
+  the ledger (Excel, CSV or Google Sheets links). Every rupee is matched or put in a named bucket, with proposed entries,
+  likely keying errors, duplicates and credits that are not final. Uncertain party names and later entries are never matched
+  by themselves: the user confirms them on the page. Arithmetic checks are shown apart from the accounting review. The Excel
+  download starts with the Final Reconciled Receivable and has live formulas.
 
 **How it works, in one line.** The file is read by rules first (AI only when the reading is in doubt). Every amount
 is copied from the cells by code; AI never types a number. The reconciliation itself is pure maths.
@@ -192,5 +193,5 @@ rules, a simulated AI and auto reading, swapped uploads and ledgers of different
 
 ## Next
 
-See [docs/IDEAS.md](docs/IDEAS.md): parked features (TDS caught up on a later invoice, opening advance against
+Bugs found in the two older features and not fixed: [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md). See [docs/IDEAS.md](docs/IDEAS.md): parked features (TDS caught up on a later invoice, opening advance against
 short payments, not keeping customer data) and bugs to fix (F1: a short Walkover export lists no invoices).
