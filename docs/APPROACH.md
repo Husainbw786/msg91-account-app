@@ -77,9 +77,30 @@ PDFs must be exported from accounting software (Tally, SAP, a portal). Scans are
 
 ## 3. Two-party reconciliation
 
-### 3.1 Step 1: Extraction (AI reads structure; code copies data)
+### 3.1 Step 1: Extraction (rules first; AI reads structure only when needed; code copies data)
 
-`recon/extract.py`, `recon/ai.py`, `recon/pipeline.py`
+`recon/autoread.py`, `recon/extract.py`, `recon/ai.py`, `recon/pipeline.py`
+
+**Which reader (`EXTRACTION=auto`, the default).** For each file:
+1. a layout AI once read and the file's own numbers proved is matched by its exact header row and reused: no AI;
+2. otherwise the rules read the file (reusing a saved rules layout). Proven by the file's own totals and balances,
+   with no doubt below: done, no AI;
+3. a doubt about the reading (not proven, no table found, an opening balance row among the entries, 30%+ of
+   Walkover's invoices without a number, dates that could be day- or month-first with nothing in the file to
+   settle it) → AI reads the whole file (steps A and B below; the page-image reader for a PDF). The AI's reading
+   is kept only if it scores better (proof level first, then fewer doubts); a proven AI layout is saved;
+   a doubt only about the labels (20%+ of rows no rule could label) → AI labels the rows (step B) and the rules'
+   reading stays;
+4. if AI does no better, the rules' reading is kept and the layout is remembered, so AI is not asked again for it.
+   If AI is unavailable or fails, the rules' reading is kept with a note.
+
+Step 1 of the web app shows for each ledger "Read by rules", "Read with AI", "Read by rules, rows labelled by AI"
+or "Read with a saved AI layout", and why AI was asked. Columns set by the user are always followed without AI.
+`EXTRACTION=ai` sends every file to AI (steps A and B); `EXTRACTION=rules` never sends anything to AI.
+On the three real ledger pairs, auto read every file with rules in about a second each and made no AI call; AI on
+every file took 10 to 15 seconds per file and gave the same result.
+
+The AI steps:
 
 **Step A: structure (one AI request per file).** The AI sees each sheet's top and bottom rows and returns a
 fixed extraction format: which sheet is the ledger, its table(s) (header row, first and last data row), which
@@ -257,34 +278,39 @@ problem, never to a silent reconciliation error.
 - **Per financial year**: deductions by the counterparty vs Walkover's TDS entries (26AS). A deduction is moved
   to the year of its provision month only when that makes the years agree better.
 
-### 3.7 What the user sees
+### 3.7 What the user sees: the simple reconciliation (`recon/simple.py`)
 
-- **Unexplained difference = 0**: one green **"Reconciled"** box with the Excel download. If any entry is still
-  not accounted by one side, it is listed inside the box under **"Open reconciling items"**; it is never hidden.
-  The other explained lines (opening balance difference with both openings, TDS, part-postings) are listed under
-  **"Other differences"**.
-- **Check before relying on this result** (`recon/health.py`): a bridge always closes, so a zero alone does not
-  prove the reading. A red box warns when Walkover's invoices were read without numbers, when the same invoices
-  are open on both sides (close dates, amounts a few percent apart), or when an opening balance sits among the
-  entries. The command line prints the same warnings.
-- **Otherwise**: closing balances, the bridge, TDS by year, and tabs for matched, unmatched and chains.
+The page and the main Excel download are in the accounts team's own format, three parts:
+
+1. **Balances**: both books on the **same date**, the earlier of the two ledgers' last dates (a customer's
+   statement usually ends before Walkover's ledger). Entries after that date are listed as left out. Then the
+   balance as per Walkover, as per the customer, and the difference.
+2. **Why the two balances differ**: the bridge in a few plain reasons, each with what to do, adding up to the
+   difference (unexplained must be 0). The TDS lines are one reason, split in two: TDS the customer cut that
+   Walkover booked after that date (its 26AS entries come in lump sums after the quarter), and TDS not yet in
+   Walkover's books (not in 26AS yet).
+3. **Still to be received**: invoice by invoice, only those with something left: invoice amount, TDS %, TDS cut,
+   amount after TDS, received on, received, remaining, status. The TDS cut is what the customer actually deducted
+   (booked net, or booked gross with its own TDS journal against the invoice); receipts are applied as in the
+   payment check (exact receipts first). Every invoice is listed too, the paid ones included.
+
+Numbers are shown plainly (a minus sign, not red): TDS on an invoice is how it was settled, not a mismatch. The
+green "Reconciled" box appears only when the reasons explain every rupee and the ledgers belong together.
+
+The engine's full breakdown (every pair and tier, every bridge line with where to find its entries, TDS by year)
+stays on the page, folded under "Detailed breakdown", and as the detailed workbook.
 
 **Where to find every difference** (`recon/details.py`): every bridge line carries the entries behind it, each
-described so it can be found without searching: the **uploaded file's own name**, its **tab** and the **row**
-number (for a PDF, the line of the statement), then the date, the voucher / invoice number (on the counterparty's
-side also their own voucher number), the amount and a short narration. For example:
-`Walkover ledger (1).xlsx › tab "Ledger" › rows 126-127 · 04-Dec-23 · CR-231204-1`. Matched pairs show both
-files, joined by ↔. On screen the open items list their entries under each line, and every line of the full
-bridge opens to show its entries.
+described so it can be found without searching: the uploaded file's own name, its tab and the row number (for a
+PDF, the line of the statement), then the date, the voucher / invoice number, the amount and a short narration.
 
-### 3.8 The Excel report (`recon/report.py`)
+### 3.8 The Excel downloads (`recon/simple.py`, `recon/report.py`)
 
-Rebuilt from the saved extractions on every download (never stored, always consistent with the current logic):
-summary bridge with live formulas and a "Where to find it" column, a **Bridge details** sheet listing every entry
-behind every bridge line, TDS by year, matches (with tier and explanation), unmatched entries, parse
-report, and both ledgers' normalised entries.
-
----
+- **Reconciliation** (the main download, two sheets): "Reconciliation" with the three parts above, and "All
+  invoices". Rebuilt from the saved extractions on every download.
+- **Detailed workbook, for checking** (`report-detailed.xlsx`): summary bridge with live formulas and "Where to
+  find it", Bridge details, TDS by year, matches with tier and explanation, unmatched entries, parse report, and
+  both ledgers' normalised entries.
 
 ## 4. Payment check (single ledger)
 

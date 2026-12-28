@@ -1,6 +1,7 @@
 """Every business scenario in every file format, through the real pipeline (see format_matrix.py for the checks).
 
-  - 8 scenarios x 13 customer formats x 2 readers (rule-based, and an oracle AI that maps columns correctly)
+  - every scenario x every customer format x 3 readers: rules only, an oracle AI that maps columns correctly on
+    every file, and auto (rules first, the oracle AI only for files whose reading is in doubt)
   - imperfect AI answers (drops / misplaces the invoice number, swaps Debit and Credit, header off by one, no
     balance, narration as number, wrong sheet): the result must still be right
   - the payment check on invoice registers with different header wordings and on ledgers in 8 formats
@@ -21,13 +22,14 @@ from scenario_truth import SCENARIOS
 warnings.filterwarnings("ignore")
 
 CASES = [(mode, make, c_fmt, W_FORMATS[(si + ci) % len(W_FORMATS)])
-         for mode in ("rules", "ai")
+         for mode in ("rules", "ai", "auto")
          for si, make in enumerate(SCENARIOS)
          for ci, c_fmt in enumerate(C_FORMATS)]
 
 
 # Known limit: a US-style (MM/DD) export whose every day is 12 or less reads equally well both ways; only the
-# AI's answer (it is told the date style) can settle it, so the rule-based reader alone cannot.
+# AI's answer (it is told the date style) can settle it, so the rule-based reader alone cannot. (In auto mode the
+# ambiguity is a reason to ask AI, so it is settled there.)
 _AMBIGUOUS = {("rules", "s_partial_period", "us_newest_csv")}
 CASES = [pytest.param(*c, marks=pytest.mark.xfail(reason="all days <= 12 in an MM/DD file: ambiguous without AI",
                                                   strict=True))

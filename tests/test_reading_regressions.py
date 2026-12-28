@@ -245,3 +245,28 @@ def test_payment_check_pairs_exact_receipts_first(tmp_path):
     assert chk.mapped_by == "ledger"
     assert [by[k].status for k in ("250404-113", "250502-125", "260107-211")] == ["matched"] * 3
     assert by["Opening balance"].status == "excess" and by["Opening balance"].remaining == -38000
+
+
+def test_tally_prime_dr_cr_prefixes_on_opening_and_closing_rows(tmp_path):
+    """Tally Prime prints 'Dr Opening Balance' / 'Cr Closing Balance' where older Tally printed 'To' / 'By'. The
+    opening was read as an ordinary entry (opening 0.00 and a warning) until the prefix was recognised."""
+    rows = [("01-04-2025", "Dr Opening Balance", "", "", 0, 125000.00),
+            ("21-04-2025", "Cr Bank Account", "Payment", "1001", 125000.00, 0),
+            ("19-05-2025", "Dr (as per details)", "Purchase", "PB/25-26/07", 0, 2500.00)]
+    dr = sum(r[4] for r in rows)
+    cr = sum(r[5] for r in rows)
+    closing = cr - dr
+    path = tmp_path / "c.csv"
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Date", "Particulars", "Vch Type", "Vch No.", "Debit", "Credit"])
+        for r in rows:
+            w.writerow([r[0], r[1], r[2], r[3], f"{r[4]:.2f}" if r[4] else "", f"{r[5]:.2f}" if r[5] else ""])
+        w.writerow(["", "", "", "", f"{dr:.2f}", f"{cr:.2f}"])
+        w.writerow(["", "Dr Closing Balance", "", "", f"{closing:.2f}", ""])
+        w.writerow(["", "", "", "", f"{dr + closing:.2f}", f"{cr:.2f}"])
+    led = parse_file(str(path), "C")
+    assert led.opening == -12500000                     # a credit: the customer owes Walkover
+    assert led.confidence == "green"
+    assert not [e for e in led.entries if e.kind == "opening"]
+    assert led.first_date.isoformat() == "2025-04-21"

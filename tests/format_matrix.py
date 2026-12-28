@@ -85,12 +85,17 @@ def _extract(path, side, customer, mode, fmt):
     if mode == "rules":
         os.environ["EXTRACTION"] = "rules"
         return extract(path, side, customer)
-    os.environ["EXTRACTION"] = "ai"
+    os.environ["EXTRACTION"] = mode                      # "ai": AI reads every file; "auto": only when in doubt
     labels = FORMATS[fmt][1]
     party = ("Walkover Web Solutions Pvt Ltd" if side == "C" else customer) if fmt == "gl_dump_xlsx" else ""
     ai = OracleAI(labels, fmt == "us_newest_csv", party)
     ai.path = str(path)
-    return extract(path, side, customer, None, ai, AIStats())
+    led = extract(path, side, customer, None, ai, AIStats())
+    AI_CALLS.append((side, fmt, ai.calls, (led.meta or {}).get("extraction"), (led.meta or {}).get("extraction_why")))
+    return led
+
+
+AI_CALLS: list = []          # (side, format, AI calls, how it was read, why AI was asked) per file read
 
 
 def _find(entries, b, side):
@@ -186,6 +191,12 @@ def run_one(s: Scenario, w_fmt: str, c_fmt: str, mode: str, folder: Path, swap_u
     w = health_warnings(res)
     if w:
         out.fail("warnings", w[0][:140])
+    if not swap_upload:              # the simple summary (page and Excel) must explain the whole difference too
+        from recon.simple import summary
+        sm = summary(W, C, s.customer)
+        if sm["unexplained"] or abs(sum(r["amount"] for r in sm["reasons"]) - sm["balances"]["difference"]) > 0.01:
+            out.fail("simple", f"reasons {sum(r['amount'] for r in sm['reasons']):,.2f} vs difference "
+                               f"{sm['balances']['difference']:,.2f}, unexplained {sm['unexplained']}")
     out.info["tiers"] = sorted({m.tier.split()[0] for m in res.matches})
     return out
 

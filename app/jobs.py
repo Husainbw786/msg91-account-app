@@ -1,4 +1,5 @@
-"""Background work for a run: extraction (AI unless EXTRACTION=rules), then the maths-only reconciliation.
+"""Background work for a run: extraction (rules first, AI when needed; see recon/autoread.py), then the
+maths-only reconciliation.
 
 Runs in a worker thread (FastAPI background task).
 """
@@ -42,7 +43,7 @@ def parse_run(run_id: str, sides: tuple[str, ...] = ("W", "C")) -> None:
         run = runs.get(run_id)
         preview = runs.get_part(run_id, "preview") or {}
         stats = AIStats()
-        ai = default_backend(stats) if extraction_mode() == "ai" else None
+        ai = default_backend(stats) if extraction_mode() != "rules" else None
         with _profile_lock:
             store = _load_profiles()
             for side in sides:
@@ -52,6 +53,7 @@ def parse_run(run_id: str, sides: tuple[str, ...] = ("W", "C")) -> None:
                               run.get(f"{key}_overrides"))
                 preview[side] = ledger_preview(led, sheet_names(path))
                 preview[side]["extraction"] = (led.meta or {}).get("extraction", "ai")
+                preview[side]["extraction_why"] = (led.meta or {}).get("extraction_why", "")
                 runs.put_part(run_id, f"{key}_ledger", ledger_to_dict(led))
                 run[f"{key}_sheet"] = led.sheet
             _save_profiles(store)
@@ -94,6 +96,8 @@ def reconcile_run(run_id: str) -> None:
         result = result_json(out.res, out.bridge, out.tds, run["counterparty"], w_file, c_file)
         if found:
             result["swapped"] = {"walkover_file": w_file, "counterparty_file": c_file, **found}
+        from recon.simple import summary
+        result["simple"] = summary(out.W, out.C, run["counterparty"], w_file, c_file)
         runs.put_part(run_id, "result", result)
         runs.update(run_id, status="done", error=None, has_result=True, has_report=True,
                     residual=result["bridge"]["residual"], c_closing=result["bridge"]["c_closing"],
@@ -135,15 +139,21 @@ def _exchange_uploads(run_id: str) -> None:
     runs.update(run_id, **fields)
 
 
-def build_report(run: dict) -> bytes:
-    """The Excel report, rebuilt from the saved extractions. reconcile() depends only on the two ledgers, so this
-    gives the same report every time; nothing is stored."""
+def build_report(run: dict, detailed: bool = False) -> bytes:
+    """The Excel report, rebuilt from the saved extractions (so the same every time; nothing is stored).
+    Default: the simple two-sheet reconciliation a person reads (recon/simple.py). detailed: the full engine
+    workbook (tiers, bridge details, every entry), for checking how a figure was reached."""
     wd, cd = runs.get_part(run["id"], "w_ledger"), runs.get_part(run["id"], "c_ledger")
     if not wd or not cd:
         raise FileNotFoundError("the extracted ledgers are no longer stored")
     out = reconcile_ledgers(ledger_from_dict(wd), ledger_from_dict(cd), run["counterparty"])
-    path = runs.scratch_path(run["id"], "report.xlsx")
     w_file, c_file = _files(run, out)
-    write_report(out.res, out.bridge, str(path), "Walkover", run["counterparty"], out.tds,
-                 w_file=w_file, c_file=c_file)
+    if detailed:
+        path = runs.scratch_path(run["id"], "report_detailed.xlsx")
+        write_report(out.res, out.bridge, str(path), "Walkover", run["counterparty"], out.tds,
+                     w_file=w_file, c_file=c_file)
+    else:
+        from recon.simple import summary, write_excel
+        path = runs.scratch_path(run["id"], "report.xlsx")
+        write_excel(summary(out.W, out.C, run["counterparty"], w_file, c_file), str(path))
     return path.read_bytes()

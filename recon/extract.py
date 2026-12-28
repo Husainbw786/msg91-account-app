@@ -155,8 +155,8 @@ def _date_order_from_ai(sheet: Sheet, t: Table, roles: dict, said: str) -> None:
         if not info or not hint:
             continue
         order, basis = info
-        if basis == "default" and hint != order:
-            apply_date_order(sheet, c, hint, "ai")
+        if basis == "default":
+            apply_date_order(sheet, c, hint, "ai")      # settled by the AI now, even when it agrees with the default
             t.notes.append(f"Dates in column {_col_letter(c)} could be read either way; the AI says this file writes "
                            f"them {_ORDER_WORDS[hint]}, so they were read that way.")
         elif basis in ("proof", "sequence") and hint == order:
@@ -411,6 +411,7 @@ def extract_ledger(path: str, side: str, ai, stats: AIStats, store=None, sheet_n
     p = split_sheet(path)[0]
     sheets = load(p)
     led: Optional[Ledger] = None
+    used_spec: Optional[dict] = None             # the AI's layout answer, when the ledger was read with it
     if role_overrides and sheet_name:
         # the user corrected columns in step 1: re-read deterministically with their mapping
         from .parser import parse_file
@@ -433,6 +434,8 @@ def extract_ledger(path: str, side: str, ai, stats: AIStats, store=None, sheet_n
                 led = _parse_sheet(target, side, p, None, None, tables)
                 if spec.get("party_account"):
                     led = _check_party_filter(led, target, side, p, spec, stats)
+                if led is not None:
+                    used_spec = {**spec, "ledger_sheet": target.name}
         if led is None:
             # AI gave no usable answer (no reply, the wrong sheet, no table): the rule-based reader is the second
             # chance, and its reading is proven against the file's own numbers like any other
@@ -460,4 +463,6 @@ def extract_ledger(path: str, side: str, ai, stats: AIStats, store=None, sheet_n
         for t in led.tables:
             t.meta.setdefault("fingerprint", fingerprint(t))
     led.meta = {"invoice_side": info["invoice_side"]}
+    if used_spec:
+        led.meta["ai_spec"] = used_spec          # kept so a proven AI layout can be reused without AI next time
     return led

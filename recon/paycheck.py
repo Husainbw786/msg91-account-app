@@ -431,19 +431,12 @@ class _Ledgerish:
     confidence: str
 
 
-def read_ledger(path: str, sheet_name: Optional[str] = None) -> Optional[_Ledgerish]:
-    """Read a ledger file and turn it into invoice rows with the receipts applied. None if it is not a ledger."""
-    from .classify import CN, INVOICE, PAYMENT, REFUND, TDS, classify
-    from .parser import parse_file
-    try:
-        led = parse_file(path, "W", sheet_name)
-    except Exception:
-        return None
-    classify(led.entries, led.party_account or "")
+def ledger_rows(led) -> tuple[list[Row], list[str]]:
+    """Invoice rows of a classified Walkover ledger, with each receipt applied to the invoice(s) it pays. Used by the
+    payment check (read_ledger) and by the reconciliation's simple summary (recon/simple.py)."""
+    from .classify import CN, INVOICE, PAYMENT, REFUND, TDS
     invoices = [e for e in led.entries if e.kind == INVOICE and e.dr > e.cr]
     receipts = [e for e in led.entries if e.kind in (PAYMENT, REFUND) and e.cr > e.dr]
-    if not invoices or not receipts:
-        return None
     notes = [f"Read as a ledger: invoices and receipts are separate rows ({len(invoices)} invoice lines, "
              f"{len(receipts)} receipts). Each receipt is applied to the invoice(s) it pays."]
 
@@ -569,6 +562,23 @@ def read_ledger(path: str, sheet_name: Optional[str] = None) -> Optional[_Ledger
     if refunds:
         notes.append("Paid back to the customer: " + ", ".join(f"{e.ref or e.narration[:20]} "
                                                                f"{(e.dr - e.cr) / 100:,.2f}" for e in refunds) + ".")
+    return rows, notes
+
+
+def read_ledger(path: str, sheet_name: Optional[str] = None) -> Optional[_Ledgerish]:
+    """Read a ledger file and turn it into invoice rows with the receipts applied. None if it is not a ledger."""
+    from .classify import CN, INVOICE, PAYMENT, REFUND, TDS, classify
+    from .parser import parse_file
+    try:
+        led = parse_file(path, "W", sheet_name)
+    except Exception:
+        return None
+    classify(led.entries, led.party_account or "")
+    invoices = [e for e in led.entries if e.kind == INVOICE and e.dr > e.cr]
+    receipts = [e for e in led.entries if e.kind in (PAYMENT, REFUND) and e.cr > e.dr]
+    if not invoices or not receipts:
+        return None
+    rows, notes = ledger_rows(led)
     t0 = led.tables[0] if led.tables else None
     return _Ledgerish(True, rows, notes, (t0.header_row + 1) if t0 else None, led.sheet, led.confidence)
 
