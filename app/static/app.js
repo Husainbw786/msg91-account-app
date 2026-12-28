@@ -756,6 +756,7 @@ function tdsBadge(d) {
   if (d.status === "working") return '<span class="badge grey">Reconciling</span>';
   if (d.status === "failed") return '<span class="badge red">Failed</span>';
   if (d.status === "needs_columns") return '<span class="badge amber">Choose columns</span>';
+  if (d.summary && d.summary.checks_ok && d.summary.cutoff_ok === false) return '<span class="badge amber">Check the cutoff</span>';
   return d.summary && d.summary.checks_ok && d.summary.difference === 0 ? '<span class="badge green">Balanced</span>' : '<span class="badge red">Check failed</span>';
 }
 
@@ -876,6 +877,7 @@ async function renderTds(id) {
 
 function tdsResult(d) {
   const R = d.result, t = R.totals, failed = R.checks.filter(c => !c.ok), ok = !failed.length && t.difference === 0;
+  const cutoff = R.flags.find(f => f.kind === "Check the cutoff date"), confirm = R.flags.filter(f => /please confirm/.test(f.kind)).length + R.ai_log.filter(a => a.used).length;
   const line = (label, v, cls = "") => `<tr class="${cls}"><td class="wrap">${label}</td><td class="num">${rupees(v)}</td></tr>`;
   const n = k => R.lines.filter(x => x[k]).length;
   const groups = TDS_GROUPS.map(([label, test]) => [label, R.lines.filter(x => test(x.status))]).filter(g => g[1].length);
@@ -885,8 +887,9 @@ function tdsResult(d) {
     <table><thead><tr><th>Name in ledger</th><th class="num">Booked</th><th>Similar name or same amount in 26AS</th></tr></thead><tbody>
     ${R.unplaced.map(u => `<tr><td class="wrap">${esc(u.name)}</td><td class="num">${rupees(u.amount)}</td><td class="wrap small muted">${u.near.map(esc).join(", ") || "None"}</td></tr>`).join("")}</tbody></table></div>` : "";
   return `
-  <div class="tile ${ok ? "ok" : "bad"}" style="padding:18px 20px;margin-bottom:16px"><div style="font-size:20px;font-weight:700">${ok ? "✓ Balanced" : "Not balanced"}</div>
-    <div style="margin-top:4px">${ok ? `Every rupee in the ledger and the 26AS is explained, and all ${R.checks.length} checks pass. Unexplained difference: ${rupees(0)}`
+  <div class="tile ${ok && !cutoff ? "ok" : "bad"}" style="padding:18px 20px;margin-bottom:16px"><div style="font-size:20px;font-weight:700">${ok ? (cutoff ? "Adds up, but check the cutoff date" : "✓ Balanced") : "Not balanced"}</div>
+    <div style="margin-top:4px">${ok ? (cutoff ? esc(cutoff.detail) : `Every rupee is accounted for, and all ${R.checks.length} checks pass. Unexplained difference: ${rupees(0)}.
+      This proves the arithmetic, not the dates or names${confirm ? `: <strong>${confirm} item${confirm === 1 ? "" : "s"} to confirm</strong> below` : ""}.`)
       : `${failed.length} of ${R.checks.length} checks failed. Do not rely on this result until you have looked at them below.`}</div></div>
   ${R.unknown_pairs.length ? `<div class="error">Not found in 26AS, so not used: ${R.unknown_pairs.map(esc).join("; ")}</div>` : ""}
   <div class="row" style="margin-bottom:16px"><a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">Download Excel</a>

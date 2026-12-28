@@ -99,6 +99,33 @@ def test_settings_change_the_result_not_the_balance():
     assert lines(r)["GAMMA & SONS LLP"]["matched"] == 100000 and r["unknown_pairs"] == ["Omega Labs = Nobody"] and r["totals"]["difference"] == 0
 
 
+def test_one_company_under_two_tans():
+    """Branches deduct under their own TAN; the ledger has one name. A zero difference hid this mistake once."""
+    tax = csv("Name of Deductor,TAN of Deductor,Transaction Date,Tax Deducted", "PEARL EXPORTS PRIVATE LIMITED,DELP17171P,19-05-2025,2000", "PEARL EXPORTS PRIVATE LIMITED,MUMP18181P,23-06-2025,3000",
+              "PEARL EXPORTS PRIVATE LIMITED,CHEP19191P,23-06-2025,900")
+    led = csv("Date,Particulars,Debit,Credit", "31-05-2025,Pearl Exports Pvt Ltd,3000,", "30-06-2025,Pearl Exports Pvt Ltd,1500,", "30-06-2025,Pearl Exports Pvt Ltd,500,", "30-06-2025,Pearl Exports Pvt Ltd,850,")
+    r = tdsreco.reconcile([f("26AS.csv", tax), f("ledger.csv", led)])
+    got = {x["tan"]: (x["status"], x["matched"], x["short"]) for x in r["lines"]}
+    assert got == {"DELP17171P": ("Matched (grouped)", 200000, 0), "MUMP18181P": ("Matched", 300000, 0), "CHEP19191P": ("Partially matched", 85000, 5000)}
+
+
+def test_a_wrong_cutoff_and_timing_assumptions_are_pointed_out():
+    led = f("ledger.csv", csv("Date,Particulars,Debit,Credit", "30-06-2025,Alpha Foods Pvt Ltd,20000,", "30-09-2025,Beta Steel Ltd,9000,", "30-09-2025,Alpha Foods Pvt Ltd,7000,"))
+    r = tdsreco.reconcile([f("26AS_Q1.csv", Q1), led])
+    assert r["covered_to"] == "2025-06-30" and [x["party"] for x in r["flags"] if x["kind"].startswith("Timing assumed")] == ["BETA STEEL LTD"]
+    w = tdsreco.reconcile([f("26AS_Q1.csv", Q1), led], {"covered_to": "2025-09-30"})
+    assert w["totals"]["difference"] == 0 and w["totals"]["excess"] == 1060000                  # balances, but for the wrong reason
+    assert w["flags"][0]["kind"] == "Check the cutoff date" and "0 of 4 lines" in w["flags"][0]["detail"]
+
+
+def test_a_printed_total_that_includes_the_opening_balance():
+    led = csv("TDS Receivable ledger", "Date,Particulars,Debit,Credit", "01-04-2025,Opening Balance,40000,", "30-06-2025,Beta Steel Ltd,5400,", "Total,,45400,0", "Closing Balance,,,45400")
+    r = tdsreco.reconcile([f("26AS_Q1.csv", Q1), f("ledger.csv", led)])
+    assert all(c["ok"] for c in r["checks"]) and r["totals"]["books"] == 4540000
+    led = led.replace(b"Total,,45400", b"Total,,45900")                                   # a real mismatch still fails
+    assert [c["check"] for c in tdsreco.reconcile([f("26AS_Q1.csv", Q1), f("ledger.csv", led)])["checks"] if not c["ok"]] == ["Rows read add up to the total printed in the sheet"]
+
+
 ODD = [f("dept.csv", csv("Who paid us,Reg. ref,How much,Withheld", "Solaris Power Private Limited,CHES00001A,500000,10000", "Mango Retail Private Limited,CHEM00002B,300000,6000", "Total,,800000,16000")),
        f("own.csv", csv("When,From whom,Kept back", "30/06/2025,Solaris Power,10000", "30/06/2025,Mango Retail,6500"))]
 ODD_SETUP = {"T1": {"role": "tax_statement", "cols": {"party": 1, "tan": 2, "tax": 4}}, "T2": {"role": "books", "cols": {"date": 1, "party": 2, "amount": 3}}}

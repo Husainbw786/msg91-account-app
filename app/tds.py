@@ -86,6 +86,7 @@ def run(tds_id: str) -> None:
         if res["status"] == "done":
             t = res["totals"]
             summary = {"books": t["books"], "tax": t["tax"], "difference": t["difference"], "checks_ok": all(c["ok"] for c in res["checks"]),
+                       "cutoff_ok": not any(f["kind"] == "Check the cutoff date" for f in res["flags"]),
                        "open": sum(c["parties"] for k, c in res["counts"].items() if not k.startswith("Matched"))}
         update(tds_id, status=res["status"], error=None, has_result=True, summary=summary)
     except UnreadableFile as exc:

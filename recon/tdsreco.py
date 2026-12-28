@@ -173,8 +173,10 @@ def build_records(tables: list[dict], ai: Optional[dict] = None) -> dict:
             nums = dict(reversed(printed["nums"]))
             if main in nums:
                 minus = nums.get(cols.get("credit"), 0) if role == "books" and "credit" in cols else 0
-                out["controls"].append({"check": "Rows read add up to the total printed in the sheet", "where": where,
-                                        "a": total, "b": nums[main] - minus})
+                a, b = total, nums[main] - minus
+                if abs(a - b) > 100 and role == "books":
+                    a += info["opening"]                       # Tally prints totals that include the opening balance
+                out["controls"].append({"check": "Rows read add up to the total printed in the sheet", "where": where, "a": a, "b": b})
         if closing and closing["nums"]:
             a = info["opening"] + total
             out["controls"].append({"check": "Opening balance + rows = closing balance printed in the sheet", "where": where,
@@ -324,9 +326,14 @@ def match_parties(rec: dict, rules: dict) -> dict:
     for p in parties.values():
         for t in p["txns"]:
             per_q[_quarter_end(t["date"])] = per_q.get(_quarter_end(t["date"]), 0) + 1
-    covered, by = rules.get("covered_to"), "your setting"
-    if not covered and per_q:
-        covered, by = max(q for q, n in per_q.items() if n >= 0.1 * max(per_q.values())), "the dates of the 26AS lines"
+    covered, by, cutoff_note = rules.get("covered_to"), "your setting", ""
+    seen_to = max((q for q, n in per_q.items() if n >= 0.1 * max(per_q.values())), default=None)
+    if not covered:
+        covered, by = seen_to, "the dates of the 26AS lines"
+    elif seen_to and _quarter_end(covered) != seen_to:
+        after, every = sum(n for q, n in per_q.items() if q > seen_to), sum(per_q.values())
+        cutoff_note = (f"The cutoff was set to {covered}, but the 26AS lines point to {seen_to}: {after} of {every} lines are after it. "
+                       "A wrong cutoff still balances, but puts entries under the wrong reason.")
     if not covered:
         label = " ".join(f"{s['file']} {s['sheet']}" for s in order)
         q = re.search(r"(?<![A-Za-z0-9])Q([1-4])(?![0-9])", label, re.I)
@@ -389,13 +396,15 @@ def match_parties(rec: dict, rules: dict) -> dict:
         elif nk in by_name:
             found(by_name[nk], "Name", 98)
         elif len(uk) > 1:
-            found(min(uk, key=lambda k: abs(parties[k]["tax"] - b["tax"])), "Username (more than one deductor, nearest amount)", 80)
+            found(uk[0], "Username (more than one deductor)", 80)
+            e["options"] = uk
         else:
             if nk not in near:
                 near[nk] = alike(nk)
             best = near[nk]
             if best and best[0][0] >= 0.92 and (len(best) == 1 or best[0][0] - best[1][0] > 0.05):
                 found(best[0][1], f"Similar name ({round(best[0][0] * 100)}%)", round(best[0][0] * 100))
+    _share_between_tans(entries, parties, late=lambda e: bool(covered and e["date"] and e["date"] > covered), tol=tol)
     used = {e["key"] for e in entries if e["key"]}
     free = [p for p in parties.values() if p["key"] not in used and p["tax"]]
     ask: dict = {}
@@ -411,9 +420,59 @@ def match_parties(rec: dict, rules: dict) -> dict:
                 a["near"].append(k)
     return {"parties": parties, "entries": entries, "ask": list(ask.values()), "free": [(p["key"], p["name"], p["tax"]) for p in free],
             "sheet_diffs": diffs, "repeated": repeated, "covered_to": covered, "covered_by": by if covered else "",
-            "unknown_pairs": unknown_pairs, "left_tax": sum(p["tax"] for p in left_tax.values()),
+            "unknown_pairs": unknown_pairs, "cutoff_note": cutoff_note, "left_tax": sum(p["tax"] for p in left_tax.values()),
             "sources": [{**{k: s[k] for k in ("id", "file", "sheet", "total", "lines", "from", "to")}, "parties": len(s["p"]),
                          "copy": any(c is s for c, _ in copies)} for s in order]}
+
+
+def _pick(T: int, inn: list, lat: list, tol: int) -> Optional[list]:
+    """The entries that make up a 26AS credit of T: all in-period ones, all of them, or the smallest set, in-period first."""
+    total = lambda es: sum(e["amount"] for e in es)                      # noqa: E731
+    best = next((a for a in (inn, inn + lat) if a and abs(total(a) - T) <= tol), None)
+    if best is not None:
+        return best
+    pool, low = (inn + lat)[:12], None
+    for m in range(1, 1 << len(pool)):
+        pick = [i for i in range(len(pool)) if m >> i & 1]
+        s = sum(pool[i]["amount"] for i in pick)
+        if abs(s - T) <= tol:
+            n_late = sum(i >= len(inn) for i in pick)
+            cost = n_late * 10000 + (len(inn) - len(pick) + n_late) * 100 + abs(s - T) / 1000 + len(pick) / 100
+            if low is None or cost < low:
+                low, best = cost, [pool[i] for i in pick]
+    return best
+
+
+def _share_between_tans(entries: list, parties: dict, late: Any, tol: int) -> None:
+    """One company can deduct under several TANs (branches), while the ledger has one name. Give each TAN the entries
+    that make up its credit; what is left goes to the TAN still open with the nearest amount."""
+    same: dict = {}
+    for p in parties.values():
+        same.setdefault(name_key(p["name"]), []).append(p["key"])
+    groups: dict = {}
+    for e in entries:
+        if e["key"] and e["basis"] not in ("TAN", "Your setting"):
+            opts = sorted({s for k in e.get("options") or [e["key"]] for s in same[name_key(parties[k]["name"])]})
+            if len(opts) > 1:
+                groups.setdefault(tuple(opts), []).append(e)
+    for opts, es in groups.items():
+        rest, open_ = list(es), sorted((parties[k] for k in opts if parties[k]["tax"]), key=lambda p: -abs(p["tax"]))
+        if not open_:
+            continue
+        biggest = open_[0]["key"]
+
+        def give(e, key, sure):
+            e.update(key=key, basis=e["basis"] + "; TAN chosen by amount", sure=min(e["sure"], sure))
+
+        for p in list(open_):
+            got = _pick(p["tax"], [e for e in rest if not late(e)], [e for e in rest if late(e)], tol)
+            for e in got or []:
+                give(e, p["key"], 90)
+                rest.remove(e)
+            if got:
+                open_.remove(p)
+        for e in rest:
+            give(e, min(open_, key=lambda p: abs(p["tax"] - e["amount"]))["key"] if open_ else biggest, 80)
 
 
 # ================================================================================================ balance
@@ -522,17 +581,7 @@ def settle(rec: dict, m: dict, rules: dict, proposals: Optional[list] = None) ->
 
 def _settle_one(x, T, es, inn, lat, p, tol, total, late, mark, journal, flags) -> None:
     """One deductor with both a 26AS credit and ledger entries."""
-    best = next((a for a in (inn, es) if a and abs(total(a) - T) <= tol), None)
-    if best is None:                       # the smallest set of entries equal to the credit, in-period entries first
-        pool, low = (inn + lat)[:12], None
-        for m in range(1, 1 << len(pool)):
-            pick = [i for i in range(len(pool)) if m >> i & 1]
-            s = sum(pool[i]["amount"] for i in pick)
-            if abs(s - T) <= tol:
-                n_late = sum(i >= len(inn) for i in pick)
-                cost = n_late * 10000 + (len(inn) - len(pick) + n_late) * 100 + abs(s - T) / 1000 + len(pick) / 100
-                if low is None or cost < low:
-                    low, best = cost, [pool[i] for i in pick]
+    best = _pick(T, inn, lat, tol)
     if best:
         rest = [e for e in es if e not in best]
         left, wait = [e for e in rest if not late(e)], [e for e in rest if late(e)]
@@ -561,6 +610,9 @@ def _settle_one(x, T, es, inn, lat, p, tol, total, late, mark, journal, flags) -
         if x["later"] >= T:
             x.update(matched=T, timing=x["later"] - T)
             only = "only entry is" if len(lat) == 1 else "entries are"
+            flags.append({"kind": "Timing assumed, please confirm", "party": x["party"], "tan": x["tan"], "amount": T,
+                          "detail": f"Booked {inr(x['later'])} after the covered period, against a 26AS credit of {inr(T)}. Assumed to include that credit. "
+                                    f"If the entry is only for the later period, {inr(T)} is still to be booked."})
             x["note"] = (f"The {only} dated after the covered period and larger than the 26AS credit. It looks cumulative: {inr(T)} is matched "
                          f"and {inr(x['timing'])} waits for the next 26AS. Please confirm.")
         else:
@@ -595,6 +647,8 @@ def _settle_one(x, T, es, inn, lat, p, tol, total, late, mark, journal, flags) -
 
 
 def _flags(parties, entries, m, flags, tol, upto) -> None:
+    if m["cutoff_note"]:
+        flags.insert(0, {"kind": "Check the cutoff date", "party": "", "tan": "", "amount": 0, "detail": m["cutoff_note"]})
     seen: dict = {}
     for e in entries:
         seen.setdefault((e["key"] or e["name"], e["user"], e["date"], e["amount"], e["doc"]), []).append(e)

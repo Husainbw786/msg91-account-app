@@ -11,6 +11,7 @@ from xml.sax.saxutils import escape
 from .tdsreco import LATE, ROLES
 
 TITLE, HEAD, AMT, DATE, BOLD, SUM, OK, AMBER, RED, GREY, WRAP, BLUE, NOTE = range(1, 14)
+PLAIN = 20                                    # plain text, aligned to the top like the wrapped cells
 _NEG = {AMT: 14, SUM: 17}                     # the same formats with a minus sign, by size (lakh / crore commas)
 
 
@@ -199,12 +200,14 @@ def _esc(s) -> str:
 def _cell(c, ref: str) -> str:
     if c is None:
         return ""
-    s = f' s="{c[-1]}"' if c[-1] else ""
+    if c[0] == "t" and not c[1] and not c[-1]:
+        return ""
+    s = f' s="{c[-1] or PLAIN}"'
     if c[0] == "f":
         return f'<c r="{ref}"{s}><f>{_esc(c[1])}</f><v>{c[2]}</v></c>'
     if c[0] == "n":
         return f'<c r="{ref}"{s}><v>{c[1]}</v></c>'
-    return f'<c r="{ref}"{s} t="inlineStr"><is><t xml:space="preserve">{_esc(c[1])}</t></is></c>' if c[1] else f'<c r="{ref}"{s}/>' if s else ""
+    return f'<c r="{ref}"{s} t="inlineStr"><is><t xml:space="preserve">{_esc(c[1])}</t></is></c>' if c[1] else f'<c r="{ref}"{s}/>'
 
 
 def _styles() -> str:
@@ -217,7 +220,7 @@ def _styles() -> str:
     xf = lambda fo=0, fi=0, nf=0, bo=0, wrap=0: (f'<xf numFmtId="{nf}" fontId="{fo}" fillId="{fi}" borderId="{bo}" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" '      # noqa: E731
                                                  f'applyBorder="1" applyAlignment="1"><alignment vertical="top"{" wrapText=" + chr(34) + "1" + chr(34) if wrap else ""}/></xf>')
     xfs = [xf(), xf(1), xf(2, 2, wrap=1), xf(nf=164), xf(nf=165), xf(3), xf(3, nf=164, bo=1), xf(fi=3), xf(fi=4), xf(fi=5), xf(fi=6), xf(wrap=1), xf(fi=7), xf(4),
-           xf(nf=166), xf(nf=167), xf(nf=168), xf(3, nf=166, bo=1), xf(3, nf=167, bo=1), xf(3, nf=168, bo=1)]
+           xf(nf=166), xf(nf=167), xf(nf=168), xf(3, nf=166, bo=1), xf(3, nf=167, bo=1), xf(3, nf=168, bo=1), xf()]
     return (f'{_XML}<styleSheet {_NS}><numFmts count="{len(fmts)}">' + "".join(f'<numFmt numFmtId="{164 + i}" formatCode="{_esc(f)}"/>' for i, f in enumerate(fmts))
             + f'</numFmts><fonts count="{len(fonts)}">{"".join(fonts)}</fonts><fills count="{len(fills)}">{"".join(fills)}</fills><borders count="2"><border/><border><left/><right/>'
               '<top style="thin"><color rgb="FF5F6B7A"/></top><bottom/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
