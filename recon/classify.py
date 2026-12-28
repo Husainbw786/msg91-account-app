@@ -38,7 +38,7 @@ KEYWORDS = [
     (re.compile(r"^\s*(cr|cn|crn)[-/]\d", re.I), CN, 3),
     (re.compile(r"\brfnd_|refund", re.I), REFUND, 3),
     (re.compile(r"opening balance|\bb/f\b", re.I), OPENING, 3),
-    (re.compile(r"credit note|\bcn\b|reversal|revision", re.I), CN, 1),
+    (re.compile(r"credit note|\bcn\b|reversal|revision|\bdiscount\b|rate difference", re.I), CN, 1),
     (re.compile(r"debit note|\bdn\b|penalty|short supply", re.I), DN, 2),
     (re.compile(r"\b(neft|rtgs|imps|utr|chq|cheque|upi)\b|kkbk|hdfc|icici|sbi\b|axis|kotak|bank|e-receipt|razorpay",
                 re.I), PAYMENT, 2),
@@ -246,6 +246,21 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
                 if 1 <= int(mm) <= 12 and k != e.inv_key:
                     found.append(k)
             e.refs_to = list(dict.fromkeys(found))
+    # A credit / debit note whose reference column holds the number of an invoice in the SAME ledger is adjusting
+    # that invoice (SAP, Zoho and ERPs put the original invoice in the note's reference). It refers to it; it is
+    # not that invoice, so it keeps its own number and pairs with the other side's note, not with the invoice.
+    invoice_of: dict[str, Entry] = {}
+    for e in entries:
+        if e.kind == INVOICE and e.inv_key:
+            invoice_of.setdefault(e.inv_key, e)
+    for e in entries:
+        k = e.inv_key
+        if e.kind in (CN, DN) and k and k in invoice_of and invoice_of[k] is not e:
+            e.refs_to = list(dict.fromkeys([k] + list(e.refs_to or [])))
+            e.keys = [x for x in e.keys if x != k]
+            e.inv_key = ""
+            e.kind_why = (e.kind_why + f"; adjusts invoice {k}").lstrip("; ")
+
     # A deduction booked against the counterparty's own entry of our bill ("TDS Journal", ref CKW-SER-00406-05-25,
     # "Auto generated from Entry No. CKW-SER-00406-05-25") belongs to that bill, so to our invoice number on it.
     own_no: dict[str, str] = {}
@@ -273,8 +288,8 @@ def classify(entries: list[Entry], account_hint: str = "", known_prefixes: dict 
             for r in (e.ref, e.ref2):
                 if r and norm_key(r):
                     bills.setdefault(norm_key(r), e)
-    if bills:
-        for e in entries:
+    if bills and entries and entries[0].side == "C":     # the customer deducts TDS per bill; Walkover books it
+        for e in entries:                                  # from 26AS in lump sums
             if e.kind not in (PAYMENT, JOURNAL) or e.utrs or (e.vtype and VTYPE_MAP and any(
                     rx.search(e.vtype) for rx, k in VTYPE_MAP if k == PAYMENT)):
                 continue

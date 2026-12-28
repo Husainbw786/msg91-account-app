@@ -76,6 +76,8 @@ def _key_date(e: Entry):
 
 def _c_bucket(e: Entry, w_last, w_first=None) -> tuple[str, str]:
     late = w_last is not None and e.date is not None and e.date > w_last
+    if any(f.startswith("duplicate of ") for f in e.flags or []):
+        return "Booked twice by counterparty (a second booking of the same invoice)", "not accounted"
     if e.kind in (JOURNAL, DN, CN) and abs(e.dr - e.cr) <= 100:
         return "Rounding / write-off (Rs 1 or less)", "rounding"     # e.g. a 0.30 balance written off
     if e.kind == OPENING:                            # "To Opening Balance" printed as a dated row
@@ -116,11 +118,21 @@ def build_bridge(res: Result) -> Bridge:
         for lab, amt in m.parts:
             cat = {"Rounding": "rounding", "Amount differs": "amount"}.get(lab, "posting" if "posted" in lab else "tds")
             add(lab, -amt, cat, m)
+    # One ledger starting well after the other (the customer sent only its last quarter): entries before its first
+    # date are inside its opening balance, not missing from it.
+    c_late = bool(C.first_date and W.first_date and (C.first_date - W.first_date).days > 15)
+    w_late = bool(C.first_date and W.first_date and (W.first_date - C.first_date).days > 15)
     for e in res.unmatched_w:
         lab, cat = _w_bucket(e, C.last_date)
+        if c_late and e.date and e.date < C.first_date and e.kind != OPENING:
+            lab, cat = ("Walkover entry before the counterparty's ledger starts (inside its opening balance)",
+                        "opening")
         add(lab, -vw(e), cat, e)
     for e in res.unmatched_c:
         lab, cat = _c_bucket(e, W.last_date, W.first_date)
+        if w_late and e.date and e.date < W.first_date and e.kind != OPENING and cat != "opening":
+            lab, cat = ("Counterparty entry before Walkover's ledger starts (inside Walkover's opening balance)",
+                        "opening")
         add(lab, o * (e.dr - e.cr), cat, e)
     order = {"opening": 0, "posting": 1, "timing": 2, "not accounted": 3, "tds": 4, "amount": 5, "rounding": 9}
     lines = sorted(buckets.values(), key=lambda b: (order.get(b.category, 6), -abs(b.amount)))

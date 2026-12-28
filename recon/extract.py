@@ -176,6 +176,9 @@ def tables_from_spec(sheet: Sheet, spec: dict) -> list[Table]:
     specs = sorted(spec.get("tables", []), key=lambda ts: int(ts.get("header_row") or ts.get("first_data_row") or 0))
     for i, ts in enumerate(specs):
         h = int(ts.get("header_row") or 0) - 1
+        from .detect import sub_header
+        if h >= 0 and sub_header(sheet, h + 1):
+            h += 1                      # two-row header: Debit | Credit sit on the row below the one AI named
         start = h + 1 if h >= 0 else int(ts.get("first_data_row") or 1) - 1
         nxt = specs[i + 1] if i + 1 < len(specs) else None
         end = (int(nxt.get("header_row") or nxt.get("first_data_row") or 0) - 2) if nxt else sheet.nrows - 1

@@ -44,6 +44,16 @@ class ExtractionUnavailable(RuntimeError):
 
 def extract(path, side: str, counterparty: str, store: Optional[ProfileStore] = None, ai=None,
             stats: Optional[AIStats] = None, sheet: Optional[str] = None, overrides=None) -> Ledger:
+    from .rows import PARTY_HINT
+    token = PARTY_HINT.set(counterparty or "")
+    try:
+        return _extract(path, side, counterparty, store, ai, stats, sheet, overrides)
+    finally:
+        PARTY_HINT.reset(token)
+
+
+def _extract(path, side: str, counterparty: str, store: Optional[ProfileStore] = None, ai=None,
+             stats: Optional[AIStats] = None, sheet: Optional[str] = None, overrides=None) -> Ledger:
     stats = stats or AIStats()
     if extraction_mode() == "rules":
         led = parse_file(path, side, sheet or None, store=store, role_overrides=overrides or None)
@@ -149,14 +159,15 @@ _PURCHASE_WORDS = re.compile(r"purchase|\bbills?\b|payable|creditors?\b|vendor|s
                              r"|voucher \(ar/ap\)|\binput\b", re.I)
 
 
-def whose_books(led: Ledger) -> Optional[float]:
+def whose_books(led: Ledger, min_words: int = 3) -> Optional[float]:
     """+1 = reads like Walkover's own books, -1 = like the customer's; None when the words say too little."""
     sales = purchase = 0
     for e in led.entries:
         text = " ".join([e.vtype or "", e.narration or "", e.account or ""])
-        sales += bool(_SALES_WORDS.search(text))
-        purchase += bool(_PURCHASE_WORDS.search(text))
-    if sales + purchase < 3:
+        code = (e.vtype or "").strip().upper()          # SAP document types: customer vs vendor account
+        sales += bool(_SALES_WORDS.search(text)) or code in ("DR", "DZ", "DG", "RV")
+        purchase += bool(_PURCHASE_WORDS.search(text)) or code in ("RE", "KR", "KZ", "KG")
+    if sales + purchase < min_words:
         return None
     return (sales - purchase) / (sales + purchase)
 
@@ -176,6 +187,14 @@ def detect_swap(W: Ledger, C: Ledger) -> Optional[dict]:
     clear = lambda v, sign: v is not None and v * sign >= 0.5
     if clear(vw, +1) or clear(vc, -1):
         return None                                    # at least one file is plainly in its right place
+    if vw is None or vc is None:
+        # a tiny file (a handful of entries): two telling words are enough when they agree with the other file
+        sw = vw if vw is not None else whose_books(W, 2)
+        sc = vc if vc is not None else whose_books(C, 2)
+        if clear(sw, -1) and clear(sc, +1):
+            vw, vc = sw, sc
+        elif clear(sw, +1) or clear(sc, -1):
+            return None
     a = reconcile(copy.deepcopy(W), copy.deepcopy(C))
     ca = paired_counts(a)
     words_both = clear(vw, -1) and clear(vc, +1)

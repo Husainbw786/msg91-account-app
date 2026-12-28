@@ -1,6 +1,8 @@
 """Excel output: Summary bridge, matches, unmatched items, parse report and normalised entries."""
 from __future__ import annotations
 
+import re
+
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter as L
@@ -349,7 +351,9 @@ def write_report(res: Result, br: Bridge, path: str, w_name: str = "Walkover", c
 
     # ------------------------------------------------------------------ Entries
     for lab, led in ((w_name, W), (c_name, C)):
-        es = wb.create_sheet(f"{lab[:20]} entries")
+        # Excel forbids / \\ ? * [ ] : in sheet names ("M/s Acme" crashed the download), and allows 31 characters
+        safe = re.sub(r"[\\/?*:\[\]]", " ", lab)[:20].strip() or "Counterparty"
+        es = wb.create_sheet(f"{safe} entries")
         _header(es, 1, ["Date", "Doc date", "Type", "Ref", "Ref 2", "Key", "Debit", "Credit", "TDS col",
                         "Kind", "Why", "Narration", "Rows", "Flags"],
                 [12, 12, 14, 22, 16, 14, 15, 15, 12, 12, 40, 50, 10, 40])

@@ -37,7 +37,15 @@ These rules apply everywhere and explain most design choices.
 - **Google Sheets**: the link is fetched as an Excel workbook (`app/gsheets.py`). The sheet must be shared as
   "Anyone with the link can view". All tabs are fetched, so any tab can be picked.
 - **Every cell is typed**: date, amount, reference, text, status word ("paid", "pending") or empty.
-  Amounts accept Indian and Western grouping, brackets for negatives, ₹/Rs/INR, and Dr/Cr suffixes.
+  Amounts accept Indian and Western grouping, brackets or a trailing minus for negatives (SAP writes
+  `1,18,000.00-`), ₹/Rs/INR, and Dr/Cr suffixes.
+- **CSV**: UTF-8, Windows-1252 and UTF-16 (Excel's "Unicode text") are read; the delimiter is guessed, and when
+  Python's guess fails the one that splits the first lines most evenly is used. A column headed "date" that holds
+  5-digit numbers (45752) holds Excel date numbers and is read as dates.
+- **Headers**: a two-row header (a merged "Transactions" or "Amount" over "Debit | Credit") is read as one. A PDF
+  heading that names two columns ("Debit Credit", because headings are printed left-aligned and numbers
+  right-aligned) is split over the unlabelled number column beside it. In a short ledger a column with a single
+  amount still counts.
 
 ### 2.2 Reading dates correctly (`recon/grid.py`)
 
@@ -169,6 +177,13 @@ When the double-check overrides the vote, the reconciliation notes say so.
 | **Self-cancelling sets** | Entries on one side, same date, net to zero | Entry and reversal |
 | **T9 Period totals** | Month or quarter totals agree when one side has no references | Summary-level ledgers |
 
+#### Credit notes and duplicates
+
+A credit or debit note whose reference column holds the number of an invoice in the same ledger adjusts that
+invoice: it refers to it but keeps its own number, so it pairs with the other side's note instead of being merged
+into the invoice. When the counterparty booked one invoice twice (two bookings with our number, each the whole
+invoice), the nearest booking is paired and the other is listed as "Booked twice by counterparty".
+
 #### T6: invoices booked under the counterparty's own number
 
 Some counterparties book our invoice:
@@ -208,8 +223,11 @@ If no ratio repeats on 3 invoices, nothing is paired and the entries stay open a
   wrong role can be typed wrongly) and reconciles them; the result shows a banner naming each file and the reason,
   and step 1 and the Excel report show each file in its right place. The command line does the same.
 - **Ledgers that do not belong together** (different companies, a wrong file, or periods that do not overlap):
-  when fewer than 20% of the entries of both ledgers together pair with the other side (each side with at least 2
-  entries, one with at least 4), the green "Reconciled" box is not shown. A red "Check before relying on this
+  when under 20% of the larger ledger's entries pair and under 60% of the smaller one's (each side with at least
+  2 entries, one with at least 4), the green "Reconciled" box is not shown. A real but short ledger (only the last
+  quarter) pairs mostly, so it is not flagged. For the swap check, SAP document codes count as words: RE/KZ/KG are
+  a vendor account (the customer's books), DR/DZ/DG a customer account (Walkover's); on a tiny file two telling
+  words are enough when they agree with the other file. A red "Check before relying on this
   result" box says so instead; every entry would otherwise be an open item and the bridge would still close.
 
 ### 3.5 Step 5: The bridge (`recon/bridge.py`)
@@ -226,6 +244,7 @@ problem, never to a silent reconciliation error.
 | Opening | Opening balance difference; counterparty invoice dated before Walkover's ledger period (sits in Walkover's opening balance) |
 | Posting | Invoice partly posted to another Walkover ledger |
 | Timing | Walkover invoice / receipt after the counterparty's last entry; counterparty entry after Walkover's last entry |
+| Period | One ledger starting more than 15 days after the other (a customer who sent only its last quarter): entries before its first date are "inside its opening balance" (category opening), not missing from it |
 | Not accounted | Invoice booked by Walkover, not yet accounted by counterparty · Credit note issued by Walkover, not yet accounted by counterparty · Receipt booked by Walkover, not shown in counterparty's ledger · Entry booked by counterparty, not yet accounted in Walkover's books · Payment made by counterparty, not yet accounted in Walkover's books · Credit/debit note raised by counterparty, not yet accounted in Walkover's books |
 | TDS | TDS deducted by counterparty on invoice (rate, base) · TDS deducted by counterparty (invoice booked net) · TDS as per 26AS booked by Walkover · Counterparty deduction / adjustment journal against an invoice |
 | Amount / rounding | Amount differs (with reference match); rounding |
@@ -301,10 +320,12 @@ skipped.
 
 5. **Ledger files** (Tally, Zoho...: invoices and receipts on separate rows, no "payment received" column): when the
    columns above cannot be read, the file is read with the two-party reader (`parser.py`, proven by its own
-   balances and totals). Lines with the same invoice number and date are one invoice. Each receipt, oldest first,
-   is applied to: an invoice it pays exactly (less 2% / 10% TDS, TDS rounded or exact, or in full) or exactly what
-   is left on a part-paid one; else several invoices it pays together (up to 4); else one invoice it pays up to 10%
-   short (a part payment); else the oldest open invoices. Credit notes reduce the invoice they name. TDS booked from
+   balances and totals). Lines with the same invoice number and date are one invoice. First, across the whole
+   year, each receipt that pays one invoice exactly (less 2% / 10% TDS, TDS rounded or exact, or in full, within
+   Rs 2) is paired with it, nearest dates first, one receipt per invoice; so one receipt that over- or under-pays
+   cannot shift every later receipt. Then each remaining receipt, oldest first: exactly what is left on a part-paid
+   invoice; else several invoices it pays together (up to 4); else one invoice it pays up to 10% short (a part
+   payment); else the oldest open invoices, any excess staying on the last one it reached. Credit notes reduce the invoice they name. TDS booked from
    26AS, an opening credit and refunds are listed in the notes, not applied.
 
 ### 4.2 The check on each invoice (maths only)
@@ -313,7 +334,7 @@ skipped.
   Example: 1,18,000 ÷ 1.18 × 2% = 2,000, so the expected payment is 1,16,000.
 - **Expected payment** = invoice − TDS.
 
-The payment is compared, within ₹1, in this order:
+The payment is compared, within ₹2 (payers round the payment and the TDS separately), in this order:
 
 | Order | Payment equals | Result |
 | --- | --- | --- |
@@ -375,10 +396,14 @@ Embarko holds no data, only a cache that can be rebuilt.
 
 ## 8. Tests
 
-Run: `.venv/bin/python -m pytest -q` (about 570 tests, 1 minute). All data is synthetic; real customer files are
+Run: `.venv/bin/python -m pytest -q` (about 1,700 tests, 2 minutes). All data is synthetic; real customer files are
 never committed (keep them in `private-samples/`, which git ignores).
 
-- **Format matrix** (`tests/test_format_matrix.py`): 8 business scenarios with a worked answer
+- **Format matrix** (`tests/test_format_matrix.py`): 19 business scenarios (including a disputed amount, 0.1% TDS,
+  a duplicate booking, a bounced cheque, last year's invoice, GST left out, an unbooked credit note, mixed TDS rates
+  and a customer ledger covering only the last quarter) in 24 customer formats (including SAP with trailing minus,
+  UTF-16 CSV, Excel date numbers, two-row headers, old .xls and a ruled portal PDF); Walkover's own ledger in every
+  format too. Originally 8 business scenarios with a worked answer
   (`tests/scenario_truth.py`: net-of-TDS booking, 10% TDS journals, the customer's own numbering, opening
   difference, part and combined payments, cancel and re-bill, a year of volume, no references) written in 13
   customer formats and 3 Walkover formats (`tests/scenario_formats.py`: Tally Excel and PDF, Zoho, SAP, Busy,
@@ -391,6 +416,11 @@ never committed (keep them in `private-samples/`, which git ignores).
   against another customer's ledger must be flagged; correct uploads must never be swapped or flagged.
 - **Imperfect AI**: the AI answer is spoiled (invoice number dropped or misplaced, Debit/Credit swapped, header
   off by one, no balance, narration as the number, wrong sheet); the result must still be right.
+- **Speed**: the one-to-many search (T5) drops any branch that can no longer reach the target. It returns exactly
+  what the exhaustive search did (a test compares them), but two unrelated 2,000-entry ledgers take about 6 seconds
+  instead of a minute.
+- **Known limit**: a US-style (MM/DD) export whose every day is 12 or less reads equally well both ways; without
+  the AI's answer the rule-based reader cannot tell (marked as an expected failure in the tests).
 - **Payment check matrix** (`tests/paycheck_matrix.py`): invoice registers with different header wordings and
   ledgers in 8 formats; every outcome (2%, 10%, full, part payments, combined, short, unpaid, credit note).
 - Unit tests for each tier, the payment check, sign-in and the reading regressions from real files.

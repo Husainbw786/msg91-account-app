@@ -252,6 +252,24 @@ def _reconcile_with(W: Ledger, C: Ledger, orient: int) -> Result:
         notes.append(f"Counterparty books invoices {'net of' if basis == 'net' else 'gross of'} TDS "
                      f"({max(net_votes, gross_votes)} invoices agree).")
 
+    # The counterparty booked the same invoice twice: two (or more) of its bookings each carry our number and each
+    # is the whole invoice (or the invoice less TDS). Pair the one nearest in date; the others stay open, marked.
+    for k in sorted(set(w_docs) & set(c_docs)):
+        ces = c_docs[k]
+        if len(ces) < 2:
+            continue
+        w_amt = abs(sum(vw(e) for e in w_docs[k]))
+        whole = [e for e in ces if w_amt and 0.8 * w_amt <= abs(vc(e)) <= w_amt + TOL
+                 and (vc(e) > 0) == (sum(vw(x) for x in w_docs[k]) > 0)]
+        if len(whole) >= 2 and abs(abs(sum(vc(e) for e in ces)) - w_amt) > TOL:
+            first = min(whole, key=lambda e: abs((e.date - w_docs[k][0].date).days) if e.date and w_docs[k][0].date else 0)
+            for e in whole:
+                if e is not first:
+                    ces.remove(e)
+                    e.flags.append(f"duplicate of {k}")
+            notes.append(f"The counterparty booked invoice {k} {len(whole)} times; one booking is paired, the "
+                         f"other{'s are' if len(whole) > 2 else ' is'} listed as booked twice.")
+
     for k in sorted(set(w_docs) & set(c_docs)):
         wes, ces = w_docs[k], c_docs[k]
         w_amt = sum(vw(e) for e in wes)
@@ -546,17 +564,38 @@ def _t5_compatible(big: Entry, small: Entry) -> bool:
 
 def find_subset(target: int, cands: list[Entry], val, near, max_items: int = 6, max_cands: int = 18):
     """Smallest set of candidates whose values add up to target (within tolerance).
-    Candidates are taken nearest-in-time first; search is bounded so it stays fast."""
+    Candidates are taken nearest-in-time first; search is bounded so it stays fast. Sets are tried in the same order
+    as itertools.combinations (so the answer is the same), but a branch is dropped as soon as the values still
+    available can no longer reach the target: two big ledgers with nothing in common took a minute without this."""
     cands = sorted(cands, key=lambda e: abs((e.date - near).days))[:max_cands]
     vals = [val(e) for e in cands]
-    tol = TOL
-    for n in range(2, min(max_items, len(cands)) + 1):
+    m, tol = len(vals), TOL
+    # lo[j][r] / hi[j][r]: the smallest / largest sum of r values among vals[j:]
+    lo, hi = [], []
+    for j in range(m + 1):
+        srt = sorted(vals[j:])
+        lo.append([sum(srt[:r]) for r in range(max_items + 1)])
+        hi.append([sum(srt[len(srt) - r:]) if r else 0 for r in range(max_items + 1)])
+
+    def dfs(start: int, r: int, acc: int, chosen: list[int]):
+        if r == 0:
+            return chosen if abs(acc - target) <= tol else None
+        for j in range(start, m - r + 1):
+            # a smaller suffix only narrows the reachable range, so once out of reach, stay out
+            if acc + lo[j][r] > target + tol or acc + hi[j][r] < target - tol:
+                break
+            got = dfs(j + 1, r - 1, acc + vals[j], chosen + [j])
+            if got is not None:
+                return got
+        return None
+
+    for n in range(2, min(max_items, m) + 1):
         # prune: the n largest must reach the target
         if sum(sorted((abs(v) for v in vals), reverse=True)[:n]) < abs(target) - tol:
             continue
-        for combo in combinations(range(len(cands)), n):
-            if abs(sum(vals[i] for i in combo) - target) <= tol:
-                return [cands[i] for i in combo]
+        found = dfs(0, n, 0, [])
+        if found is not None:
+            return [cands[i] for i in found]
     return None
 
 
