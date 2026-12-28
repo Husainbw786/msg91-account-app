@@ -58,7 +58,7 @@ def summary(run: dict) -> dict:
 
 
 def list_recent(limit: int = 200) -> list[dict]:
-    runs = [r for r in get_store().list("runs") if r.get("kind") != "paycheck"]
+    runs = [r for r in get_store().list("runs") if not r.get("kind")]      # payment checks and TDS runs carry a kind
     runs.sort(key=lambda r: r.get("created_at") or "", reverse=True)
     return [summary(r) for r in runs[:limit]]
 

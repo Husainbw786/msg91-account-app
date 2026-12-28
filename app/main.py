@@ -1,21 +1,23 @@
 """Web app: upload two ledgers (Excel, CSV, PDF or a Google Sheets link), check how they were read, reconcile, review, download.
+Payment checks and TDS reconciliations have their own routes below.
 
 Run locally:  AUTH_DISABLED=1 .venv/bin/uvicorn app.main:app --reload --port 8000
 """
 from __future__ import annotations
 
+import datetime
 import os
 import re
 import secrets
 import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 from starlette.middleware.sessions import SessionMiddleware
 
 import os as _os
@@ -29,7 +31,9 @@ from fastapi.concurrency import run_in_threadpool
 
 from recon import paycheck
 
-from . import auth, checks, gsheets, runs
+from recon.tdsreco import FIELD_LABELS as TDS_FIELDS, ROLES as TDS_ROLES
+
+from . import auth, checks, gsheets, runs, tds
 from .jobs import build_report, parse_run, reconcile_run
 from .serialize import ROLE_CHOICES
 from .store import get_store
@@ -392,6 +396,160 @@ def download_check(check_id: str, request: Request):
     fname = re.sub(r"[^A-Za-z0-9]+", "_", chk.get("name") or "ledger").strip("_") or "ledger"
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                     headers={"Content-Disposition": f'attachment; filename="Payment_check_{fname}.xlsx"'})
+
+
+# ------------------------------------------------------------------------ TDS reconciliations (26AS against the ledger)
+TDS_MAX_FILES = 10
+TDS_MAX_TOTAL = 40 * 1024 * 1024
+
+
+class TdsRules(BaseModel):
+    tolerance: float = Field(1, ge=0, le=1000)                  # rupees
+    covered_to: Optional[datetime.date] = None
+    ignore_parties: list[str] = Field(default_factory=list, max_length=200)
+    same_party: list[tuple[str, str]] = Field(default_factory=list, max_length=200)     # (name in ledger, name or TAN in 26AS)
+
+    def stored(self) -> dict:
+        return {"tolerance": round(self.tolerance * 100), "covered_to": self.covered_to and self.covered_to.isoformat(),
+                "ignore_parties": [p.strip()[:200] for p in self.ignore_parties if p.strip()],
+                "same_party": [[a.strip()[:200], b.strip()[:200]] for a, b in self.same_party if a.strip() and b.strip()]}
+
+
+class TdsLink(BaseModel):
+    url: str
+    role: str = ""
+
+
+class TdsMeta(BaseModel):
+    name: str = ""
+    roles: list[str] = Field(default_factory=list)              # one per uploaded file: "", "tds" or "books"
+    links: list[TdsLink] = Field(default_factory=list, max_length=TDS_MAX_FILES)
+    rules: TdsRules = Field(default_factory=TdsRules)
+
+
+def _get_tds(tds_id: str) -> dict:
+    doc = tds.get(tds_id)
+    if not doc:
+        raise HTTPException(404, "TDS reconciliation not found")
+    return doc
+
+
+@app.get("/api/tds")
+def list_tds(user: dict = Depends(auth.current_user)):
+    return tds.list_recent()
+
+
+@app.post("/api/tds")
+async def create_tds(background: BackgroundTasks, meta: str = Form("{}"), files: list[UploadFile] = File(default=[]),
+                     user: dict = Depends(auth.current_user)):
+    try:
+        m = TdsMeta.model_validate_json(meta)
+    except ValidationError as exc:
+        raise HTTPException(400, f"Check the settings: {exc.errors()[0]['msg']}")
+    files = [f for f in files if f.filename]
+    if not files and not m.links:
+        raise HTTPException(400, "Add your TDS sheets and the TDS receivable ledger.")
+    if len(files) + len(m.links) > TDS_MAX_FILES:
+        raise HTTPException(400, f"Add at most {TDS_MAX_FILES} files.")
+    got, size = [], 0
+    for i, up in enumerate(files):
+        data, fname, ext = await _read_upload(up)
+        if ext == ".pdf":
+            raise HTTPException(400, f"{fname}: for the TDS reconciliation, upload Excel, CSV or a Google Sheets link.")
+        got.append((data, {"name": fname, "ext": ext, "role": m.roles[i] if i < len(m.roles) else "", "url": None}))
+    for ln in m.links:
+        data = await run_in_threadpool(gsheets.fetch_xlsx, ln.url.strip())
+        got.append((data, {"name": "Google Sheet " + gsheets.sheet_id(ln.url.strip())[:10] + "…", "ext": ".xlsx", "role": ln.role,
+                           "url": ln.url.strip()}))
+    for data, f in got:
+        size += len(data)
+        if f["role"] not in ("", "tds", "books"):
+            f["role"] = ""
+    if size > TDS_MAX_TOTAL:
+        raise HTTPException(400, "These files are over 40 MB together. Upload fewer sheets.")
+    doc = await run_in_threadpool(tds.create, m.name.strip()[:200] or Path(got[0][1]["name"]).stem, user["username"], got, m.rules.stored())
+    background.add_task(tds.run, doc["id"])
+    return {"id": doc["id"]}
+
+
+@app.get("/api/tds/{tds_id}")
+def get_tds(tds_id: str, user: dict = Depends(auth.current_user)):
+    return tds.view(_get_tds(tds_id))
+
+
+class TdsSettingsIn(BaseModel):
+    rules: Optional[TdsRules] = None
+    setup: Optional[dict[str, dict]] = None                     # {table id: {role, cols: {field: column number}}}
+
+
+@app.post("/api/tds/{tds_id}/settings")
+def set_tds_settings(tds_id: str, body: TdsSettingsIn, background: BackgroundTasks, user: dict = Depends(auth.current_user)):
+    doc = _get_tds(tds_id)
+    if doc["status"] == "working":
+        raise HTTPException(409, "Still working on this reconciliation; try again in a moment.")
+    fields: dict = {"status": "working"}
+    if body.rules is not None:
+        old, new = doc.get("rules") or {}, body.rules.stored()
+        keep = {k: old.get(k) or {} for k in ("timing", "decided")} | {"not_same": old.get("not_same") or []}
+        if new["covered_to"] != old.get("covered_to"):         # what counts as "later" changed: ask about timing again
+            keep["timing"] = {}
+            keep["decided"] = {k: v for k, v in keep["decided"].items() if not k.startswith("timing:")}
+        fields["rules"] = {**keep, **new}
+    if body.setup is not None:
+        setup = dict(doc.get("setup") or {})
+        for tid, s in body.setup.items():
+            role, cols = s.get("role"), s.get("cols") or {}
+            if role not in TDS_ROLES or not re.fullmatch(r"T\d{1,4}", tid):
+                raise HTTPException(400, "Choose what each sheet is.")
+            cols = {k: int(c) for k, c in cols.items() if k in TDS_FIELDS and str(c).isdigit() and int(c) > 0}
+            if role in ("tax_statement", "books") and ("party" not in cols or not {"tax", "debit", "credit", "amount"} & set(cols)):
+                raise HTTPException(400, "Choose a column for the party name and one for the TDS amount (or Debit / Credit).")
+            setup[tid] = {"role": role, "cols": cols}
+        fields["setup"] = setup
+    tds.update(tds_id, **fields)
+    background.add_task(tds.run, tds_id)
+    return {"ok": True}
+
+
+class TdsPartyDecision(BaseModel):
+    ledger: str = Field(max_length=300)
+    key: str = Field(max_length=300)                            # the deductor's TAN
+    decision: Literal["same", "different", ""]
+
+
+class TdsDecisionsIn(BaseModel):
+    parties: list[TdsPartyDecision] = Field(default_factory=list, max_length=2000)
+    timing: dict[str, Literal["includes", "separate", ""]] = Field(default_factory=dict)
+
+
+@app.post("/api/tds/{tds_id}/decisions")
+def set_tds_decisions(tds_id: str, body: TdsDecisionsIn, background: BackgroundTasks, user: dict = Depends(auth.current_user)):
+    """An accountant's answers: are two names the same party, and do later entries include an earlier credit."""
+    doc = _get_tds(tds_id)
+    if doc["status"] == "working":
+        raise HTTPException(409, "Still working on this reconciliation; try again in a moment.")
+    rules = tds.decide(doc, [p.model_dump() for p in body.parties], body.timing, user["username"])
+    tds.update(tds_id, status="working", rules=rules)
+    background.add_task(tds.run, tds_id)
+    return {"ok": True}
+
+
+@app.get("/api/tds/{tds_id}/report.xlsx")
+def download_tds(tds_id: str, request: Request):
+    try:
+        auth.current_user(request)
+    except HTTPException:
+        return RedirectResponse(f"/#/tds/{tds_id}", status_code=303)
+    doc = _get_tds(tds_id)
+    if doc.get("status") != "done":
+        raise HTTPException(404, "Result not ready")
+    try:
+        data = tds.workbook(doc)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, f"Report not available: {exc}")
+    fname = re.sub(r"[^A-Za-z0-9]+", "_", doc.get("name") or "").strip("_") or "result"
+    return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    headers={"Content-Disposition": f'attachment; filename="TDS_Reconciliation_{fname}.xlsx"'})
 
 
 # ------------------------------------------------------------------------ frontend

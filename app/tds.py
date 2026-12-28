@@ -1,0 +1,150 @@
+"""TDS reconciliations: 26AS / TDS sheets against the TDS receivable ledger (recon/tdsreco.py).
+
+Kept like payment checks: a small document in the "checks" collection (kind "tds"), with the uploads and the result
+as blobs, so no new table or setting is needed. The Excel workbook is rebuilt from the saved result on download.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import threading
+import traceback
+import uuid
+from typing import Optional
+
+from recon import tdsreco
+from recon.tdsreco_ai import assistant
+from recon.tdsreco_excel import REVIEW_NOTE, build_workbook, review_items
+from recon.tdsreco_read import UnreadableFile
+
+from .store import get_json, get_store, put_json
+
+COLL = "checks"
+KIND = "tds"
+IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+_lock = threading.Lock()
+_one_at_a_time = threading.Lock()              # the server has 256 MB: large statements are worked on one by one
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None).isoformat()
+
+
+def create(name: str, created_by: str, files: list[tuple[bytes, dict]], rules: dict) -> dict:
+    """files: [(content, {name, ext, role, url})]"""
+    doc = {"id": str(uuid.uuid4()), "kind": KIND, "created_at": _now(), "updated_at": _now(), "created_by": created_by, "name": name,
+           "status": "working", "error": None, "files": [f for _, f in files], "rules": rules, "setup": {}, "has_result": False, "summary": None}
+    for i, (data, f) in enumerate(files):
+        get_store().put_blob(f"tds/{doc['id']}/upload{i}{f['ext']}", data)
+    save(doc)
+    return doc
+
+
+def get(tds_id: str) -> Optional[dict]:
+    doc = get_store().get(COLL, tds_id)
+    return doc if doc and doc.get("kind") == KIND else None
+
+
+def save(doc: dict) -> None:
+    doc["updated_at"] = _now()
+    get_store().put(COLL, doc["id"], doc)
+
+
+def update(tds_id: str, **fields) -> dict:
+    with _lock:
+        doc = get(tds_id)
+        if doc is None:
+            raise KeyError(tds_id)
+        doc.update(fields)
+        save(doc)
+        return doc
+
+
+def public(doc: dict) -> dict:
+    return {**{k: doc.get(k) for k in ("id", "name", "status", "created_at", "created_by", "error", "summary")},
+            "files": [{k: f.get(k) for k in ("name", "role", "url")} for f in doc.get("files") or []]}
+
+
+def list_recent(limit: int = 200) -> list[dict]:
+    docs = [d for d in get_store().list(COLL) if d.get("kind") == KIND]
+    docs.sort(key=lambda d: d.get("created_at") or "", reverse=True)
+    return [public(d) for d in docs[:limit]]
+
+
+def run(tds_id: str) -> None:
+    """Background thread: read, match, balance, save."""
+    try:
+        with _one_at_a_time:
+            doc = get(tds_id)
+            files = []
+            for i, f in enumerate(doc["files"]):
+                data = get_store().get_blob(f"tds/{tds_id}/upload{i}{f['ext']}")
+                if data is None:
+                    raise UnreadableFile(f"{f['name']}: the uploaded file is no longer stored. Start a new reconciliation.")
+                files.append({"name": f["name"], "role": f.get("role") or "", "data": data})
+            res = tdsreco.reconcile(files, doc.get("rules"), doc.get("setup"), assistant())
+            put_json(f"tds/{tds_id}/result.json", res)
+        summary = None
+        if res["status"] == "done":
+            t = res["totals"]
+            summary = {"books": t["books"], "tax": t["tax"], "difference": t["difference"], "checks_ok": all(c["ok"] for c in res["checks"]),
+                       "cutoff_ok": not any(f["kind"] == "Check the cutoff date" for f in res["flags"]), "final": t["adjusted"],
+                       "to_confirm": sum(1 for k in ("parties", "timing") for r in res["reviews"][k] if not r["decision"]),
+                       "open": sum(c["parties"] for k, c in res["counts"].items() if not k.startswith("Matched"))}
+        update(tds_id, status=res["status"], error=None, has_result=True, summary=summary)
+    except UnreadableFile as exc:
+        update(tds_id, status="failed", error=str(exc))
+    except Exception as exc:                   # surfaced to the user, with the cause
+        update(tds_id, status="failed", error=f"The TDS reconciliation failed: {exc}")
+        traceback.print_exc()
+
+
+def decide(doc: dict, parties: list[dict], timing: dict, by: str) -> dict:
+    """The rules with the user's answers added: same party or not, and what later entries cover. '' takes an answer back."""
+    r = {**(doc.get("rules") or {})}
+    key, now = tdsreco.name_key, dt.datetime.now(IST).strftime("%d %b %Y, %H:%M")
+    same, diff = [list(x) for x in r.get("same_party") or []], [list(x) for x in r.get("not_same") or []]
+    times, who = dict(r.get("timing") or {}), dict(r.get("decided") or {})
+
+    def note(k, answer, before):
+        if answer != before:
+            who.pop(k, None)
+            if answer:
+                who[k] = f"{by}, {now}"
+
+    for p in parties:
+        nk, k = key(p["ledger"]), p["key"].strip().upper()
+        before = "same" if any(key(a) == nk and b.strip().upper() == k for a, b in same) else "different" if any(key(a) == nk and b.upper() == k for a, b in diff) else ""
+        same, diff = [x for x in same if key(x[0]) != nk], [x for x in diff if (key(x[0]), x[1].upper()) != (nk, k)]
+        if p["decision"] == "same":
+            same.append([p["ledger"], p["key"]])
+        elif p["decision"] == "different":
+            diff.append([p["ledger"], p["key"]])
+        note(f"party:{nk}", p["decision"], before)
+    for k, answer in timing.items():
+        note(f"timing:{k}", answer, times.get(k, ""))
+        times.pop(k, None)
+        if answer:
+            times[k] = answer
+    return {**r, "same_party": same, "not_same": diff, "timing": times, "decided": who}
+
+
+def view(doc: dict) -> dict:
+    """What the page shows. Ledger rows stay on the server; the workbook has them."""
+    out = {**public(doc), "rules": doc.get("rules") or {}, "result": None, "roles": tdsreco.ROLES, "fields": tdsreco.FIELD_LABELS}
+    res = get_json(f"tds/{doc['id']}/result.json") if doc.get("has_result") else None
+    if res:
+        keep = ("status", "missing", "tables", "covered_to", "covered_by", "sources", "totals", "counts", "adjustments", "flags", "checks",
+                "reviews", "expected_tds", "unplaced", "unknown_pairs")
+        out["result"] = {k: res[k] for k in keep if k in res}
+        cols = ("status", "party", "tan", "ledger", "tax", "in_period", "later", "matched", "timing", "only_books", "excess", "only_tax", "short", "confirm_books", "confirm_tax", "alias_books", "alias_tax", "note")
+        if res["status"] == "done":
+            out["result"].update(review_items=review_items(res), review_note=REVIEW_NOTE)
+        out["result"]["lines"] = [{k: x[k] for k in cols} for x in res.get("lines", [])]
+    return out
+
+
+def workbook(doc: dict) -> bytes:
+    res = get_json(f"tds/{doc['id']}/result.json")
+    if not res or res.get("status") != "done":
+        raise FileNotFoundError("the result is no longer stored")
+    return build_workbook(res)

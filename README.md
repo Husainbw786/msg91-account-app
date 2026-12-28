@@ -1,6 +1,6 @@
 # Ledger Reconciliation (Walkover finance team)
 
-A web app for Walkover's accounts team. It answers two questions:
+A web app for Walkover's accounts team. It answers three questions (the left sidebar has one entry for each):
 
 - **Two-party reconciliation.** Do Walkover's books agree with a customer's (or vendor's) books? Upload Walkover's
   ledger and the counterparty's ledger (Excel, CSV, PDF or a Google Sheets link). The app shows, in plain words:
@@ -14,6 +14,11 @@ A web app for Walkover's accounts team. It answers two questions:
   year) is available for checking.
 - **Payment check.** Walkover's ledger only: each invoice against the payment received for it, at 2% or 10% TDS
   or in full, with Remaining filled in.
+- **TDS Reconciliation.** Does the TDS receivable ledger agree with Form 26AS? Upload one or more 26AS / TDS sheets and
+  the ledger (Excel, CSV or Google Sheets links). Every rupee is matched or put in a named bucket, with proposed entries,
+  likely keying errors, duplicates and credits that are not final. Uncertain party names and later entries are never matched
+  by themselves: the user confirms them on the page. Arithmetic checks are shown apart from the accounting review. The Excel
+  download starts with the Final Reconciled Receivable and has live formulas.
 
 **How it works, in one line.** The file is read by rules first (AI only when the reading is in doubt). Every amount
 is copied from the cells by code; AI never types a number. The reconciliation itself is pure maths.
@@ -159,6 +164,9 @@ Embarko runs `python main.py` (binds `0.0.0.0:$PORT`) with dependencies from `re
 | `recon/simple.py` | The simple result: balances, reasons, still to be received; the two-sheet Excel |
 | `recon/health.py` | Warnings that a balanced result may still be wrong |
 | `recon/paycheck.py` | Payment check (registers and ledgers) |
+| `app/tds.py` | TDS reconciliations: stored like payment checks (kind `tds` in the checks collection), so no new table or setting is needed |
+| `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_excel.py` | TDS reconciliation: read sheets and find tables; match and balance; the workbook |
+| `recon/tdsreco_ai.py` | Optional AI for TDS (unfamiliar headings, brand names), direct to Anthropic with `ANTHROPIC_API_KEY`; never viaSocket. Without the key the user picks columns and names |
 | `main.py`, `deploy/embarko_deploy.sh` | Hosting entry point and deploy script |
 
 ## Pipeline (one module per stage)
@@ -185,5 +193,5 @@ rules, a simulated AI and auto reading, swapped uploads and ledgers of different
 
 ## Next
 
-See [docs/IDEAS.md](docs/IDEAS.md): parked features (TDS caught up on a later invoice, opening advance against
+Bugs found in the two older features and not fixed: [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md). See [docs/IDEAS.md](docs/IDEAS.md): parked features (TDS caught up on a later invoice, opening advance against
 short payments, not keeping customer data) and bugs to fix (F1: a short Walkover export lists no invoices).
