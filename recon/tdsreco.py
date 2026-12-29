@@ -189,7 +189,7 @@ def build_records(tables: list[dict], ai: Optional[dict] = None) -> dict:
         opening = next((c for c in ctrl if re.search("opening", c["label"], re.I)), None)
         closing = next((c for c in ctrl if re.search("closing", c["label"], re.I)), None)
         printed = next((c for c in ctrl if re.search("total", c["label"], re.I)), None)
-        info = {"id": t["id"], "file": t["file"], "sheet": t["sheet"], "section": t["title"], "role": role, "role_by": by,
+        info = {"id": t["id"], "slot": t["role"], "file": t["file"], "sheet": t["sheet"], "section": t["title"], "role": role, "role_by": by,
                 "cols": cols, "cols_by": t["cols_by"], "records": len(recs), "lines": sum(len(x["txns"]) for x in recs),
                 "total": total, "hidden": t["hidden"], "opening": 0,
                 "columns": [{"col": c, "label": h, "samples": _samples(t, c)} for c, h in _all_columns(t)]}
@@ -847,6 +847,9 @@ def reconcile(files: list[dict], rules: Optional[dict] = None, setup: Optional[d
     rec = build_records(tables, assist.layouts(doubtful) if assist and doubtful else None)
     out = {"rules": rules, "tables": rec["tables"]}
     missing = [w for k, w in (("tax", "a 26AS / TDS sheet"), ("books", "the TDS receivable ledger")) if not rec[k]]
+    if {f.get("role") for f in files} & {"gov", "giddh"}:       # every file that was sent must have been read
+        got = {x["slot"] for x in rec["tax"] + rec["books"]}
+        missing = [f"any TDS amounts in the {SLOTS[f['role']]} ({f['name']})" for f in files if f.get("role") in SLOTS and f["role"] not in got]
     if missing:
         return {**out, "status": "needs_columns", "missing": missing}
     m = match_parties(rec, rules)

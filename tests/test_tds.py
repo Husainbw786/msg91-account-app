@@ -480,3 +480,83 @@ def test_api_needs_only_the_three_files(client):
     P = d["result"]["report"]
     assert P["totals"]["gov"] == 2840000 and P["totals"]["giddh"] == 2690000 and P["totals"]["sheets_differ"] == 3 and d["summary"]["giddh"] == 2690000
     assert "by" not in d["result"]["cross"]
+
+
+# ------------------------------------------------------------------------------------------------ never stuck, and AI only as a last resort
+def send3(client, *fs):
+    r = client.post("/api/tds", data={"meta": json.dumps({"roles": [x["role"] for x in fs]})}, files=[("files", (x["name"], x["data"])) for x in fs])
+    assert r.status_code == 200, r.text
+    return client.get(f"/api/tds/{r.json()['id']}").json()
+
+
+def test_all_three_files_are_received_and_read(client):
+    d = send3(client, *three(giddh=OTHER))
+    assert [(x["label"], x["file"], x["rows"]) for x in d["result"]["report"]["read"]] == [("Government 26AS", "form.csv", 3), ("Giddh TDS working sheet", "working.csv", 4), ("TDS receivable ledger", "ledger.csv", 3)]
+    assert d["seconds"] < 5 and d["result"]["report"]["ai"] is False
+
+
+@pytest.mark.parametrize("slot,label", [("gov", "Government 26AS"), ("giddh", "Giddh TDS working sheet"), ("books", "TDS receivable ledger")])
+def test_a_file_that_cannot_be_read_is_named_not_skipped(client, slot, label):
+    fs = [{**x, "data": b"alpha,beta\nfoo,bar\n", "name": "odd.csv"} if x["role"] == slot else x for x in three()]
+    d = send3(client, *fs)
+    assert d["status"] == "needs_columns" and d["result"]["missing"] == [f"any TDS amounts in the {label} (odd.csv)"]
+
+
+def test_a_run_that_takes_too_long_is_stopped(client, monkeypatch):
+    import threading
+    from app import tds
+    gate = threading.Event()
+    monkeypatch.setattr(tds, "LIMIT", 0.2)
+    monkeypatch.setattr(tds.tdsreco, "reconcile", lambda *a, **k: gate.wait(5) and {})
+    d = send3(client, *three())
+    gate.set()
+    assert d["status"] == "failed" and "stopped" in d["error"]
+    monkeypatch.undo()
+    assert not tds._one_at_a_time.locked()                                   # the next one is not blocked
+
+
+def test_waiting_for_another_run_ends_too(client, monkeypatch):
+    from app import tds
+    monkeypatch.setattr(tds, "LIMIT", 0.1)
+    with tds._one_at_a_time:
+        d = send3(client, *three())
+    assert d["status"] == "failed" and "busy" in d["error"]
+
+
+def test_a_run_interrupted_by_a_restart_does_not_stay_working(client):
+    from app import tds
+    from app.store import get_store
+    d = send3(client, *three())
+    doc = {**get_store().get(tds.COLL, d["id"]), "status": "working"}
+    get_store().put(tds.COLL, d["id"], doc)                                  # just started: still working
+    assert client.get(f"/api/tds/{d['id']}").json()["status"] == "working"
+    get_store().put(tds.COLL, d["id"], {**doc, "updated_at": "2026-01-01T00:00:00"})
+    got = client.get(f"/api/tds/{d['id']}").json()
+    assert got["status"] == "failed" and "interrupted" in got["error"] and [x["status"] for x in client.get("/api/tds").json()] == ["failed"]
+    assert client.post(f"/api/tds/{d['id']}/settings", json={}).status_code == 200                       # and it can be run again
+    assert client.get(f"/api/tds/{d['id']}").json()["status"] == "done"
+
+
+def test_ai_is_asked_only_when_a_sheet_cannot_be_read(client, monkeypatch):
+    from app import tds
+    asked = []
+
+    class Slow:
+        def layouts(self, tables):
+            asked.append(len(tables))
+            raise TimeoutError("no answer")
+
+        def names(self, *a):
+            pytest.fail("names were sent to AI")
+
+    monkeypatch.setattr(tds, "assistant", lambda: Slow())
+    assert send3(client, *three(giddh=OTHER))["status"] == "done" and not asked                          # readable files: AI is not called at all
+    d = send3(client, *[{**x, "data": b"alpha,beta\nfoo,12\nbar,30\n"} if x["role"] == "giddh" else x for x in three()])
+    assert d["status"] == "needs_columns" and asked == [1]                                               # asked once; no answer: the user picks the columns
+
+
+def test_the_ai_fallback_has_a_time_limit(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.delenv("RECON_AI", raising=False)
+    a = tdsreco_ai.assistant()
+    assert a.backend.client.timeout == tdsreco_ai.AI_SECONDS == 30 and a.backend.client.max_retries == 0 and a.names([1], [1]) == []
