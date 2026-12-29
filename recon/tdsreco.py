@@ -825,11 +825,8 @@ def expected_tds(rec: dict) -> dict:
 
 
 # ================================================================================================ entry point
-def reconcile(files: list[dict], rules: Optional[dict] = None, setup: Optional[dict] = None, assist: Any = None) -> dict:
-    """files: [{name, data (bytes), role ('', 'tds', 'books', or the upload field: 'gov', 'giddh', 'books')}].  setup: {table id: {role, cols}} chosen by the user.
-    assist: optional object with layouts(tables) and names(ask, free), see recon/tdsreco_ai.py.
-    Returns a JSON-ready dict; status 'needs_columns' when the 26AS or the ledger could not be recognised."""
-    rules = {"tolerance": 100, "covered_to": None, "ignore_parties": [], "same_party": [], "not_same": [], "timing": {}, "decided": {}, **(rules or {})}
+def load(files: list[dict], setup: Optional[dict] = None, assist: Any = None) -> tuple[list, dict]:
+    """The files as read (cells of every sheet), and the records found in them."""
     read = []
     for f in files:
         try:
@@ -845,6 +842,15 @@ def reconcile(files: list[dict], rules: Optional[dict] = None, setup: Optional[d
                 t["child"] = t["child"] if s["role"] == "tax_statement" else None
     doubtful = [t for t in tables if t["unknown"] and not t.get("set_role")]
     rec = build_records(tables, assist.layouts(doubtful) if assist and doubtful else None)
+    return read, rec
+
+
+def reconcile(files: list[dict], rules: Optional[dict] = None, setup: Optional[dict] = None, assist: Any = None) -> dict:
+    """files: [{name, data (bytes), role ('', 'tds', 'books', or the upload field: 'gov', 'giddh', 'books')}].  setup: {table id: {role, cols}} chosen by the user.
+    assist: optional object with layouts(tables) and names(ask, free), see recon/tdsreco_ai.py.
+    Returns a JSON-ready dict; status 'needs_columns' when the 26AS or the ledger could not be recognised."""
+    rules = {"tolerance": 100, "covered_to": None, "ignore_parties": [], "same_party": [], "not_same": [], "timing": {}, "decided": {}, **(rules or {})}
+    _, rec = load(files, setup, assist)
     out = {"rules": rules, "tables": rec["tables"]}
     missing = [w for k, w in (("tax", "a 26AS / TDS sheet"), ("books", "the TDS receivable ledger")) if not rec[k]]
     if {f.get("role") for f in files} & {"gov", "giddh"}:       # every file that was sent must have been read

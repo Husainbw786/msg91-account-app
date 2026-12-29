@@ -31,6 +31,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from recon import paycheck
 
+from recon.tdsreceivable import FIELDS as TDS_UPLOADS
 from recon.tdsreco import FIELD_LABELS as TDS_FIELDS, ROLES as TDS_ROLES, SLOTS as TDS_SLOTS
 
 from . import auth, checks, gsheets, runs, tds
@@ -422,7 +423,7 @@ class TdsLink(BaseModel):
 
 class TdsMeta(BaseModel):
     name: str = ""
-    roles: list[str] = Field(default_factory=list)              # one per uploaded file: "gov", "giddh" or "books" (the upload fields), or "" / "tds"
+    roles: list[str] = Field(default_factory=list)              # one per uploaded file: "gov" and "giddh" (the two upload fields)
     links: list[TdsLink] = Field(default_factory=list, max_length=TDS_MAX_FILES)
     rules: TdsRules = Field(default_factory=TdsRules)
 
@@ -448,7 +449,7 @@ async def create_tds(background: BackgroundTasks, meta: str = Form("{}"), files:
         raise HTTPException(400, f"Check the settings: {exc.errors()[0]['msg']}")
     files = [f for f in files if f.filename]
     if not files and not m.links:
-        raise HTTPException(400, "Add your TDS sheets and the TDS receivable ledger.")
+        raise HTTPException(400, "Add the Government 26AS and the Giddh TDS working sheet.")
     if len(files) + len(m.links) > TDS_MAX_FILES:
         raise HTTPException(400, f"Add at most {TDS_MAX_FILES} files.")
     got, size = [], 0
@@ -466,12 +467,12 @@ async def create_tds(background: BackgroundTasks, meta: str = Form("{}"), files:
         if f["role"] not in ("", "tds", *TDS_SLOTS):
             f["role"] = ""
     used = [f["role"] for _, f in got]
-    if "gov" in used or "giddh" in used:                         # the three upload fields: all required, one file each, never the same file twice
-        for k in TDS_SLOTS:
+    if "gov" in used or "giddh" in used:                         # the two upload fields: both required, one file each, never the same file twice
+        for k in TDS_UPLOADS:
             if k not in used:
                 raise HTTPException(400, f"Add the {TDS_SLOTS[k]}.")
-        if len(used) > len(set(used)):
-            raise HTTPException(400, "Add one file in each field.")
+        if len(used) > len(TDS_UPLOADS):
+            raise HTTPException(400, "Only two files are needed: the Government 26AS and the Giddh TDS working sheet. Refresh the page and upload those.")
         for i, (data, f) in enumerate(got):
             twin = next((g for d, g in got[:i] if d == data), None)
             if twin:
@@ -555,12 +556,11 @@ def download_tds(tds_id: str, request: Request):
     if doc.get("status") != "done":
         raise HTTPException(404, "Result not ready")
     try:
-        data = tds.workbook(doc)
+        data, fname = tds.workbook(doc)
     except FileNotFoundError as exc:
         raise HTTPException(404, f"Report not available: {exc}")
-    fname = re.sub(r"[^A-Za-z0-9]+", "_", doc.get("name") or "").strip("_") or "result"
     return Response(data, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    headers={"Content-Disposition": f'attachment; filename="TDS_Reconciliation_{fname}.xlsx"'})
+                    headers={"Content-Disposition": f'attachment; filename="{fname}"'})
 
 
 # ------------------------------------------------------------------------ frontend
