@@ -357,7 +357,8 @@ def match_parties(rec: dict, rules: dict) -> dict:
         whole, ours = _whole(base), _whole(_copies(giddh)[0])
         only_giddh = [(ours, whole)]
         cross = {"gov": sum(p["tax"] for p in whole["p"].values()), "giddh": sum(p["tax"] for p in ours["p"].values()), "gov_file": whole["file"], "giddh_file": ours["file"],
-                 "gov_parties": len(whole["p"]), "giddh_parties": len(ours["p"]), "differ": 0}
+                 "gov_parties": len(whole["p"]), "giddh_parties": len(ours["p"]), "differ": 0,
+                 "by": {k: {f: p[f] for f in ("name", "tan", "tax")} for k, p in ours["p"].items()}}
     parties: dict = {}
 
     def put(p):
@@ -618,7 +619,7 @@ def settle(rec: dict, m: dict, rules: dict, proposals: Optional[list] = None) ->
         T, inn, lat = p["tax"] if p else 0, [e for e in es if not late(e)], [e for e in es if late(e)]
         if not es and not T:
             continue
-        x = {"party": p["name"] if p else es[0]["official"] or es[0]["name"], "tan": p["tan"] if p else es[0]["tan"],
+        x = {"key": p["key"] if p else "", "party": p["name"] if p else es[0]["official"] or es[0]["name"], "tan": p["tan"] if p else es[0]["tan"],
              "ledger": "; ".join(dict.fromkeys(e["name"] + (f" ({e['user']})" if e["user"] else "") for e in es)),
              "by_sheet": p["by_sheet"] if p else {}, "gross": p["gross"] if p else 0, "tax": T, "in_period": total(inn), "later": total(lat),
              **dict.fromkeys((*BUCKETS, "book", "reverse", "hold"), 0),

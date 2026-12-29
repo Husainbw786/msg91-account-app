@@ -9,6 +9,7 @@ import zipfile
 from xml.sax.saxutils import escape
 
 from .tdsreco import LATE, ROLES, inr
+from .tdsreco_report import GROUPS, mismatches
 
 TITLE, HEAD, AMT, DATE, BOLD, SUM, OK, AMBER, RED, GREY, WRAP, BLUE, NOTE = range(1, 14)
 PLAIN = 20                                    # plain text, aligned to the top like the wrapped cells
@@ -186,6 +187,10 @@ def build_workbook(R: dict) -> bytes:
     grid("To Confirm", [("Type", 13), ("Decision", 26), ("Name in ledger", 44), ("Ledger amount", 16), ("Deductor in 26AS", 44), ("TAN", 13), ("26AS credit in question", 18), ("Why it is asked", 52),
                         ("If yes (same party / includes the credit)", 42), ("If no", 42), ("Decided by", 26)], conf)
     sheets.insert(1, sheets.pop())
+    grid("Party Mismatches", [("Reason", 28), ("Party", 46), ("TAN", 14), ("Name in ledger", 44), ("Government 26AS", 17), ("Giddh sheet", 17), ("Ledger", 17), ("Ledger less Government", 19), ("Remark", 90)],
+         [[T(GROUPS[r["group"]], AMBER if r["group"] in ("timing", "name", "sheets") else RED), T(r["party"]), T(r["tan"]), T(r["ledger"]), A(r["gov"]), A(r["giddh"]) if R.get("cross") else None, A(r["booked"]),
+           F(f"G{i}-E{i}", r["diff"]), T(r["note"], WRAP)] for i, r in enumerate(mismatches(R), 2)], range(4, 8))
+    sheets.insert(2, sheets.pop())
 
     def part(name, keep, amounts):
         grid(name, [("Status", 38), ("Deductor", 44), ("TAN", 13), ("Name in ledger", 44), *((a, 17) for a, _ in amounts), ("How it was matched", 34), ("Remark", 80)],
@@ -249,7 +254,7 @@ def _final_sheet(R: dict, period: str) -> tuple:
         data.append(("Opening balance", "Opening balance brought forward (earlier years)", "", "", t["opening"], 0, 0, 0, 0, 0, t["opening"], 0, 0, "Earlier years. Not compared with this 26AS."))
     if t["left_out"]:
         data.append(("Left out", "Parties left out by your setting", "", "", t["left_out"], 0, 0, 0, 0, 0, t["left_out"], 0, 0, "Not reconciled."))
-    top = 21                                                          # heading row of the party table
+    top = 23                                                          # heading row of the party table
     first, last = top + 1, top + len(data)
     rng = lambda c: f"SUM({c}{first}:{c}{last})"                     # noqa: E731
     tot = [sum(d[i] for d in data) for i in range(4, 13)]
@@ -271,6 +276,9 @@ def _final_sheet(R: dict, period: str) -> tuple:
     line("   of which to be confirmed (party or timing)", F(rng("K"), conf))
     line("   of which on hold: no 26AS support, earlier years or left out", F(rng("L"), hold))
     line("26AS credits not included until confirmed", F(rng("N"), later))
+    line("Total TDS as per Government 26AS", F(rng("M"), tax, SUM), 1)
+    if R.get("cross"):
+        line("Total TDS as per Giddh working sheet (compared only, not added)", A(R["cross"]["giddh"]))
     rows += [[], [T("Arithmetic validation", BOLD), None, None, None, T("Passed" if good else "FAILED", OK if good else RED), T("The figures add up. This does not prove that dates, parties or invoices are right.", NOTE)],
              [T("Accounting review", BOLD), None, None, None, T("Needed", AMBER), T("See section B of the Reconciliation sheet for the open items.", NOTE)],
              [T("Expected TDS", BOLD), None, None, None, T("Not determined", AMBER), T(R["expected_tds"]["why"] + " Whether each deductor cut the right TDS has not been checked.", NOTE)], []]

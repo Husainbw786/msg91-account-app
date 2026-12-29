@@ -749,9 +749,8 @@ function bindCheck(c) {
 route();
 
 // ------------------------------------------------------------------ TDS reconciliation
-const TDS_SLOTS = [["gov", "Government Portal TDS Sheet (Form 26AS)", "The statement downloaded from the government portal. All TDS credits are taken from this file."],
-                   ["giddh", "Giddh TDS Working Sheet", "Compared with the Government sheet. It is never added to it."],
-                   ["books", "TDS Receivable Ledger", "The ledger from your books."]];
+const TDS_SLOTS = [["gov", "Government Portal TDS Sheet (Form 26AS)"], ["giddh", "Giddh TDS Working Sheet"], ["books", "TDS Receivable Ledger"]];
+
 const rupees = p => plain(p / 100);
 
 function tdsBadge(d) {
@@ -765,216 +764,118 @@ function tdsBadge(d) {
   return x.to_confirm ? `<span class="badge amber">${x.to_confirm} to confirm</span>` : '<span class="badge grey">Ready for review</span>';
 }
 
-// The settings shared by the upload form and the result page.
-function tdsRuleFields(r) {
-  return `<div class="grid2">
-      <div><label for="tupto">26AS covers up to <span class="muted small">(optional; worked out from the dates)</span></label>
-        <input type="date" id="tupto" value="${esc(r.covered_to || "")}"></div>
-      <div><label for="ttol">Ignore differences up to ₹</label><input type="number" id="ttol" min="0" max="1000" step="0.01" value="${(r.tolerance ?? 100) / 100}"></div>
-      <div><label for="tskip">Leave out these parties <span class="muted small">(one per line)</span></label>
-        <textarea id="tskip" placeholder="Test Customer">${esc((r.ignore_parties || []).join("\n"))}</textarea></div>
-      <div><label for="tsame">Same party, two names <span class="muted small">(ledger name = 26AS name or TAN, one per line)</span></label>
-        <textarea id="tsame" placeholder="Swiggy = Bundl Technologies Private Limited">${esc((r.same_party || []).map(p => p.join(" = ")).join("\n"))}</textarea></div>
-    </div>`;
-}
-function tdsRulesFromForm() {
-  const list = id => document.getElementById(id).value.split("\n").map(s => s.trim()).filter(Boolean);
-  const same = list("tsame").map(l => { const i = l.indexOf("="); return i < 0 ? [l, ""] : [l.slice(0, i).trim(), l.slice(i + 1).trim()]; });
-  const bad = same.find(p => !p[0] || !p[1]);
-  if (bad) throw new Error(`Write "${bad[0] || bad[1]}" as: ledger name = 26AS name`);
-  const tol = document.getElementById("ttol").value;
-  return { tolerance: tol === "" ? 1 : Number(tol), covered_to: document.getElementById("tupto").value || null, ignore_parties: list("tskip"), same_party: same };
-}
-
 async function renderTdsHome() {
-  const slots = {};                                      // role -> {name, size, file} or {name, url}
+  const slots = {};                                      // role -> File
   $app.innerHTML = `<h1>TDS Reconciliation</h1>
-  <p class="muted">Every rupee is matched or put under a named reason. Uncertain party names and later entries are left for you to confirm, and the Excel workbook starts with the final reconciled receivable.</p>
+  <p class="muted">Upload the three files and click Reconcile. Excel or CSV.</p>
   <div class="panel">
-    <h2>New TDS reconciliation</h2>
     <form id="tdsform">
-      <label for="tname">Name <span class="muted small">(optional, e.g. Q1 FY26-27)</span></label>
-      <input type="text" id="tname" maxlength="200" placeholder="e.g. Q1 FY26-27">
-      ${TDS_SLOTS.map(([k, title, hint], i) => `<div class="slot" data-slot="${k}"><div class="slothead"><label for="tf-${k}">${i + 1}. ${title}</label><span class="badge grey" data-state></span></div>
-        <p class="small muted">${hint}</p>
+      ${TDS_SLOTS.map(([k, title], i) => `<div class="slot" data-slot="${k}"><div class="slothead"><label for="tf-${k}">${i + 1}. ${title}</label><span class="badge grey" data-state></span></div>
         <input type="file" id="tf-${k}" accept=".xlsx,.xls,.xlsm,.csv">
-        <div class="row slotlink"><input type="text" id="tl-${k}" aria-label="Google Sheets link for ${title}" placeholder="or paste a Google Sheets link">
-          <button type="button" class="secondary" data-link>Use link</button></div>
         <div class="row slotfile" hidden><span class="name"></span><span class="small muted" data-size></span><div class="spacer"></div>
-          <button type="button" class="secondary" data-replace aria-label="Replace ${title}">Replace</button><button type="button" class="secondary" data-remove aria-label="Remove ${title}">Remove</button></div>
-        <div class="small neg" data-err role="alert"></div></div>`).join("")}
-      <p class="small muted">All three files are required. Excel, CSV or a Google Sheet shared as "Anyone with the link can view".</p>
-      <details><summary>Settings</summary>${tdsRuleFields({})}</details>
-      <div class="row" style="margin-top:14px"><button type="submit" id="tgo" disabled>Reconcile</button><span id="tmsg" class="muted"></span></div>
+          <button type="button" class="secondary" data-replace aria-label="Replace ${title}">Replace</button><button type="button" class="secondary" data-remove aria-label="Remove ${title}">Remove</button></div></div>`).join("")}
+      <div class="row" style="margin-top:16px"><button type="submit" id="tgo" disabled>Reconcile</button><span id="tmsg" class="muted" role="status"></span></div>
     </form>
   </div>
   <div class="panel"><h2>Recent</h2><div id="trecent" class="muted">Loading…</div></div>`;
   const msg = document.getElementById("tmsg"), go = document.getElementById("tgo");
-  const say = (t, bad) => { msg.innerHTML = bad ? `<span class="neg">${esc(t)}</span>` : esc(t); };
-  const boxOf = k => document.querySelector(`[data-slot="${k}"]`);
   const draw = () => {
     TDS_SLOTS.forEach(([k]) => {
-      const x = slots[k], box = boxOf(k), q = sel => box.querySelector(sel);
-      q("input[type=file]").hidden = q(".slotlink").hidden = !!x; q(".slotfile").hidden = !x;
-      q(".slotfile .name").textContent = x ? x.name : ""; q("[data-size]").textContent = x && x.file ? `${Math.max(1, Math.round(x.size / 1024))} KB` : "";
+      const x = slots[k], q = sel => document.querySelector(`[data-slot="${k}"] ${sel}`);
+      q("input").hidden = !!x; q(".slotfile").hidden = !x;
+      q(".name").textContent = x ? x.name : ""; q("[data-size]").textContent = x ? `${Math.max(1, Math.round(x.size / 1024))} KB` : "";
       q("[data-state]").textContent = x ? "Added" : "Required"; q("[data-state]").className = `badge ${x ? "green" : "grey"}`;
-      box.classList.toggle("filled", !!x);
+      document.querySelector(`[data-slot="${k}"]`).classList.toggle("filled", !!x);
     });
-    const need = TDS_SLOTS.filter(([k]) => !slots[k]).map(x => x[1]);
-    go.disabled = need.length > 0;
-    say(need.length ? `Still needed: ${need.join(", ")}` : "All three files are ready.");
-  };
-  const fail = (k, t) => { boxOf(k).querySelector("[data-err]").textContent = t; };
-  const put = (k, x) => {
-    const other = TDS_SLOTS.find(([o]) => o !== k && slots[o] && (x.url ? slots[o].url === x.url : slots[o].file && slots[o].name === x.name && slots[o].size === x.size && slots[o].file.lastModified === x.file.lastModified));
-    if (other) return fail(k, `This file is already in "${other[1]}". Choose a different file.`);
-    if (x.file && !/\.(xlsx|xls|xlsm|csv)$/i.test(x.name)) return fail(k, `${x.name} is not an Excel or CSV file.`);
-    fail(k, ""); slots[k] = x; draw();
-  };
-  const useLink = k => {
-    const el = document.getElementById(`tl-${k}`), v = el.value.trim();
-    if (!v) return true;
-    if (!/^https:\/\/docs\.google\.com\/spreadsheets\//.test(v)) { fail(k, "Paste a Google Sheets link that starts with https://docs.google.com/spreadsheets/"); return false; }
-    put(k, { name: v, url: v });
-    if (!slots[k]) return false;
-    el.value = ""; return true;
+    go.disabled = !TDS_SLOTS.every(([k]) => slots[k]);
+    msg.textContent = "";
   };
   TDS_SLOTS.forEach(([k]) => {
-    const box = boxOf(k), pick = box.querySelector("input[type=file]"), q = sel => box.querySelector(sel);
-    pick.onchange = () => { const f = pick.files[0]; if (f) put(k, { name: f.name, size: f.size, file: f }); pick.value = ""; };   // cancelling keeps the file that is there
+    const pick = document.getElementById(`tf-${k}`), q = sel => document.querySelector(`[data-slot="${k}"] ${sel}`);
+    pick.onchange = () => { if (pick.files[0]) { slots[k] = pick.files[0]; draw(); } pick.value = ""; };     // cancelling keeps the file that is there
     pick.ondragover = () => pick.classList.add("over");
     pick.ondragleave = pick.ondrop = () => pick.classList.remove("over");
-    q("[data-link]").onclick = () => useLink(k);
-    q("[data-replace]").onclick = () => { if (slots[k].url) { document.getElementById(`tl-${k}`).value = slots[k].url; delete slots[k]; draw(); document.getElementById(`tl-${k}`).focus(); } else pick.click(); };
-    q("[data-remove]").onclick = () => { delete slots[k]; fail(k, ""); draw(); };
+    q("[data-replace]").onclick = () => pick.click();
+    q("[data-remove]").onclick = () => { delete slots[k]; draw(); };
   });
   draw();
   document.getElementById("tdsform").onsubmit = async ev => {
     ev.preventDefault();
-    if (!TDS_SLOTS.every(([k]) => slots[k] || (useLink(k) && slots[k]))) return;
-    try {
-      const have = TDS_SLOTS.map(([k]) => ({ role: k, ...slots[k] })), up = have.filter(x => x.file), fd = new FormData();
-      fd.append("meta", JSON.stringify({ name: document.getElementById("tname").value, roles: up.map(x => x.role),
-        links: have.filter(x => x.url).map(x => ({ url: x.url, role: x.role })), rules: tdsRulesFromForm() }));
-      up.forEach(x => fd.append("files", x.file, x.name));
-      go.disabled = true; msg.innerHTML = '<span class="spinner"></span>Uploading…';
-      const r = await api("/api/tds", { method: "POST", body: fd });
-      location.hash = `#/tds/${r.id}`;
-    } catch (e) { if (e.message !== "signin") { say(e.message, true); go.disabled = false; } }
+    const fd = new FormData();
+    fd.append("meta", JSON.stringify({ roles: TDS_SLOTS.map(([k]) => k) }));
+    TDS_SLOTS.forEach(([k]) => fd.append("files", slots[k], slots[k].name));
+    go.disabled = true; msg.innerHTML = '<span class="spinner"></span>Uploading…';
+    try { location.hash = `#/tds/${(await api("/api/tds", { method: "POST", body: fd })).id}`; }
+    catch (e) { if (e.message !== "signin") { msg.innerHTML = `<span class="neg">${esc(e.message)}</span>`; go.disabled = false; } }
   };
   try {
     const list = await api("/api/tds"), el = document.getElementById("trecent");
     if (!el) return;
     if (!list.length) { el.textContent = "No TDS reconciliations yet."; return; }
     el.classList.remove("muted");
-    el.innerHTML = `<div style="overflow-x:auto"><table><thead><tr><th>Name</th><th>Files</th><th>Started</th><th>By</th><th>Result</th><th class="num">Ledger</th><th class="num">26AS</th></tr></thead><tbody>
-      ${list.map(d => `<tr><td><a href="#/tds/${esc(d.id)}">${esc(d.name)}</a></td><td class="small">${d.files.map(f => esc(f.name)).join("<br>")}</td>
-        <td>${esc((d.created_at || "").slice(0, 16).replace("T", " "))}</td><td class="small">${esc(d.created_by)}</td><td>${tdsBadge(d)}</td>
-        <td class="num">${d.summary ? rupees(d.summary.books) : ""}</td><td class="num">${d.summary ? rupees(d.summary.tax) : ""}</td></tr>`).join("")}</tbody></table></div>`;
+    const money = (d, k) => d.summary && d.summary[k] != null ? rupees(d.summary[k]) : "";
+    el.innerHTML = `<div style="overflow-x:auto"><table><thead><tr><th>Started</th><th>Files</th><th>By</th><th>Result</th><th class="num">Government</th><th class="num">Ledger</th><th class="num">Final receivable</th></tr></thead><tbody>
+      ${list.map(d => `<tr><td><a href="#/tds/${esc(d.id)}">${esc((d.created_at || "").slice(0, 16).replace("T", " "))}</a></td><td class="small">${d.files.map(f => esc(f.name)).join("<br>")}</td>
+        <td class="small">${esc(d.created_by)}</td><td>${tdsBadge(d)}</td><td class="num">${money(d, "tax")}</td><td class="num">${money(d, "books")}</td><td class="num">${money(d, "final")}</td></tr>`).join("")}</tbody></table></div>`;
   } catch (e) { /* handled */ }
 }
 
-const TDS_GROUPS = [["Timing to confirm", s => s.startsWith("Potential timing")], ["Party to confirm", s => s.startsWith("Party match")], ["Partially matched", s => s.startsWith("Partially")], ["In 26AS, not in books", s => s.startsWith("In 26AS")], ["In books, not in 26AS", s => s.startsWith("In books")],
-                    ["Awaiting next 26AS", s => s.startsWith("Awaiting")], ["Matched", s => s.startsWith("Matched")]];
-const TDS_VIEW = { id: "", tab: "" };
-const TDS_ROWS = 300;                                    // rows drawn per tab; the workbook always has all of them
+const TDS_ROWS = 1000;                                   // rows drawn; the workbook always has all of them
 
 async function renderTds(id) {
   let d;
   try { d = await api(`/api/tds/${id}`); } catch (e) { if (e.message !== "signin") $app.innerHTML = `<div class="error">${esc(e.message)}</div>`; return; }
   if (location.hash !== `#/tds/${id}`) return;           // the user moved on while it loaded
-  let html = `<div class="row"><div><a href="#/tds">← All TDS reconciliations</a><h1>${esc(d.name)}</h1>
+  const R = d.result, done = R && R.status === "done" && d.status === "done";
+  let html = `<div class="row"><div><a href="#/tds">← TDS Reconciliation</a><h1>TDS Reconciliation result</h1>
       <div class="muted small">${d.files.map(f => esc(f.name)).join(" · ")} · started ${esc((d.created_at || "").slice(0, 16).replace("T", " "))} by ${esc(d.created_by)}</div></div>
-      <div class="spacer"></div>${tdsBadge(d)}</div><div style="margin-top:16px"></div>`;
+      <div class="spacer"></div>${done ? `<a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">Download Excel report</a>` : tdsBadge(d)}</div><div style="margin-top:16px"></div>`;
   if (d.status === "working") {
-    $app.innerHTML = html + `<div class="panel"><span class="spinner"></span>Reading the sheets, matching every entry and balancing…</div>`;
+    $app.innerHTML = html + `<div class="panel"><span class="spinner"></span>Reading the files and matching every entry…</div>`;
     pollTimer = setTimeout(() => renderTds(id), 1200);
     return;
   }
   if (d.error) html += `<div class="error">${esc(d.error)}</div>`;
-  const R = d.result;
-  if (R && R.status === "needs_columns") {
-    html += `<div class="info">Could not find ${R.missing.map(esc).join(" and ")}. Say what each sheet is and which column holds what, then read it again.</div>${tdsSheets(d, true)}`;
-  } else if (R && R.status === "done" && d.status === "done") {
-    html += tdsResult(d);
-  }
-  if (R || d.error) html += `<details class="panel"><summary><strong>Settings</strong> <span class="muted small">(period, tolerance, parties to leave out, same party under two names)</span></summary>
-    ${tdsRuleFields(d.rules)}<div class="row" style="margin-top:12px"><button class="secondary" id="tagain">Reconcile again</button><span id="tsmsg"></span></div></details>`;
+  else if (R && R.status === "needs_columns") {
+    html += `<div class="info">Could not find ${R.missing.map(esc).join(" and ")}. Say what each sheet is and which column holds what, then read it again.</div>${tdsSheets(d)}`;
+  } else if (done) html += tdsResult(d);
   $app.innerHTML = html;
   bindTds(d);
 }
 
+// Every figure and list here is prepared by the server (recon/tdsreco_report.py).
 function tdsResult(d) {
-  const R = d.result, t = R.totals, failed = R.checks.filter(c => !c.ok), ok = !failed.length && t.difference === 0;
-  const open = R.reviews.parties.concat(R.reviews.timing).filter(r => !r.decision).length;
-  const line = (label, v, cls = "") => `<tr class="${cls}"><td class="wrap">${label}</td><td class="num">${rupees(v)}</td></tr>`;
-  const n = k => R.lines.filter(x => x[k]).length;
-  const groups = TDS_GROUPS.map(([label, test]) => [label, R.lines.filter(x => test(x.status))]).filter(g => g[1].length);
-  const A = k => R.adjustments.filter(a => a.type === k);
-  const twoNames = R.unplaced.length ? `<div class="panel"><h2>Ledger names with no deductor in 26AS</h2>
-    <p class="small muted">If one of these is a brand or old name of a deductor, add it under Settings as "ledger name = 26AS name" and reconcile again.</p>
-    <table><thead><tr><th>Name in ledger</th><th class="num">Booked</th><th>Similar name or same amount in 26AS</th></tr></thead><tbody>
-    ${R.unplaced.map(u => `<tr><td class="wrap">${esc(u.name)}</td><td class="num">${rupees(u.amount)}</td><td class="wrap small muted">${u.near.map(esc).join(", ") || "None"}</td></tr>`).join("")}</tbody></table></div>` : "";
+  const P = d.result.report, t = P.totals, c = P.checks;
+  const tile = (label, v, sub, cls = "") => `<div class="tile ${cls}"><div class="k">${label}</div><div class="v">${v === null ? "Not uploaded" : rupees(v)}</div><div class="small">${sub}</div></div>`;
+  const table = (head, rows, max = 320) => `<div class="scroll" style="max-height:${max}px"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  const listed = x => `<tr><td>${esc(x.kind)}</td><td class="wrap">${esc(x.party)}</td><td class="num">${rupees(x.amount)}</td><td class="wrap small">${esc(x.detail)}</td></tr>`;
+  const LIST = '<th>What</th><th>Party</th><th class="num">Amount</th><th>Detail</th>';
   return `
-  <div class="grid2" style="margin-bottom:16px">
-    <div class="tile ${ok ? "ok" : "bad"}"><div class="k">Arithmetic check</div><div class="v">${ok ? "✓ Passed" : "Failed"}</div>
-      <div style="margin-top:6px">${ok ? `The figures add up: all ${R.checks.length} checks pass and the unexplained difference is ${rupees(0)}. This does not prove that dates, party names or invoices are right.`
-        : `${failed.length} of ${R.checks.length} checks failed. Do not rely on this result until you have looked at them below.`}</div></div>
-    <div class="tile warn"><div class="k">Accounting review</div><div class="v">${open ? `Needed: ${open} to confirm` : "Needed: approve the entries"}</div>
-      <div style="margin-top:6px">${open ? "Some party names or later entries are uncertain. They are not matched, and no entry is proposed for them, until you confirm." : "Nothing is waiting for confirmation. An accountant still has to approve the proposed entries."}
-        ${R.cross && R.cross.differ ? `The two TDS sheets differ for ${R.cross.differ} deductor${R.cross.differ === 1 ? "" : "s"}.` : ""}
-        <strong>Expected TDS: not determined.</strong></div></div>
+  ${c.ok ? "" : `<div class="error"><strong>The figures do not add up. Do not rely on this result.</strong> ${c.failed.map(f => `${esc(f.check)} (${esc(f.where)}): ${rupees(f.a)} against ${rupees(f.b)}`).join("; ")}</div>`}
+  ${P.warnings.map(w => `<div class="error">${esc(w)}</div>`).join("")}
+  <div class="tiles">
+    ${tile("TDS as per Government Portal", t.gov, `${t.gov_parties} deductors`)}
+    ${tile("TDS as per Giddh", t.giddh, t.giddh === null ? "No cross-check was done" : t.sheets_differ ? `${t.sheets_differ} deductor${t.sheets_differ === 1 ? " differs" : "s differ"} from Government` : "Agrees with Government", t.sheets_differ ? "warn" : "")}
+    ${tile("TDS booked in the ledger", t.ledger, "TDS Receivable balance")}
   </div>
-  ${tdsCross(d)}
-  ${R.flags.filter(f => ["Check the cutoff date", "Check the upload fields"].includes(f.kind)).map(f => `<div class="error" style="margin-bottom:16px">${esc(f.detail)}</div>`).join("")}
-  ${R.unknown_pairs.length ? `<div class="error">Not found in 26AS, so not used: ${R.unknown_pairs.map(esc).join("; ")}</div>` : ""}
-  <div class="row" style="margin-bottom:16px"><a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">Download Excel</a>
-    <span class="small muted">${R.covered_to ? `26AS covers up to ${dmy(R.covered_to)} (from ${esc(R.covered_by)}). Later ledger entries wait for the next 26AS.` : "The sheets are not dated, so all entries are compared."}</span></div>
-  <div class="grid2">
-    <div class="panel"><h2>Reconciliation</h2><table><tbody>
-      ${line("<strong>TDS receivable ledger</strong>", t.books)}
-      ${line(`Less: waiting for the next 26AS (${n("timing")})`, -t.timing)}${line(`Less: later entries, timing to confirm (${n("confirm_books")})`, -t.confirm_books)}${line(`Less: ledger entries, party to confirm (${n("alias_books")})`, -t.alias_books)}
-      ${line(`Less: booked, not reported by the deductor (${n("only_books")})`, -t.only_books)}
-      ${line(`Less: booked in excess (${n("excess")})`, -t.excess)}${line(`Add: in 26AS, not booked (${n("only_tax")})`, t.only_tax)}${line(`Add: booked short (${n("short")})`, t.short)}
-      ${line(`Add: 26AS credits, timing to confirm (${n("confirm_tax")})`, t.confirm_tax)}${line(`Add: 26AS credits, party to confirm (${n("alias_tax")})`, t.alias_tax)}
-      ${t.rounding ? line("Rounding", -t.rounding) : ""}${t.opening ? line("Less: opening balance (earlier years)", -t.opening) : ""}${t.left_out ? line("Less: parties left out", -t.left_out) : ""}
-      ${line("26AS", t.tax, "total")}${line("Difference", t.difference)}</tbody></table></div>
-    <div class="panel"><h2>Entries to post</h2>
-      <p class="small muted">Suggestions only. Confirm each one before posting; all of them are in the workbook. Nothing is proposed for items still to be confirmed.</p>
-      <table><thead><tr><th></th><th class="num">Entries</th><th class="num">Amount</th></tr></thead><tbody>
-      ${[["Book the credit", "Book", t.book], ["Reverse", "Reverse", t.reverse], ["On hold, follow up with the deductor", "Hold", t.hold]]
-        .map(([l, k, v]) => `<tr><td class="wrap">${l}</td><td class="num">${A(k).length}</td><td class="num">${rupees(v)}</td></tr>`).join("")}
-      <tr class="total"><td class="wrap">Final reconciled receivable${open ? " (provisional)" : ""}</td><td></td><td class="num">${rupees(t.adjusted)}</td></tr></tbody></table></div>
-  </div>
-  ${tdsReviews(R)}
-  <div class="panel"><h2>Accounting review</h2><p class="small muted">${esc(R.review_note)}</p>
-    <table><thead><tr><th>Item</th><th class="num">Count</th><th class="num">Amount</th><th>What is needed</th></tr></thead><tbody>
-    ${R.review_items.map(([a, c, p, w]) => `<tr><td class="wrap">${esc(a)}</td><td class="num">${c ?? ""}</td><td class="num">${p === null ? "" : rupees(p)}</td><td class="wrap small">${esc(w)}</td></tr>`).join("")}</tbody></table></div>
-  ${R.flags.length ? `<div class="panel"><h2>Look at these</h2><div class="scroll" style="max-height:300px"><table><thead><tr><th>What</th><th>Party</th><th class="num">Amount</th><th>Detail</th></tr></thead><tbody>
-    ${R.flags.map(f => `<tr><td><span class="badge ${/Reversed|after the covered/.test(f.kind) ? "grey" : "amber"}">${esc(f.kind)}</span></td><td class="wrap">${esc(f.party)}</td>
-      <td class="num">${rupees(f.amount)}</td><td class="wrap small">${esc(f.detail)}</td></tr>`).join("")}</tbody></table></div></div>` : ""}
-  ${twoNames}
-  <div class="panel"><div class="tabs" role="tablist" style="overflow-x:auto">${groups.map(([l, r]) => `<div class="tab" role="tab" tabindex="0" data-tab="${esc(l)}" style="white-space:nowrap">${esc(l)} (${r.length})</div>`).join("")}</div>
-    <div id="tdsrows"></div></div>
-  <details class="panel" ${failed.length ? "open" : ""}><summary><strong>Arithmetic checks</strong> <span class="muted small">(${R.checks.length - failed.length} of ${R.checks.length} pass)</span></summary>
-    ${R.checks.map(c => `<div class="check ${c.ok ? "ok" : "no"}"><span class="mark">${c.ok ? "✓" : "✗"}</span><div><strong>${esc(c.check)}</strong>
-      <div class="small muted">${esc(c.where)}: ${rupees(c.a)}${c.ok ? "" : ` against ${rupees(c.b)}`}</div></div></div>`).join("")}</details>
-  <details class="panel"><summary><strong>How the sheets were read</strong> <span class="muted small">(change a column if it is wrong)</span></summary>${tdsSheets(d, false)}</details>`;
-}
-
-// The Government 26AS against the Giddh sheet, when the files came from the upload fields.
-function tdsCross(d) {
-  const x = d.result.cross;
-  if (!x) return d.files.some(f => f.role === "gov") ? '<div class="info" style="margin-bottom:16px">No Giddh sheet was uploaded, so the Government 26AS was not cross-checked.</div>' : "";
-  const diffs = d.result.flags.filter(f => f.kind === "TDS sheets disagree");
-  return `<div class="panel" id="tdscross"><h2>Government 26AS against the Giddh sheet <span class="badge ${x.differ ? "amber" : "green"}">${x.differ ? `${x.differ} deductor${x.differ === 1 ? "" : "s"} differ` : "Agree"}</span></h2>
-    <p class="small muted">Compared, not added. Only the Government 26AS is used in the reconciliation.</p>
-    <table><thead><tr><th>Sheet</th><th class="num">Deductors</th><th class="num">TDS</th></tr></thead><tbody>
-      <tr><td class="wrap">Government 26AS<div class="small muted">${esc(x.gov_file)}</div></td><td class="num">${x.gov_parties}</td><td class="num">${rupees(x.gov)}</td></tr>
-      <tr><td class="wrap">Giddh working sheet<div class="small muted">${esc(x.giddh_file)}</div></td><td class="num">${x.giddh_parties}</td><td class="num">${rupees(x.giddh)}</td></tr>
-      <tr class="total"><td>Difference</td><td></td><td class="num">${rupees(x.gov - x.giddh)}</td></tr></tbody></table>
-    ${diffs.length ? `<details style="margin-top:10px"><summary>Show the deductors that differ</summary><div class="scroll" style="max-height:260px"><table><thead><tr><th>Deductor</th><th class="num">Difference</th><th>Detail</th></tr></thead><tbody>
-      ${diffs.map(f => `<tr><td class="wrap">${esc(f.party)}</td><td class="num">${rupees(f.amount)}</td><td class="wrap small">${esc(f.detail)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}</div>`;
+  <div class="tile final ${t.provisional ? "warn" : "ok"}"><div class="k">Final reconciled TDS receivable${t.provisional ? " (provisional)" : ""}</div><div class="v">${rupees(t.final)}</div>
+    <div>Ledger ${rupees(t.ledger)} + to book ${rupees(t.book)} − to reverse ${rupees(t.reverse)}.${t.hold ? ` Includes ${rupees(t.hold)} on hold: booked, but not supported by the 26AS.` : ""} ${t.provisional ? `${t.to_confirm} uncertain item${t.to_confirm === 1 ? " is" : "s are"} flagged below, not assumed.` : "Nothing is left to confirm. An accountant should still approve the entries."}</div></div>
+  <div class="panel" id="tdsdiff"><h2>Differences</h2>
+    <div style="overflow-x:auto"><table><thead><tr><th>Difference</th><th class="num">Count</th><th class="num">Amount</th><th>Meaning</th></tr></thead><tbody>
+    ${P.items.map(x => `<tr class="${x.count ? "" : "muted"}"><td class="wrap">${esc(x.label)}</td><td class="num">${x.count}</td><td class="num">${rupees(x.amount)}</td><td class="wrap small">${esc(x.note)}</td></tr>`).join("")}</tbody></table></div>
+    <p class="small muted">${P.period.to ? `The 26AS covers up to ${dmy(P.period.to)}, from ${esc(P.period.from)}.` : "The sheets are not dated, so all entries are compared."}
+      ${c.ok ? `The figures add up (${c.passed} of ${c.total} checks). That does not prove that dates, party names or invoices are right.` : ""} Expected TDS is not checked: ${esc(P.expected)}</p></div>
+  <div class="panel" id="tdsmismatch"><h2>Party-wise mismatches (${P.mismatches.length})</h2>
+    ${P.mismatches.length ? table('<th>Party</th><th>Reason</th><th class="num">Government</th><th class="num">Giddh</th><th class="num">Ledger</th><th class="num">Ledger less Government</th><th>Remark</th>',
+      P.mismatches.slice(0, TDS_ROWS).map(x => `<tr><td class="wrap">${esc(x.party)}<div class="small muted">${esc(x.tan)}</div></td><td><span class="badge ${["timing", "name", "sheets"].includes(x.group) ? "amber" : "red"}">${esc(P.groups[x.group])}</span></td>
+        <td class="num">${rupees(x.gov)}</td><td class="num">${t.giddh === null ? "" : rupees(x.giddh)}</td><td class="num">${rupees(x.booked)}</td><td class="num">${rupees(x.diff)}</td><td class="wrap small" style="min-width:240px">${esc(x.note)}</td></tr>`).join(""), 460)
+      + (P.mismatches.length > TDS_ROWS ? `<p class="small muted">Showing ${TDS_ROWS} of ${P.mismatches.length}. The Excel report has all of them.</p>` : "") : '<p class="muted">Every party agrees.</p>'}</div>
+  ${tdsReviews(d.result)}
+  <div class="panel"><h2>Duplicate entries (${P.duplicates.length})</h2>${P.duplicates.length ? table(LIST, P.duplicates.map(listed).join("")) : '<p class="muted">No duplicate entries found.</p>'}</div>
+  <div class="panel"><h2>Timing differences: waiting for the next 26AS (${P.waiting.length})</h2>
+    ${P.waiting.length ? table('<th>Party</th><th class="num">Amount</th><th>Ledger entries</th>', P.waiting.map(x => `<tr><td class="wrap">${esc(x.party)}<div class="small muted">${esc(x.tan)}</div></td><td class="num">${rupees(x.amount)}</td>
+        <td class="wrap small">${x.dates.slice(0, 6).map(e => `Row ${e[0]}, ${dmy(e[1])}: ${rupees(e[2])}`).join("; ")}</td></tr>`).join("")) : '<p class="muted">None.</p>'}</div>
+  ${P.other.length ? `<details class="panel"><summary><strong>Other points to check (${P.other.length})</strong></summary>${table(LIST, P.other.map(listed).join(""))}</details>` : ""}`;
 }
 
 // What only an accountant can decide. Nothing here is applied until it is answered and saved.
@@ -985,7 +886,8 @@ function tdsReviews(R) {
     ${[["", "Not decided"], a, b].map(([v, l]) => `<option value="${v}" ${v === now ? "selected" : ""}>${l}</option>`).join("")}</select>`;
   const by = r => r.decided ? `<div class="small muted">${esc(r.decided)}</div>` : "";
   const shape = { equal: "A later entry has the same amount as the credit.", larger: "The later entries are larger than the credit.", smaller: "The later entries are smaller than the credit." };
-  return `<div class="panel" id="tdsreviews"><h2>To confirm</h2>
+  return `<div class="panel" id="tdsreviews"><h2>Uncertain items: flagged, not assumed</h2>
+    <p class="small muted">Nothing here is matched. Deciding is optional: your answer updates the result, and you can change it later.</p>
     ${P.length ? `<h3>Are these the same party? (${P.filter(r => !r.decision).length} open)</h3>
       <p class="small muted">The names differ, so they are not merged. "Different party" leaves the credit as not booked.</p>
       <div style="overflow-x:auto"><table><thead><tr><th>Name in ledger</th><th class="num">Booked</th><th>Deductor in 26AS</th><th class="num">26AS</th><th>Why it is suggested</th><th>Your decision</th></tr></thead><tbody>
@@ -1001,20 +903,12 @@ function tdsReviews(R) {
     <div class="row" style="margin-top:12px"><button id="tdecide" disabled>Save decisions and reconcile again</button><span id="tdmsg" class="small muted"></span></div></div>`;
 }
 
-function tdsRows(d) {
-  const R = d.result, g = TDS_GROUPS.find(x => x[0] === TDS_VIEW.tab), rows = R.lines.filter(x => g[1](x.status));
-  return `<div class="scroll"><table><thead><tr><th>Deductor</th><th>Name in ledger</th><th class="num">26AS</th><th class="num">Booked</th><th class="num">Matched</th><th class="num">Awaiting</th><th class="num">Booked, to confirm</th><th>Remark</th></tr></thead><tbody>
-    ${rows.slice(0, TDS_ROWS).map(x => `<tr><td class="wrap">${esc(x.party)}<div class="small muted">${esc(x.tan)}</div></td><td class="wrap small">${esc(x.ledger)}</td><td class="num">${rupees(x.tax)}</td>
-      <td class="num">${rupees(x.in_period + x.later)}</td><td class="num">${rupees(x.matched)}</td><td class="num">${x.timing ? rupees(x.timing) : ""}</td><td class="num">${x.confirm_books + x.alias_books ? rupees(x.confirm_books + x.alias_books) : ""}</td><td class="wrap small" style="min-width:260px">${esc(x.note)}</td></tr>`).join("")}
-    </tbody></table></div>${rows.length > TDS_ROWS ? `<p class="small muted">Showing ${TDS_ROWS} of ${rows.length}. The Excel workbook has all of them.</p>` : ""}`;
-}
-
 // One block per table found in the files: what it is, and which column holds what.
-function tdsSheets(d, open) {
+function tdsSheets(d) {
   const fields = Object.entries(d.fields);
   return `<div id="tdssheets">${d.result.tables.map(t => {
     const byCol = Object.fromEntries(Object.entries(t.cols).map(([k, c]) => [c, k]));
-    return `<div class="${open ? "panel" : ""}" data-table="${esc(t.id)}" style="${open ? "" : "margin-top:14px"}"><div class="row"><strong>${esc(t.file)} / ${esc(t.sheet)}</strong>
+    return `<div class="panel" data-table="${esc(t.id)}"><div class="row"><strong>${esc(t.file)} / ${esc(t.sheet)}</strong>
       <span class="muted small">${esc((t.section || "").slice(0, 60))} ${t.records ? `${t.records} rows${t.lines ? ` and ${t.lines} transaction lines` : ""}` : ""}${t.hidden ? ` · ${t.hidden} hidden rows included` : ""}</span><div class="spacer"></div>
       <select class="trole" aria-label="What this sheet is" style="width:240px">${Object.entries(d.roles).map(([v, l]) => `<option value="${v}" ${v === t.role ? "selected" : ""}>${esc(l)}</option>`).join("")}</select></div>
       <div class="scroll" style="max-height:260px;margin-top:8px"><table><thead><tr><th>Column</th><th>Sample values</th><th>Read as</th></tr></thead><tbody>
@@ -1039,11 +933,7 @@ function bindTds(d) {
     try { await jpost(`/api/tds/${d.id}/decisions`, body); renderTds(d.id); }
     catch (e) { if (e.message !== "signin") { document.getElementById("tdmsg").innerHTML = `<span class="neg">${esc(e.message)}</span>`; decide.disabled = false; } }
   };
-  const again = document.getElementById("tagain"), read = document.getElementById("tread"), box = document.getElementById("tdsrows");
-  if (again) again.onclick = () => {
-    const msg = document.getElementById("tsmsg");
-    try { send({ rules: tdsRulesFromForm() }, msg); } catch (e) { msg.innerHTML = `<span class="neg">${esc(e.message)}</span>`; }
-  };
+  const read = document.getElementById("tread");
   const touched = new Set();
   document.querySelectorAll("#tdssheets select").forEach(s => s.onchange = () => {
     const t = s.closest("[data-table]");
@@ -1061,13 +951,4 @@ function bindTds(d) {
     if (!Object.keys(setup).length) { msg.innerHTML = '<span class="muted">Nothing was changed.</span>'; return; }
     send({ setup }, msg);
   };
-  if (!box) return;
-  const tabs = [...document.querySelectorAll("[data-tab]")];
-  const show = l => {
-    TDS_VIEW.id = d.id; TDS_VIEW.tab = l;
-    tabs.forEach(t => { const on = t.dataset.tab === l; t.classList.toggle("active", on); t.setAttribute("aria-selected", on); });
-    box.innerHTML = tdsRows(d);
-  };
-  tabs.forEach(t => { t.onclick = () => show(t.dataset.tab); t.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); show(t.dataset.tab); } }; });
-  if (tabs.length) show(TDS_VIEW.id === d.id && tabs.some(t => t.dataset.tab === TDS_VIEW.tab) ? TDS_VIEW.tab : tabs[0].dataset.tab);
 }

@@ -97,12 +97,12 @@ textarea, input[type=date], input[type=number] { width: 100%; padding: 8px 10px;
 textarea { min-height: 64px; resize: vertical; }
 .slot { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-top: 12px; }
 .slot.filled { background: #f7faf8; }
-.slot p { margin: 2px 0 8px; }
 .slothead { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
 .slothead label { margin: 0; }
+.slothead { margin-bottom: 8px; }
+.tile.final { margin-bottom: 16px; }
+.tile.final .v { font-size: 26px; }
 .slothead .badge { flex: none; }
-.slotlink { margin-top: 8px; }
-.slotlink input { flex: 1; width: auto; min-width: 160px; }
 .slotfile .name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
 .slot [hidden] { display: none; }
 input[type=file].over { border-color: var(--accent); background: #eef3ff; }
