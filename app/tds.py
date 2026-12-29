@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import threading
+import time
 import traceback
 import uuid
 from typing import Optional
@@ -22,6 +23,10 @@ from .store import get_json, get_store, put_json
 COLL = "checks"
 KIND = "tds"
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
+LIMIT = 120                                    # seconds one reconciliation may take, and may wait for its turn
+TOO_LONG = f"This took longer than {LIMIT} seconds, so it was stopped. Check that the files hold only the sheets needed, then upload them again."
+BUSY = "The server was busy with other reconciliations. Upload the files again in a few minutes."
+STOPPED = "This reconciliation was interrupted, most likely because the server restarted. Upload the three files again."
 _lock = threading.Lock()
 _one_at_a_time = threading.Lock()              # the server has 256 MB: large statements are worked on one by one
 
@@ -42,7 +47,18 @@ def create(name: str, created_by: str, files: list[tuple[bytes, dict]], rules: d
 
 def get(tds_id: str) -> Optional[dict]:
     doc = get_store().get(COLL, tds_id)
-    return doc if doc and doc.get("kind") == KIND else None
+    if not doc or doc.get("kind") != KIND:
+        return None
+    return _not_stuck(doc)
+
+
+def _not_stuck(doc: dict) -> dict:
+    """A run whose server went away would say "working" for ever: after both limits have passed it has failed."""
+    if doc.get("status") == "working":
+        age = (dt.datetime.fromisoformat(_now()) - dt.datetime.fromisoformat(doc["updated_at"])).total_seconds()
+        if age > 2 * LIMIT + 30:
+            return {**doc, "status": "failed", "error": STOPPED}
+    return doc
 
 
 def save(doc: dict) -> None:
@@ -61,29 +77,68 @@ def update(tds_id: str, **fields) -> dict:
 
 
 def public(doc: dict) -> dict:
-    return {**{k: doc.get(k) for k in ("id", "name", "status", "created_at", "created_by", "error", "summary")},
+    return {**{k: doc.get(k) for k in ("id", "name", "status", "created_at", "created_by", "error", "summary", "seconds")},
             "files": [{k: f.get(k) for k in ("name", "role", "url")} for f in doc.get("files") or []]}
 
 
 def list_recent(limit: int = 200) -> list[dict]:
-    docs = [d for d in get_store().list(COLL) if d.get("kind") == KIND]
+    docs = [_not_stuck(d) for d in get_store().list(COLL) if d.get("kind") == KIND]
     docs.sort(key=lambda d: d.get("created_at") or "", reverse=True)
     return [public(d) for d in docs[:limit]]
 
 
+def _work(files: list[dict], rules, setup) -> dict:
+    """Rules only. AI is asked once, and only when a sheet could not be read at all (and a key is set)."""
+    res = tdsreco.reconcile(files, rules, setup)
+    helper = assistant() if res["status"] == "needs_columns" else None
+    if helper:
+        try:
+            return {**tdsreco.reconcile(files, rules, setup, helper), "ai": True}
+        except UnreadableFile:
+            raise
+        except Exception:                      # no answer, or a slow one: the user picks the columns instead
+            traceback.print_exc()
+    return res
+
+
+def _limited(fn, *args):
+    """fn(*args), or TimeoutError after LIMIT seconds. A late answer is thrown away."""
+    box: dict = {}
+
+    def go():
+        try:
+            box["value"] = fn(*args)
+        except BaseException as exc:           # handed to the waiting thread
+            box["error"] = exc
+
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    t.join(LIMIT)
+    if t.is_alive():
+        raise TimeoutError(TOO_LONG)
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
 def run(tds_id: str) -> None:
-    """Background thread: read, match, balance, save."""
+    """Background thread: read, match, balance, save. Always ends as done, needs_columns or failed."""
     try:
-        with _one_at_a_time:
-            doc = get(tds_id)
+        if not _one_at_a_time.acquire(timeout=LIMIT):
+            raise TimeoutError(BUSY)
+        try:
+            began, doc = time.monotonic(), get(tds_id)
             files = []
             for i, f in enumerate(doc["files"]):
                 data = get_store().get_blob(f"tds/{tds_id}/upload{i}{f['ext']}")
                 if data is None:
                     raise UnreadableFile(f"{f['name']}: the uploaded file is no longer stored. Start a new reconciliation.")
                 files.append({"name": f["name"], "role": f.get("role") or "", "data": data})
-            res = tdsreco.reconcile(files, doc.get("rules"), doc.get("setup"), assistant())
+            res = _limited(_work, files, doc.get("rules"), doc.get("setup"))
             put_json(f"tds/{tds_id}/result.json", res)
+            seconds = round(time.monotonic() - began, 1)
+        finally:
+            _one_at_a_time.release()
         summary = None
         if res["status"] == "done":
             t = res["totals"]
@@ -92,8 +147,8 @@ def run(tds_id: str) -> None:
                        "giddh": (res["cross"] or {}).get("giddh"),
                        "to_confirm": sum(1 for k in ("parties", "timing") for r in res["reviews"][k] if not r["decision"]),
                        "open": sum(c["parties"] for k, c in res["counts"].items() if not k.startswith("Matched"))}
-        update(tds_id, status=res["status"], error=None, has_result=True, summary=summary)
-    except UnreadableFile as exc:
+        update(tds_id, status=res["status"], error=None, has_result=True, summary=summary, seconds=seconds)
+    except (UnreadableFile, TimeoutError) as exc:
         update(tds_id, status="failed", error=str(exc))
     except Exception as exc:                   # surfaced to the user, with the cause
         update(tds_id, status="failed", error=f"The TDS reconciliation failed: {exc}")

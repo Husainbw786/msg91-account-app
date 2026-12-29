@@ -4,7 +4,7 @@ report(result) takes the saved result of tdsreco.reconcile() and returns totals,
 timing differences and the checks. Nothing uncertain is counted as matched: it is listed as "to confirm"."""
 from __future__ import annotations
 
-from .tdsreco import ALIAS, TIMING, inr, name_key, same_company
+from .tdsreco import ALIAS, SLOTS, TIMING, inr, name_key, same_company
 
 DUPLICATES = ("Duplicate ledger entry", "Repeated deductor row")
 SHEETS = "TDS sheets disagree"
@@ -79,11 +79,18 @@ def report(R: dict) -> dict:
             late = [by_id[i] for i in x.get("entries") or [] if upto and (by_id[i]["date"] or "") > upto]
             waiting.append({"party": x["party"], "tan": x["tan"], "amount": x["timing"], "dates": [[e["row"], e["date"], e["amount"]] for e in late]})
     failed = [c for c in R["checks"] if not c["ok"]]
+    rows: dict = {}                                               # what was read from each uploaded file
+    for q in R["tables"]:
+        if q["role"] in ("tax_statement", "books"):
+            f = rows.setdefault((q.get("slot") or "", q["file"]), {"label": SLOTS.get(q.get("slot") or "", "File"), "file": q["file"], "rows": 0, "lines": 0})
+            f["rows"] += q["records"]
+            f["lines"] += q["lines"]
     return {
         "totals": {"gov": cross["gov"] if cross else t["tax"], "giddh": cross["giddh"] if cross else None, "ledger": t["books"], "book": t["book"], "reverse": t["reverse"], "hold": t["hold"],
                    "final": t["adjusted"], "provisional": bool(names or times), "to_confirm": len(names) + len(times),
                    "gov_parties": cross["gov_parties"] if cross else sum(1 for x in X if x["tax"]), "giddh_parties": cross["giddh_parties"] if cross else None,
                    "sheets_differ": cross["differ"] if cross else None},
+        "read": list(rows.values()), "ai": bool(R.get("ai")),
         "period": {"to": upto, "from": R["covered_by"]},
         "items": [dict(zip(("key", "label", "count", "amount", "note"), i)) for i in items],
         "groups": GROUPS, "mismatches": mismatches(R),

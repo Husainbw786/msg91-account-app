@@ -1,9 +1,9 @@
 """Optional AI help for the TDS reconciliation, straight from this server to Anthropic (ANTHROPIC_API_KEY).
 
 viaSocket AI is deliberately not used here. Without a key everything still works: the user picks the columns of an
-unfamiliar sheet, or says which two names are the same party. AI is asked only for what the rules could not settle:
-the columns of a sheet with no recognisable heading, and ledger names with no deductor. TANs, PANs and emails are
-masked, totals are never sent, and recon/tdsreco.py checks every answer.
+unfamiliar sheet, or says which two names are the same party. The app asks AI only when the rules could not read a sheet
+at all, once and for at most AI_SECONDS; names are never sent (names() is for direct use of the engine). TANs, PANs and
+emails are masked, totals are never sent, and recon/tdsreco.py checks every answer.
 """
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import Optional
 from .ai import AIStats, ClaudeBackend
 from .tdsreco_read import FIELD_LABELS
 
+AI_SECONDS = 30
 _LAYOUT = {"type": "object", "additionalProperties": False, "required": ["tables"], "properties": {"tables": {"type": "array", "items": {
     "type": "object", "additionalProperties": False, "required": ["id", "role", "columns"], "properties": {
         "id": {"type": "string"}, "role": {"type": "string", "enum": ["tax_statement", "books", "name_map", "ignore"]},
@@ -32,8 +33,8 @@ def _mask(v) -> str:
 
 
 class Assistant:
-    def __init__(self, backend):
-        self.backend = backend
+    def __init__(self, backend, ask_names: bool = True):
+        self.backend, self.ask_names = backend, ask_names
 
     def layouts(self, tables: list) -> dict:
         brief = [{"id": t["id"], "file": t["file"], "sheet": t["sheet"], "headings": [(c, _mask(h)) for c, h in t["headers"]],
@@ -51,6 +52,8 @@ class Assistant:
         return out
 
     def names(self, ask: list, free: list) -> list:
+        if not self.ask_names:
+            return []
         body = {"ledger_names": [{"id": a["id"], "name": _mask(a["name"]), "other_name": _mask(a["other_name"]), "amounts": [x / 100 for x in a["amounts"][:6]]} for a in ask[:80]],
                 "deductors": [[f"D{i}", _mask(n), t / 100] for i, (_k, n, t) in enumerate(free[:700])]}
         got = self.backend.json("tds-names", "Match customer names in an Indian company's TDS receivable ledger to deductor names in Form 26AS. Match only the same "
@@ -69,6 +72,8 @@ def assistant() -> Optional[Assistant]:
     if os.environ.get("RECON_AI", "").lower() in ("off", "0", "false", "no") or not os.environ.get("ANTHROPIC_API_KEY"):
         return None
     try:
-        return Assistant(ClaudeBackend(stats=AIStats()))
+        backend = ClaudeBackend(stats=AIStats())
+        backend.client = backend.client.with_options(timeout=AI_SECONDS, max_retries=0)      # a slow answer must not hold up the user
+        return Assistant(backend, ask_names=False)
     except Exception:                    # SDK missing or misconfigured: rules only
         return None

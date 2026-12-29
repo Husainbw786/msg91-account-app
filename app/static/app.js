@@ -805,7 +805,7 @@ async function renderTdsHome() {
     fd.append("meta", JSON.stringify({ roles: TDS_SLOTS.map(([k]) => k) }));
     TDS_SLOTS.forEach(([k]) => fd.append("files", slots[k], slots[k].name));
     go.disabled = true; msg.innerHTML = '<span class="spinner"></span>Uploading…';
-    try { location.hash = `#/tds/${(await api("/api/tds", { method: "POST", body: fd })).id}`; }
+    try { location.hash = `#/tds/${(await tdsApi("/api/tds", 180, { method: "POST", body: fd })).id}`; }
     catch (e) { if (e.message !== "signin") { msg.innerHTML = `<span class="neg">${esc(e.message)}</span>`; go.disabled = false; } }
   };
   try {
@@ -820,22 +820,33 @@ async function renderTdsHome() {
   } catch (e) { /* handled */ }
 }
 
+// A request that ends by itself: the page never waits for ever.
+async function tdsApi(path, seconds, opts = {}) {
+  try { return await api(path, { ...opts, signal: AbortSignal.timeout(seconds * 1000) }); }
+  catch (e) { throw e.name === "TimeoutError" ? new Error("The server did not answer in time. Check your connection and try again.") : e instanceof TypeError ? new Error("Could not reach the server. Check your connection and try again.") : e; }
+}
+
+const TDS_WAIT = { id: "", from: 0 };
 const TDS_ROWS = 1000;                                   // rows drawn; the workbook always has all of them
 
 async function renderTds(id) {
   let d;
-  try { d = await api(`/api/tds/${id}`); } catch (e) { if (e.message !== "signin") $app.innerHTML = `<div class="error">${esc(e.message)}</div>`; return; }
+  try { d = await tdsApi(`/api/tds/${id}`, 30); } catch (e) { if (e.message !== "signin") $app.innerHTML = `<div class="error">${esc(e.message)} <a href="#/tds">Back to TDS Reconciliation</a></div>`; return; }
   if (location.hash !== `#/tds/${id}`) return;           // the user moved on while it loaded
   const R = d.result, done = R && R.status === "done" && d.status === "done";
   let html = `<div class="row"><div><a href="#/tds">← TDS Reconciliation</a><h1>TDS Reconciliation result</h1>
       <div class="muted small">${d.files.map(f => esc(f.name)).join(" · ")} · started ${esc((d.created_at || "").slice(0, 16).replace("T", " "))} by ${esc(d.created_by)}</div></div>
       <div class="spacer"></div>${done ? `<a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">Download Excel report</a>` : tdsBadge(d)}</div><div style="margin-top:16px"></div>`;
   if (d.status === "working") {
-    $app.innerHTML = html + `<div class="panel"><span class="spinner"></span>Reading the files and matching every entry…</div>`;
+    if (TDS_WAIT.id !== id) { TDS_WAIT.id = id; TDS_WAIT.from = Date.now(); }
+    const s = Math.round((Date.now() - TDS_WAIT.from) / 1000);
+    if (s > 300) { TDS_WAIT.id = ""; $app.innerHTML = html + '<div class="error">This is taking too long. <a href="#/tds">Upload the three files again</a>.</div>'; return; }
+    $app.innerHTML = html + `<div class="panel"><span class="spinner"></span>Reading the files and matching every entry… ${s} s</div>`;
     pollTimer = setTimeout(() => renderTds(id), 1200);
     return;
   }
-  if (d.error) html += `<div class="error">${esc(d.error)}</div>`;
+  TDS_WAIT.id = "";
+  if (d.error) html += `<div class="error">${esc(d.error)} <a href="#/tds">Upload the files again</a></div>`;
   else if (R && R.status === "needs_columns") {
     html += `<div class="info">Could not find ${R.missing.map(esc).join(" and ")}. Say what each sheet is and which column holds what, then read it again.</div>${tdsSheets(d)}`;
   } else if (done) html += tdsResult(d);
@@ -863,6 +874,7 @@ function tdsResult(d) {
   <div class="panel" id="tdsdiff"><h2>Differences</h2>
     <div style="overflow-x:auto"><table><thead><tr><th>Difference</th><th class="num">Count</th><th class="num">Amount</th><th>Meaning</th></tr></thead><tbody>
     ${P.items.map(x => `<tr class="${x.count ? "" : "muted"}"><td class="wrap">${esc(x.label)}</td><td class="num">${x.count}</td><td class="num">${rupees(x.amount)}</td><td class="wrap small">${esc(x.note)}</td></tr>`).join("")}</tbody></table></div>
+    <p class="small muted" id="tdsread">Read: ${P.read.map(f => `${esc(f.label)}, ${f.rows} row${f.rows === 1 ? "" : "s"}${f.lines ? ` (${f.lines} transactions)` : ""}`).join("; ")}.${d.seconds != null ? ` Processed in ${d.seconds} seconds. ${P.ai ? "AI helped to read a sheet with unfamiliar headings." : "No AI was used."}` : ""}</p>
     <p class="small muted">${P.period.to ? `The 26AS covers up to ${dmy(P.period.to)}, from ${esc(P.period.from)}.` : "The sheets are not dated, so all entries are compared."}
       ${c.ok ? `The figures add up (${c.passed} of ${c.total} checks). That does not prove that dates, party names or invoices are right.` : ""} Expected TDS is not checked: ${esc(P.expected)}</p></div>
   <div class="panel" id="tdsmismatch"><h2>Party-wise mismatches (${P.mismatches.length})</h2>

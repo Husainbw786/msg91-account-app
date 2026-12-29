@@ -481,6 +481,10 @@ Code: `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_report.py`, `r
    **accounting review**: open confirmations, proposed entries, credits that are not final, and the cutoff.
 9. **Expected TDS** (invoice value x rate) is never worked out. The page and workbook say that it was not determined, and why.
 
+A run may take 120 seconds and may wait 120 seconds for its turn; then it fails with a reason. A run cut off by a restart shows as
+interrupted instead of working for ever. AI is asked only when a sheet could not be read at all and a key is set: once, for at
+most 30 seconds, and without names. If any of the three files gave no TDS amounts, the page names that file.
+
 The page has three file fields and no other input. `recon/tdsreco_report.py` prepares every figure and list it shows, and the
 workbook's "Party Mismatches" sheet uses the same rows. The column choices appear only when a sheet cannot be read. The API still
 accepts a name, Google Sheets links and rules (cutoff, tolerance, parties to leave out); the page does not send them.
