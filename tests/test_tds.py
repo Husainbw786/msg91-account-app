@@ -337,3 +337,88 @@ def test_sign_in_is_required(tmp_path, monkeypatch):
     assert c.post("/api/tds/x/decisions", json={}).status_code == 401
     r = c.get("/api/tds/x/report.xlsx", follow_redirects=False)
     assert r.status_code == 303 and r.headers["location"] == "/#/tds/x"
+
+
+# ------------------------------------------------------------------------------------------------ the three upload fields
+GOV = csv("Name of Deductor,TAN of Deductor,Total Tax Deducted", "ALPHA FOODS PRIVATE LIMITED,MUMA12345B,20000", "BETA STEEL LTD,DELB54321C,5400", "GAMMA LLP,DELG00001G,3000")
+SAME = csv("Name of Deductor,TAN of Deductor,User name,Total Tax Deducted", "ALPHA FOODS PRIVATE LIMITED,MUMA12345B,alpha1,20000", "BETA STEEL LTD,DELB54321C,beta1,5400", "GAMMA LLP,DELG00001G,gamma1,3000")
+OTHER = csv("Name of Deductor,TAN of Deductor,User name,Total Tax Deducted", "ALPHA FOODS PRIVATE LIMITED,MUMA12345B,alpha1,18000", "BETA STEEL LTD,DELB54321C,beta1,5000", "GAMMA LLP,DELG00001G,gamma1,3000",
+            "OMEGA LTD,DELO00001O,omega1,900")
+BOOK = csv("Date,Particulars,Debit,Credit", "30-06-2025,Alpha Foods Pvt Ltd,20000,", "30-06-2025,Beta Steel Ltd,5400,", "30-06-2025,Omega Ltd,900,")
+
+
+def three(gov=GOV, giddh=SAME, book=BOOK):
+    return [f("form.csv", gov, "gov")] + ([f("working.csv", giddh, "giddh")] if giddh else []) + [f("ledger.csv", book, "books")]
+
+
+def test_a_giddh_sheet_is_compared_and_never_added():
+    alone, same, other = (tdsreco.reconcile(three(giddh=g)) for g in (None, SAME, OTHER))
+    assert alone["cross"] is None and same["cross"]["differ"] == 0
+    for r in (same, other):                                                  # the government sheet decides, whatever the Giddh sheet says
+        assert r["totals"] == alone["totals"] and r["totals"]["tax"] == 2840000
+        assert [(x["party"], x["status"], x["tax"]) for x in r["lines"]] == [(x["party"], x["status"], x["tax"]) for x in alone["lines"]]
+        assert [(s["slot"], s["copy"]) for s in r["sources"]] == [("gov", False), ("giddh", True)] and all(c["ok"] for c in r["checks"])
+    x = other["cross"]
+    assert (x["gov"], x["giddh"], x["gov_parties"], x["giddh_parties"], x["differ"]) == (2840000, 2690000, 3, 4, 3)
+    assert {q["party"]: q["amount"] for q in other["flags"] if q["kind"] == "TDS sheets disagree"} == {"ALPHA FOODS PRIVATE LIMITED": 200000, "BETA STEEL LTD": 40000, "OMEGA LTD": -90000}
+    assert lines(other)["Omega Ltd"]["status"] == "In books, not in 26AS"          # only in the Giddh sheet: not a 26AS credit
+    order = tdsreco.reconcile(three(giddh=OTHER)[::-1])
+    assert order["totals"] == other["totals"] and order["cross"] == other["cross"]      # the order of the files does not matter
+
+
+def test_files_without_a_field_are_read_as_before():
+    r = tdsreco.reconcile([f("26AS_Q1.csv", Q1), f("26AS_Q2.csv", Q2), f("Tally export.csv", TALLY)])
+    assert r["cross"] is None and [s["copy"] for s in r["sources"]] == [False, False] and r["totals"]["tax"] == sum(s["total"] for s in r["sources"])
+
+
+def test_a_giddh_sheet_split_by_quarter_is_compared_as_a_whole():
+    wb = Workbook()
+    for n, (title, rows) in enumerate((("Q1", [("ALPHA FOODS PRIVATE LIMITED", "MUMA12345B", 15000), ("BETA STEEL LTD", "DELB54321C", 5400)]), ("Q2", [("ALPHA FOODS PRIVATE LIMITED", "MUMA12345B", 5000), ("GAMMA LLP", "DELG00001G", 3000)]))):
+        ws = wb.active if not n else wb.create_sheet()
+        ws.title = title
+        ws.append(["Name of Deductor", "TAN of Deductor", "Total Tax Deducted"])
+        for row in rows:
+            ws.append(row)
+    b = io.BytesIO()
+    wb.save(b)
+    r = tdsreco.reconcile(three(giddh=b.getvalue()))
+    assert r["cross"]["differ"] == 0 and r["cross"]["giddh"] == r["cross"]["gov"] == r["totals"]["tax"] == 2840000
+
+
+def test_files_in_the_wrong_field():
+    with pytest.raises(UnreadableFile, match="look swapped"):
+        tdsreco.reconcile([f("ledger.csv", BOOK, "gov"), f("working.csv", SAME, "giddh"), f("form 26as.csv", GOV, "books")])
+    r = tdsreco.reconcile([f("form.csv", GOV, "gov"), f("ledger b.csv", BOOK, "giddh"), f("ledger.csv", BOOK, "books")])
+    assert r["flags"][0]["kind"] == "Check the upload fields" and "Giddh" in r["flags"][0]["detail"] and r["totals"]["tax"] == 2840000
+
+
+def test_tcs_in_the_government_file_is_still_left_out():
+    r = tdsreco.reconcile([f("ATS.xlsx", statement_xlsx(), "gov"), f("ledger.csv", BOOK, "books")])
+    assert r["totals"]["tax"] == 435046
+
+
+def test_workbook_shows_the_cross_check():
+    for g, note in ((SAME, "Every deductor agrees."), (OTHER, "3 deductor(s) differ. See Duplicates and Flags.")):
+        wb = load_workbook(io.BytesIO(build_workbook(json.loads(json.dumps(tdsreco.reconcile(three(giddh=g)))))), data_only=True)
+        rows = list(wb["Reconciliation"].iter_rows(values_only=True))
+        i = next(i for i, r in enumerate(rows) if r[0] == "Cross-check of the two TDS sheets")
+        assert rows[i + 3][2] == 28400 and rows[i + 5][2] == (0 if g is SAME else 1500) and rows[i + 5][4] == note
+        assert any("Government 26AS and the Giddh" in str(r[0]) for r in rows) == (g is OTHER)
+
+
+def test_api_three_upload_fields(client):
+    def send(*fs):
+        return client.post("/api/tds", data={"meta": json.dumps({"name": "Q1", "roles": [x["role"] for x in fs]})}, files=[("files", (x["name"], x["data"])) for x in fs])
+
+    gov, giddh, book = three(giddh=OTHER)
+    d = client.get(f"/api/tds/{send(book, giddh, gov).json()['id']}").json()             # any order
+    assert d["status"] == "done" and {x["name"]: x["role"] for x in d["files"]} == {"form.csv": "gov", "working.csv": "giddh", "ledger.csv": "books"}
+    assert d["result"]["totals"]["tax"] == 2840000 and d["result"]["cross"]["differ"] == 3 and d["summary"]["sheets_differ"] == 3
+    assert client.post(f"/api/tds/{d['id']}/settings", json={"rules": {"tolerance": 5}}).status_code == 200      # reconciling again keeps the fields
+    assert client.get(f"/api/tds/{d['id']}").json()["result"]["cross"]["differ"] == 3
+    assert client.get(f"/api/tds/{d['id']}/report.xlsx").status_code == 200
+    assert send(gov, book).status_code == 200                                                       # the Giddh sheet is optional
+    for fs, text in (((giddh, book), "Add the Government 26AS."), ((gov, giddh), "Add the TDS receivable ledger."), ((gov, gov, book), "one file in each field"),
+                     ((gov, {**gov, "role": "giddh"}, book), "The same file is in two fields: Government 26AS and Giddh TDS working sheet")):
+        r = send(*fs)
+        assert r.status_code == 400 and text in r.json()["detail"]

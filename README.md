@@ -15,8 +15,9 @@ A web app for Walkover's accounts team. It answers three questions (the left sid
 - **Payment check.** Walkover's ledger only: each invoice against the payment received for it, at 2% or 10% TDS
   or in full, with Remaining filled in.
 - **TDS Reconciliation.** Does the TDS receivable ledger agree with Form 26AS? Upload one or more 26AS / TDS sheets and
-  the ledger (Excel, CSV or Google Sheets links). Every rupee is matched or put in a named bucket, with proposed entries,
-  likely keying errors, duplicates and credits that are not final. Uncertain party names and later entries are never matched
+  the ledger (Excel, CSV or Google Sheets links). The page has one field each for
+  the Government 26AS, the Giddh working sheet (compared, never added) and the ledger. Every rupee is matched or put in a named
+  bucket, with proposed entries, likely keying errors, duplicates and credits that are not final. Uncertain party names and later entries are never matched
   by themselves: the user confirms them on the page. Arithmetic checks are shown apart from the accounting review. The Excel
   download starts with the Final Reconciled Receivable and has live formulas.
 

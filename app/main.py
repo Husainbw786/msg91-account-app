@@ -31,7 +31,7 @@ from fastapi.concurrency import run_in_threadpool
 
 from recon import paycheck
 
-from recon.tdsreco import FIELD_LABELS as TDS_FIELDS, ROLES as TDS_ROLES
+from recon.tdsreco import FIELD_LABELS as TDS_FIELDS, ROLES as TDS_ROLES, SLOTS as TDS_SLOTS
 
 from . import auth, checks, gsheets, runs, tds
 from .jobs import build_report, parse_run, reconcile_run
@@ -422,7 +422,7 @@ class TdsLink(BaseModel):
 
 class TdsMeta(BaseModel):
     name: str = ""
-    roles: list[str] = Field(default_factory=list)              # one per uploaded file: "", "tds" or "books"
+    roles: list[str] = Field(default_factory=list)              # one per uploaded file: "gov", "giddh" or "books" (the upload fields), or "" / "tds"
     links: list[TdsLink] = Field(default_factory=list, max_length=TDS_MAX_FILES)
     rules: TdsRules = Field(default_factory=TdsRules)
 
@@ -463,8 +463,19 @@ async def create_tds(background: BackgroundTasks, meta: str = Form("{}"), files:
                            "url": ln.url.strip()}))
     for data, f in got:
         size += len(data)
-        if f["role"] not in ("", "tds", "books"):
+        if f["role"] not in ("", "tds", *TDS_SLOTS):
             f["role"] = ""
+    used = [f["role"] for _, f in got]
+    if "gov" in used or "giddh" in used:                         # the three upload fields: one file each, never the same file twice
+        for k in ("gov", "books"):
+            if k not in used:
+                raise HTTPException(400, f"Add the {TDS_SLOTS[k]}.")
+        if len(used) > len(set(used)):
+            raise HTTPException(400, "Add one file in each field.")
+        for i, (data, f) in enumerate(got):
+            twin = next((g for d, g in got[:i] if d == data), None)
+            if twin:
+                raise HTTPException(400, f"The same file is in two fields: {TDS_SLOTS.get(twin['role'], 'another file')} and {TDS_SLOTS.get(f['role'], 'another file')}.")
     if size > TDS_MAX_TOTAL:
         raise HTTPException(400, "These files are over 40 MB together. Upload fewer sheets.")
     doc = await run_in_threadpool(tds.create, m.name.strip()[:200] or Path(got[0][1]["name"]).stem, user["username"], got, m.rules.stored())

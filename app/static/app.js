@@ -749,7 +749,9 @@ function bindCheck(c) {
 route();
 
 // ------------------------------------------------------------------ TDS reconciliation
-const TDS_TYPES = [["", "Detect the type"], ["tds", "26AS or TDS sheet"], ["books", "TDS receivable ledger"]];
+const TDS_SLOTS = [["gov", "Government Portal TDS Sheet (Form 26AS)", "The statement downloaded from the government portal. All TDS credits are taken from this file."],
+                   ["giddh", "Giddh TDS Working Sheet", "Compared with the Government sheet. It is never added to it."],
+                   ["books", "TDS Receivable Ledger", "The ledger from your books."]];
 const rupees = p => plain(p / 100);
 
 function tdsBadge(d) {
@@ -759,6 +761,7 @@ function tdsBadge(d) {
   const x = d.summary || {};
   if (!x.checks_ok || x.difference !== 0) return '<span class="badge red">Arithmetic check failed</span>';
   if (x.cutoff_ok === false) return '<span class="badge amber">Check the cutoff</span>';
+  if (x.sheets_differ) return '<span class="badge amber">TDS sheets differ</span>';
   return x.to_confirm ? `<span class="badge amber">${x.to_confirm} to confirm</span>` : '<span class="badge grey">Ready for review</span>';
 }
 
@@ -784,51 +787,75 @@ function tdsRulesFromForm() {
 }
 
 async function renderTdsHome() {
-  const items = [];                                      // {name, role, file} or {name, role, url}
+  const slots = {};                                      // role -> {name, size, file} or {name, url}
   $app.innerHTML = `<h1>TDS Reconciliation</h1>
-  <p class="muted">Upload one or more 26AS or TDS sheets and the TDS receivable ledger. Every rupee is matched or put under a named reason. Uncertain party names and later entries are left for you to confirm, and the Excel workbook starts with the final reconciled receivable.</p>
+  <p class="muted">Every rupee is matched or put under a named reason. Uncertain party names and later entries are left for you to confirm, and the Excel workbook starts with the final reconciled receivable.</p>
   <div class="panel">
     <h2>New TDS reconciliation</h2>
     <form id="tdsform">
       <label for="tname">Name <span class="muted small">(optional, e.g. Q1 FY26-27)</span></label>
       <input type="text" id="tname" maxlength="200" placeholder="e.g. Q1 FY26-27">
-      <label for="tfiles">TDS sheets and TDS receivable ledger</label>
-      <input type="file" id="tfiles" multiple accept=".xlsx,.xls,.xlsm,.csv">
-      <div class="row" style="margin-top:8px"><input type="text" id="tlink" aria-label="Google Sheets link" style="flex:1;width:auto;min-width:200px" placeholder="or paste a Google Sheets link: https://docs.google.com/spreadsheets/d/…">
-        <button type="button" class="secondary" id="taddlink">Add link</button></div>
-      <div id="titems"></div>
-      <p class="small muted">Excel, CSV or a Google Sheet shared as "Anyone with the link can view". Add all files together, or one workbook that holds both. Two copies of the same 26AS are cross-checked, never added twice.</p>
+      ${TDS_SLOTS.map(([k, title, hint], i) => `<div class="slot" data-slot="${k}"><div class="slothead"><label for="tf-${k}">${i + 1}. ${title}</label><span class="badge grey" data-state></span></div>
+        <p class="small muted">${hint}</p>
+        <input type="file" id="tf-${k}" accept=".xlsx,.xls,.xlsm,.csv">
+        <div class="row slotlink"><input type="text" id="tl-${k}" aria-label="Google Sheets link for ${title}" placeholder="or paste a Google Sheets link">
+          <button type="button" class="secondary" data-link>Use link</button></div>
+        <div class="row slotfile" hidden><span class="name"></span><span class="small muted" data-size></span><div class="spacer"></div>
+          <button type="button" class="secondary" data-replace aria-label="Replace ${title}">Replace</button><button type="button" class="secondary" data-remove aria-label="Remove ${title}">Remove</button></div>
+        <div class="small neg" data-err role="alert"></div></div>`).join("")}
+      <p class="small muted">Excel, CSV or a Google Sheet shared as "Anyone with the link can view".</p>
       <details><summary>Settings</summary>${tdsRuleFields({})}</details>
       <div class="row" style="margin-top:14px"><button type="submit" id="tgo" disabled>Reconcile</button><span id="tmsg" class="muted"></span></div>
     </form>
   </div>
   <div class="panel"><h2>Recent</h2><div id="trecent" class="muted">Loading…</div></div>`;
-  const $f = document.getElementById("tfiles"), msg = document.getElementById("tmsg"), go = document.getElementById("tgo");
+  const msg = document.getElementById("tmsg"), go = document.getElementById("tgo");
   const say = (t, bad) => { msg.innerHTML = bad ? `<span class="neg">${esc(t)}</span>` : esc(t); };
+  const boxOf = k => document.querySelector(`[data-slot="${k}"]`);
   const draw = () => {
-    document.getElementById("titems").innerHTML = items.map((x, i) => `<div class="filerow"><span class="name">${esc(x.name)}</span>
-      <select data-i="${i}" aria-label="Type of ${esc(x.name)}">${TDS_TYPES.map(([v, l]) => `<option value="${v}" ${v === x.role ? "selected" : ""}>${l}</option>`).join("")}</select>
-      <button type="button" class="secondary" data-del="${i}">Remove</button></div>`).join("");
-    go.disabled = !items.length;
-    document.querySelectorAll("#titems select").forEach(s => s.onchange = () => { items[+s.dataset.i].role = s.value; });
-    document.querySelectorAll("#titems [data-del]").forEach(b => b.onclick = () => { items.splice(+b.dataset.del, 1); draw(); });
+    TDS_SLOTS.forEach(([k]) => {
+      const x = slots[k], box = boxOf(k), q = sel => box.querySelector(sel);
+      q("input[type=file]").hidden = q(".slotlink").hidden = !!x; q(".slotfile").hidden = !x;
+      q(".slotfile .name").textContent = x ? x.name : ""; q("[data-size]").textContent = x && x.file ? `${Math.max(1, Math.round(x.size / 1024))} KB` : "";
+      q("[data-state]").textContent = x ? "Added" : k === "giddh" ? "Optional" : "Required"; q("[data-state]").className = `badge ${x ? "green" : "grey"}`;
+      box.classList.toggle("filled", !!x);
+    });
+    go.disabled = !(slots.gov && slots.books);
+    const need = TDS_SLOTS.filter(([k]) => k !== "giddh" && !slots[k]).map(x => x[1]);
+    say(need.length ? `Still needed: ${need.join(" and ")}` : slots.giddh ? "All three files are ready." : "Without the Giddh sheet there is no cross-check.");
   };
-  $f.onchange = () => { for (const f of $f.files) items.push({ name: f.name, role: "", file: f }); $f.value = ""; say(""); draw(); };
-  $f.ondragover = () => $f.classList.add("over");
-  $f.ondragleave = $f.ondrop = () => $f.classList.remove("over");
-  document.getElementById("taddlink").onclick = () => {
-    const el = document.getElementById("tlink"), v = el.value.trim();
-    if (!/^https:\/\/docs\.google\.com\/spreadsheets\//.test(v)) return say("Paste a Google Sheets link that starts with https://docs.google.com/spreadsheets/", true);
-    items.push({ name: `Google Sheet ${items.filter(x => x.url).length + 1}`, role: "", url: v }); el.value = ""; say(""); draw();
+  const fail = (k, t) => { boxOf(k).querySelector("[data-err]").textContent = t; };
+  const put = (k, x) => {
+    const other = TDS_SLOTS.find(([o]) => o !== k && slots[o] && (x.url ? slots[o].url === x.url : slots[o].file && slots[o].name === x.name && slots[o].size === x.size && slots[o].file.lastModified === x.file.lastModified));
+    if (other) return fail(k, `This file is already in "${other[1]}". Choose a different file.`);
+    if (x.file && !/\.(xlsx|xls|xlsm|csv)$/i.test(x.name)) return fail(k, `${x.name} is not an Excel or CSV file.`);
+    fail(k, ""); slots[k] = x; draw();
   };
+  const useLink = k => {
+    const el = document.getElementById(`tl-${k}`), v = el.value.trim();
+    if (!v) return true;
+    if (!/^https:\/\/docs\.google\.com\/spreadsheets\//.test(v)) { fail(k, "Paste a Google Sheets link that starts with https://docs.google.com/spreadsheets/"); return false; }
+    put(k, { name: v, url: v });
+    if (!slots[k]) return false;
+    el.value = ""; return true;
+  };
+  TDS_SLOTS.forEach(([k]) => {
+    const box = boxOf(k), pick = box.querySelector("input[type=file]"), q = sel => box.querySelector(sel);
+    pick.onchange = () => { const f = pick.files[0]; if (f) put(k, { name: f.name, size: f.size, file: f }); pick.value = ""; };   // cancelling keeps the file that is there
+    pick.ondragover = () => pick.classList.add("over");
+    pick.ondragleave = pick.ondrop = () => pick.classList.remove("over");
+    q("[data-link]").onclick = () => useLink(k);
+    q("[data-replace]").onclick = () => { if (slots[k].url) { document.getElementById(`tl-${k}`).value = slots[k].url; delete slots[k]; draw(); document.getElementById(`tl-${k}`).focus(); } else pick.click(); };
+    q("[data-remove]").onclick = () => { delete slots[k]; fail(k, ""); draw(); };
+  });
+  draw();
   document.getElementById("tdsform").onsubmit = async ev => {
     ev.preventDefault();
-    if (document.getElementById("tlink").value.trim()) document.getElementById("taddlink").click();
-    if (!items.length) return;
+    if (!TDS_SLOTS.every(([k]) => slots[k] || useLink(k)) || !slots.gov || !slots.books) return;
     try {
-      const up = items.filter(x => x.file), fd = new FormData();
+      const have = TDS_SLOTS.map(([k]) => ({ role: k, ...slots[k] })), up = have.filter(x => x.file), fd = new FormData();
       fd.append("meta", JSON.stringify({ name: document.getElementById("tname").value, roles: up.map(x => x.role),
-        links: items.filter(x => x.url).map(x => ({ url: x.url, role: x.role })), rules: tdsRulesFromForm() }));
+        links: have.filter(x => x.url).map(x => ({ url: x.url, role: x.role })), rules: tdsRulesFromForm() }));
       up.forEach(x => fd.append("files", x.file, x.name));
       go.disabled = true; msg.innerHTML = '<span class="spinner"></span>Uploading…';
       const r = await api("/api/tds", { method: "POST", body: fd });
@@ -895,9 +922,11 @@ function tdsResult(d) {
         : `${failed.length} of ${R.checks.length} checks failed. Do not rely on this result until you have looked at them below.`}</div></div>
     <div class="tile warn"><div class="k">Accounting review</div><div class="v">${open ? `Needed: ${open} to confirm` : "Needed: approve the entries"}</div>
       <div style="margin-top:6px">${open ? "Some party names or later entries are uncertain. They are not matched, and no entry is proposed for them, until you confirm." : "Nothing is waiting for confirmation. An accountant still has to approve the proposed entries."}
+        ${R.cross && R.cross.differ ? `The two TDS sheets differ for ${R.cross.differ} deductor${R.cross.differ === 1 ? "" : "s"}.` : ""}
         <strong>Expected TDS: not determined.</strong></div></div>
   </div>
-  ${R.flags.filter(f => f.kind === "Check the cutoff date").map(f => `<div class="error" style="margin-bottom:16px">${esc(f.detail)}</div>`).join("")}
+  ${tdsCross(d)}
+  ${R.flags.filter(f => ["Check the cutoff date", "Check the upload fields"].includes(f.kind)).map(f => `<div class="error" style="margin-bottom:16px">${esc(f.detail)}</div>`).join("")}
   ${R.unknown_pairs.length ? `<div class="error">Not found in 26AS, so not used: ${R.unknown_pairs.map(esc).join("; ")}</div>` : ""}
   <div class="row" style="margin-bottom:16px"><a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">Download Excel</a>
     <span class="small muted">${R.covered_to ? `26AS covers up to ${dmy(R.covered_to)} (from ${esc(R.covered_by)}). Later ledger entries wait for the next 26AS.` : "The sheets are not dated, so all entries are compared."}</span></div>
@@ -931,6 +960,21 @@ function tdsResult(d) {
     ${R.checks.map(c => `<div class="check ${c.ok ? "ok" : "no"}"><span class="mark">${c.ok ? "✓" : "✗"}</span><div><strong>${esc(c.check)}</strong>
       <div class="small muted">${esc(c.where)}: ${rupees(c.a)}${c.ok ? "" : ` against ${rupees(c.b)}`}</div></div></div>`).join("")}</details>
   <details class="panel"><summary><strong>How the sheets were read</strong> <span class="muted small">(change a column if it is wrong)</span></summary>${tdsSheets(d, false)}</details>`;
+}
+
+// The Government 26AS against the Giddh sheet, when the files came from the upload fields.
+function tdsCross(d) {
+  const x = d.result.cross;
+  if (!x) return d.files.some(f => f.role === "gov") ? '<div class="info" style="margin-bottom:16px">No Giddh sheet was uploaded, so the Government 26AS was not cross-checked.</div>' : "";
+  const diffs = d.result.flags.filter(f => f.kind === "TDS sheets disagree");
+  return `<div class="panel" id="tdscross"><h2>Government 26AS against the Giddh sheet <span class="badge ${x.differ ? "amber" : "green"}">${x.differ ? `${x.differ} deductor${x.differ === 1 ? "" : "s"} differ` : "Agree"}</span></h2>
+    <p class="small muted">Compared, not added. Only the Government 26AS is used in the reconciliation.</p>
+    <table><thead><tr><th>Sheet</th><th class="num">Deductors</th><th class="num">TDS</th></tr></thead><tbody>
+      <tr><td class="wrap">Government 26AS<div class="small muted">${esc(x.gov_file)}</div></td><td class="num">${x.gov_parties}</td><td class="num">${rupees(x.gov)}</td></tr>
+      <tr><td class="wrap">Giddh working sheet<div class="small muted">${esc(x.giddh_file)}</div></td><td class="num">${x.giddh_parties}</td><td class="num">${rupees(x.giddh)}</td></tr>
+      <tr class="total"><td>Difference</td><td></td><td class="num">${rupees(x.gov - x.giddh)}</td></tr></tbody></table>
+    ${diffs.length ? `<details style="margin-top:10px"><summary>Show the deductors that differ</summary><div class="scroll" style="max-height:260px"><table><thead><tr><th>Deductor</th><th class="num">Difference</th><th>Detail</th></tr></thead><tbody>
+      ${diffs.map(f => `<tr><td class="wrap">${esc(f.party)}</td><td class="num">${rupees(f.amount)}</td><td class="wrap small">${esc(f.detail)}</td></tr>`).join("")}</tbody></table></div></details>` : ""}</div>`;
 }
 
 // What only an accountant can decide. Nothing here is applied until it is answered and saved.
