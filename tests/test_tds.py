@@ -12,6 +12,7 @@ from openpyxl import Workbook, load_workbook
 from recon import tdsreco, tdsreco_ai
 from recon.tdsreco_excel import build_workbook
 from recon.tdsreco_read import UnreadableFile, iso_date, paise, read_sheets
+from recon.tdsreco_report import report
 
 
 def csv(*lines):
@@ -237,12 +238,12 @@ def test_bad_files_say_what_to_do():
 def test_workbook_ties_to_the_result():
     r = json.loads(json.dumps(tdsreco.reconcile([f("26AS_Q1.csv", Q1), f("26AS_Q2.csv", Q2), f("Tally export.csv", TALLY)])))
     wb = load_workbook(io.BytesIO(build_workbook(r)), data_only=True)
-    assert wb.sheetnames == ["Final Reconciled Receivable", "Reconciliation", "To Confirm", "Party Reco", "Ledger Marked", "Matched", "Partially Matched", "In 26AS not in Books", "In Books not in 26AS",
+    assert wb.sheetnames == ["Final Reconciled Receivable", "Reconciliation", "To Confirm", "Party Mismatches", "Party Reco", "Ledger Marked", "Matched", "Partially Matched", "In 26AS not in Books", "In Books not in 26AS",
                              "Awaiting 26AS", "Adjustments", "Duplicates and Flags", "How It Was Read"]
     first = wb.worksheets[0]
-    top = {row[0]: row[4] for row in first.iter_rows(max_row=19, values_only=True) if row[0]}
+    top = {row[0]: row[4] for row in first.iter_rows(max_row=21, values_only=True) if row[0]}
     assert top["Final reconciled TDS receivable"] == r["totals"]["adjusted"] / 100 == 71600 and top["Expected TDS"] == "Not determined" and top["Accounting review"] == "Needed"
-    body = [row for row in first.iter_rows(min_row=22, values_only=True) if row[0] and row[0] != "Total"]
+    body = [row for row in first.iter_rows(min_row=24, values_only=True) if row[0] and row[0] != "Total"]
     assert round(sum(row[7] for row in body), 2) == 71600 and all(abs(row[7] - sum(row[8:12])) < 0.005 for row in body)      # each line is fully made up of its parts
     st = {row[0]: row[2] for row in wb["Reconciliation"].iter_rows(values_only=True) if row[0]}
     assert st["Balance as per 26AS"] == 45600 and st["Reconciled balance"] == 45600 and st["Difference"] == 0
@@ -421,3 +422,61 @@ def test_api_three_upload_fields(client):
                      ((gov, {**gov, "role": "giddh"}, book), "The same file is in two fields: Government 26AS and Giddh TDS working sheet")):
         r = send(*fs)
         assert r.status_code == 400 and text in r.json()["detail"]
+
+
+# ------------------------------------------------------------------------------------------------ what the page shows
+def test_report_has_every_figure():
+    """One party of each kind; the expected figures are worked out by hand."""
+    head = "Name of Deductor,TAN of Deductor,Transaction Date,Tax Deducted"
+    names = [("ALPHA PRIVATE LIMITED", "DELA00001A", 1000), ("BRAVO PRIVATE LIMITED", "DELB00002B", 2000), ("CHARLIE PRIVATE LIMITED", "DELC00003C", 3000), ("DELTA PRIVATE LIMITED", "DELD00004D", 4000),
+             ("ECHO PRIVATE LIMITED", "DELE00005E", 5000), ("FOXTROT PRIVATE LIMITED", "DELF00006F", 6000), ("GOLF PRIVATE LIMITED", "DELG00007G", 7000)]
+    gov = csv(head, *(f"{n},{t},15-05-2025,{a}" for n, t, a in names))
+    giddh = csv(head, *(f"{n},{t},15-05-2025,{2500 if n.startswith('BRAVO') else a}" for n, t, a in names), "OSCAR PRIVATE LIMITED,DELO00008H,15-05-2025,800")
+    led = csv("Date,Particulars,Debit,Credit", "30-06-2025,Alpha Pvt Ltd,1000,", "30-06-2025,Charlie Pvt Ltd,3500,", "30-06-2025,Delta Pvt Ltd,3000,", "30-09-2025,Echo Pvt Ltd,9000,",
+              "30-06-2025,Foxtrot LLP,6000,", "30-06-2025,Golf Pvt Ltd,7000,", "30-06-2025,Golf Pvt Ltd,7000,", "30-06-2025,Oscar Pvt Ltd,800,", "30-06-2025,Zulu Pvt Ltd,600,", "30-09-2025,Alpha Pvt Ltd,250,")
+    R = json.loads(json.dumps(tdsreco.reconcile([f("gov.csv", gov, "gov"), f("giddh.csv", giddh, "giddh"), f("ledger.csv", led, "books")])))
+    P = report(R)
+    t = P["totals"]
+    assert (t["gov"], t["giddh"], t["ledger"]) == (2800000, 2930000, 3815000)
+    assert {i["key"]: (i["count"], i["amount"]) for i in P["items"]} == {
+        "not_booked": (1, 200000), "not_reported": (2, 140000), "excess": (2, 750000), "short": (1, 100000), "waiting": (1, 25000), "timing": (1, 500000), "name": (1, 600000),
+        "duplicates": (1, 700000), "sheets": (2, -130000)}
+    assert t["provisional"] and t["to_confirm"] == 2 and t["final"] == t["ledger"] + t["book"] - t["reverse"] == 3815000 + 300000 - 700000
+    assert t["hold"] == 140000 + 50000                                       # not reported, and an excess that is not a clear duplicate: nothing is reversed on a guess
+    M = {(x["party"], x["group"]): (x["gov"], x["giddh"], x["booked"], x["diff"]) for x in P["mismatches"]}
+    assert M == {("BRAVO PRIVATE LIMITED", "not_booked"): (200000, 250000, 0, -200000), ("CHARLIE PRIVATE LIMITED", "excess"): (300000, 300000, 350000, 50000),
+                 ("DELTA PRIVATE LIMITED", "short"): (400000, 400000, 300000, -100000), ("ECHO PRIVATE LIMITED", "timing"): (500000, 500000, 900000, 400000),
+                 ("FOXTROT PRIVATE LIMITED", "name"): (600000, 600000, 0, -600000), ("Foxtrot LLP", "name"): (0, 0, 600000, 600000), ("GOLF PRIVATE LIMITED", "excess"): (700000, 700000, 1400000, 700000),
+                 ("Oscar Pvt Ltd", "not_reported"): (0, 80000, 80000, 80000), ("Zulu Pvt Ltd", "not_reported"): (0, 0, 60000, 60000)}      # Alpha agrees: only its later entry waits
+    assert "Giddh shows ₹2,500.00" in next(x["note"] for x in P["mismatches"] if x["party"].startswith("BRAVO"))
+    assert [(w["party"], w["amount"], len(w["dates"])) for w in P["waiting"]] == [("ALPHA PRIVATE LIMITED", 25000, 1)] and P["duplicates"][0]["party"] == "Golf Pvt Ltd"
+    assert P["checks"]["ok"] and P["checks"]["passed"] == P["checks"]["total"] and "Expected" not in P["checks"]
+    wb = load_workbook(io.BytesIO(build_workbook(R)), data_only=True)                                                     # the workbook has the same rows
+    rows = [r for r in wb["Party Mismatches"].iter_rows(min_row=2, values_only=True) if r[0] and r[0] != "Total"]
+    assert sorted((r[1], r[4], r[5], r[6], r[7]) for r in rows) == sorted((p, a / 100, b / 100, c / 100, d / 100) for (p, _), (a, b, c, d) in M.items())
+    top = {r[0]: r[4] for r in wb.worksheets[0].iter_rows(max_row=21, values_only=True) if r[0]}
+    assert top["Total TDS as per Government 26AS"] == 28000 and top["Total TDS as per Giddh working sheet (compared only, not added)"] == 29300
+
+
+def test_report_lists_a_deductor_only_in_the_giddh_sheet_without_counting_it():
+    book = csv("Date,Particulars,Debit,Credit", "30-06-2025,Alpha Foods Pvt Ltd,20000,", "30-06-2025,Beta Steel Ltd,5400,", "30-06-2025,Gamma LLP,3000,")
+    P = report(tdsreco.reconcile(three(giddh=SAME + b"\nOMEGA LTD,DELO00001O,omega1,900", book=book)))
+    assert [(x["party"], x["group"], x["gov"], x["giddh"]) for x in P["mismatches"]] == [("OMEGA LTD", "sheets", 0, 90000)] and P["totals"]["final"] == 2840000 and not P["totals"]["provisional"]
+
+
+def test_report_for_a_result_saved_before_the_upload_fields():
+    r = json.loads(json.dumps(tdsreco.reconcile([f("26AS_Q1.csv", Q1), f("26AS_Q2.csv", Q2), f("Tally export.csv", TALLY)])))
+    r.pop("cross")
+    for x in r["lines"]:
+        x.pop("key")
+    P = report(r)
+    assert P["totals"]["giddh"] is None and P["totals"]["gov"] == r["totals"]["tax"] and "sheets" not in {i["key"] for i in P["items"]} and P["mismatches"] and len(build_workbook(r)) > 5000
+
+
+def test_api_needs_only_the_three_files(client):
+    gov, giddh, book = three(giddh=OTHER)
+    r = client.post("/api/tds", data={"meta": json.dumps({"roles": ["gov", "giddh", "books"]})}, files=[("files", (x["name"], x["data"])) for x in (gov, giddh, book)])
+    d = client.get(f"/api/tds/{r.json()['id']}").json()
+    P = d["result"]["report"]
+    assert P["totals"]["gov"] == 2840000 and P["totals"]["giddh"] == 2690000 and P["totals"]["sheets_differ"] == 3 and d["summary"]["giddh"] == 2690000
+    assert "by" not in d["result"]["cross"]

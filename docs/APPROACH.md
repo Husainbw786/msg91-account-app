@@ -453,7 +453,7 @@ never committed (keep them in `private-samples/`, which git ignores).
 
 ## TDS Reconciliation (26AS against the TDS receivable ledger)
 
-Code: `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_excel.py`. Everything runs on this server in integer paise.
+Code: `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_report.py`, `recon/tdsreco_excel.py`. Everything runs on this server in integer paise.
 
 1. **Read.** Tables are found by their headings. An Annual Tax Statement has transaction rows nested under each deductor row;
    both levels are kept and must agree. TCS and default parts are left out. Hidden rows are included. Printed totals and the
@@ -480,6 +480,10 @@ Code: `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_excel.py`. Eve
    buckets equals the 26AS. This proves the sums and nothing else, so the page and the workbook show it apart from the
    **accounting review**: open confirmations, proposed entries, credits that are not final, and the cutoff.
 9. **Expected TDS** (invoice value x rate) is never worked out. The page and workbook say that it was not determined, and why.
+
+The page has three file fields and no other input. `recon/tdsreco_report.py` prepares every figure and list it shows, and the
+workbook's "Party Mismatches" sheet uses the same rows. The column choices appear only when a sheet cannot be read. The API still
+accepts a name, Google Sheets links and rules (cutoff, tolerance, parties to leave out); the page does not send them.
 
 The workbook starts with "Final Reconciled Receivable": the ledger balance, proposed entries and final receivable, split into
 supported by 26AS, waiting, to be confirmed and on hold, for every party. It is marked provisional while anything is unconfirmed.
