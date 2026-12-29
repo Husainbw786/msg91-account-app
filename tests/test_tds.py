@@ -417,8 +417,7 @@ def test_api_three_upload_fields(client):
     assert client.post(f"/api/tds/{d['id']}/settings", json={"rules": {"tolerance": 5}}).status_code == 200      # reconciling again keeps the fields
     assert client.get(f"/api/tds/{d['id']}").json()["result"]["cross"]["differ"] == 3
     assert client.get(f"/api/tds/{d['id']}/report.xlsx").status_code == 200
-    assert send(gov, book).status_code == 200                                                       # the Giddh sheet is optional
-    for fs, text in (((giddh, book), "Add the Government 26AS."), ((gov, giddh), "Add the TDS receivable ledger."), ((gov, gov, book), "one file in each field"),
+    for fs, text in (((gov, book), "Add the Giddh TDS working sheet."), ((giddh, book), "Add the Government 26AS."), ((gov, giddh), "Add the TDS receivable ledger."), ((gov, gov, giddh, book), "one file in each field"),
                      ((gov, {**gov, "role": "giddh"}, book), "The same file is in two fields: Government 26AS and Giddh TDS working sheet")):
         r = send(*fs)
         assert r.status_code == 400 and text in r.json()["detail"]

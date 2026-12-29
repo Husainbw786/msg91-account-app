@@ -466,8 +466,8 @@ async def create_tds(background: BackgroundTasks, meta: str = Form("{}"), files:
         if f["role"] not in ("", "tds", *TDS_SLOTS):
             f["role"] = ""
     used = [f["role"] for _, f in got]
-    if "gov" in used or "giddh" in used:                         # the three upload fields: one file each, never the same file twice
-        for k in ("gov", "books"):
+    if "gov" in used or "giddh" in used:                         # the three upload fields: all required, one file each, never the same file twice
+        for k in TDS_SLOTS:
             if k not in used:
                 raise HTTPException(400, f"Add the {TDS_SLOTS[k]}.")
         if len(used) > len(set(used)):

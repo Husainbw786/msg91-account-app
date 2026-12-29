@@ -803,7 +803,7 @@ async function renderTdsHome() {
         <div class="row slotfile" hidden><span class="name"></span><span class="small muted" data-size></span><div class="spacer"></div>
           <button type="button" class="secondary" data-replace aria-label="Replace ${title}">Replace</button><button type="button" class="secondary" data-remove aria-label="Remove ${title}">Remove</button></div>
         <div class="small neg" data-err role="alert"></div></div>`).join("")}
-      <p class="small muted">Excel, CSV or a Google Sheet shared as "Anyone with the link can view".</p>
+      <p class="small muted">All three files are required. Excel, CSV or a Google Sheet shared as "Anyone with the link can view".</p>
       <details><summary>Settings</summary>${tdsRuleFields({})}</details>
       <div class="row" style="margin-top:14px"><button type="submit" id="tgo" disabled>Reconcile</button><span id="tmsg" class="muted"></span></div>
     </form>
@@ -817,12 +817,12 @@ async function renderTdsHome() {
       const x = slots[k], box = boxOf(k), q = sel => box.querySelector(sel);
       q("input[type=file]").hidden = q(".slotlink").hidden = !!x; q(".slotfile").hidden = !x;
       q(".slotfile .name").textContent = x ? x.name : ""; q("[data-size]").textContent = x && x.file ? `${Math.max(1, Math.round(x.size / 1024))} KB` : "";
-      q("[data-state]").textContent = x ? "Added" : k === "giddh" ? "Optional" : "Required"; q("[data-state]").className = `badge ${x ? "green" : "grey"}`;
+      q("[data-state]").textContent = x ? "Added" : "Required"; q("[data-state]").className = `badge ${x ? "green" : "grey"}`;
       box.classList.toggle("filled", !!x);
     });
-    go.disabled = !(slots.gov && slots.books);
-    const need = TDS_SLOTS.filter(([k]) => k !== "giddh" && !slots[k]).map(x => x[1]);
-    say(need.length ? `Still needed: ${need.join(" and ")}` : slots.giddh ? "All three files are ready." : "Without the Giddh sheet there is no cross-check.");
+    const need = TDS_SLOTS.filter(([k]) => !slots[k]).map(x => x[1]);
+    go.disabled = need.length > 0;
+    say(need.length ? `Still needed: ${need.join(", ")}` : "All three files are ready.");
   };
   const fail = (k, t) => { boxOf(k).querySelector("[data-err]").textContent = t; };
   const put = (k, x) => {
@@ -851,7 +851,7 @@ async function renderTdsHome() {
   draw();
   document.getElementById("tdsform").onsubmit = async ev => {
     ev.preventDefault();
-    if (!TDS_SLOTS.every(([k]) => slots[k] || useLink(k)) || !slots.gov || !slots.books) return;
+    if (!TDS_SLOTS.every(([k]) => slots[k] || (useLink(k) && slots[k]))) return;
     try {
       const have = TDS_SLOTS.map(([k]) => ({ role: k, ...slots[k] })), up = have.filter(x => x.file), fd = new FormData();
       fd.append("meta", JSON.stringify({ name: document.getElementById("tname").value, roles: up.map(x => x.role),

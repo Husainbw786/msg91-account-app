@@ -462,7 +462,7 @@ Code: `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_excel.py`. Eve
    is used and the other is a cross-check. Otherwise (e.g. Q1 and Q2) they are added. **This guess is only for files sent without a
    field.** The page has three upload fields (roles `gov`, `giddh`, `books`): the Giddh sheet is then always compared with the
    Government 26AS and never added, however different it is. A deductor that is only in the Giddh sheet is shown as a difference
-   and gives no credit. The government file and the ledger are required. The same file twice, or the two swapped, is refused.
+   and gives no credit. All three files are required. The same file twice, or the two swapped, is refused.
 3. **Period covered.** The last quarter holding at least 10% of the busiest quarter's 26AS lines, or the user's date. Later ledger
    entries wait for the next 26AS; they are not errors.
 4. **Who is who.** Certain: the TAN, or the same company name (Pvt / Private, Ltd / Limited, Engg / Engineering and similar are the
