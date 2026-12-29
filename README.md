@@ -14,11 +14,9 @@ A web app for Walkover's accounts team. It answers three questions (the left sid
   year) is available for checking.
 - **Payment check.** Walkover's ledger only: each invoice against the payment received for it, at 2% or 10% TDS
   or in full, with Remaining filled in.
-- **TDS Reconciliation.** Does the TDS receivable ledger agree with Form 26AS? Upload three files (Government 26AS, Giddh TDS
-  working sheet, TDS receivable ledger) and click Reconcile; there is nothing else to fill in. The Giddh sheet is compared with
-  the Government sheet and never added. The page shows the three totals, what is not booked, not reported, booked in excess or
-  short, party-wise mismatches, duplicates, timing differences and the final receivable. Uncertain names and later entries are
-  flagged, never assumed; confirming them is optional. The Excel report has everything, with live formulas.
+- **TDS Reconciliation.** Upload two files (Government Form 26AS and the Giddh TDS working sheet) and click Reconcile; there is
+  nothing else to fill in. The two are compared deductor by deductor, never added, and the download is a TDS receivable ledger in the
+  layout of a Giddh ledger export. Records saved earlier with a ledger as a third file still open.
 
 **How it works, in one line.** The file is read by rules first (AI only when the reading is in doubt). Every amount
 is copied from the cells by code; AI never types a number. The reconciliation itself is pure maths.
@@ -166,6 +164,7 @@ Embarko runs `python main.py` (binds `0.0.0.0:$PORT`) with dependencies from `re
 | `recon/paycheck.py` | Payment check (registers and ledgers) |
 | `app/tds.py` | TDS reconciliations: stored like payment checks (kind `tds` in the checks collection), so no new table or setting is needed |
 | `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_excel.py` | TDS reconciliation: read sheets and find tables; match and balance; the workbook |
+| `recon/tdsreceivable.py` | The two-file flow of the page: compares the sheets and writes the TDS receivable ledger |
 | `recon/tdsreco_ai.py` | Optional AI for TDS (unfamiliar headings, brand names), direct to Anthropic with `ANTHROPIC_API_KEY`; never viaSocket. Without the key the user picks columns and names |
 | `main.py`, `deploy/embarko_deploy.sh` | Hosting entry point and deploy script |
 

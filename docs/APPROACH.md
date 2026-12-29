@@ -451,7 +451,25 @@ never committed (keep them in `private-samples/`, which git ignores).
   ledgers in 8 formats; every outcome (2%, 10%, full, part payments, combined, short, unpaid, credit note).
 - Unit tests for each tier, the payment check, sign-in and the reading regressions from real files.
 
-## TDS Reconciliation (26AS against the TDS receivable ledger)
+## TDS Reconciliation (26AS and the Giddh sheet to the TDS receivable sheet)
+
+Code: `recon/tdsreceivable.py`. The page has two required file fields and no other input. Reading and TAN matching are shared with the
+section below.
+
+1. **Compare.** Deductor by deductor, by TAN, or by the same company name when a sheet has no TAN. Any difference is shown, even 0.01.
+2. **Amounts** are the Government's tax deducted. The Giddh sheet is never added. A deductor that is only in the Giddh sheet gets no row.
+3. **Rows.** One per deductor and quarter, dated the last day of the quarter of its 26AS transactions, as the accounts team books them. A
+   negative quarter goes in Credit. A deductor with no TDS gets no row. Undated amounts keep a blank Date.
+4. **Particulars** is `Name (username)`: the name in the 26AS, and the username in the Giddh sheet or its username list. Without one it is
+   the name only. A username is not taken from another TAN or from a different legal form (Limited / Private Limited).
+5. **Layout.** One sheet, "Ledger", the same as a Giddh ledger export: heading, columns, widths, fonts, merged cells, text balances with
+   "Dr." / "Cr.", Total, Closing Balance and Reckoning (debits plus closing balance on both sides, as in the export). The opening balance is
+   0.00, because the two sheets have none. Company and dates come from the statement.
+6. **Checks.** Printed totals, transaction lines against deductor totals, and rows against the Government total. A failed check is shown in red.
+
+## TDS records saved with a ledger as a third file (26AS against the TDS receivable ledger)
+
+The page no longer makes these; they still open, run again and download.
 
 Code: `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_report.py`, `recon/tdsreco_excel.py`. Everything runs on this server in integer paise.
 

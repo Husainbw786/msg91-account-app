@@ -213,7 +213,7 @@ function renderSidebar(active) {
   $side.innerHTML = active === null ? "" :
     item("recon", "#/", "Two-party reconciliation", "Walkover's ledger against the counterparty's")
     + item("pay", "#/payments", "Payment check", "Walkover's ledger only: each invoice against the payment received")
-    + item("tds", "#/tds", "TDS Reconciliation", "26AS or TDS sheets against the TDS receivable ledger");
+    + item("tds", "#/tds", "TDS Reconciliation", "Form 26AS and Giddh sheet to TDS receivable sheet");
 }
 function statusBadge(s) {
   const map = { parsing: ["grey", "Reading"], parsed: ["amber", "Check columns"], reconciling: ["grey", "Reconciling"],
@@ -749,7 +749,7 @@ function bindCheck(c) {
 route();
 
 // ------------------------------------------------------------------ TDS reconciliation
-const TDS_SLOTS = [["gov", "Government Portal TDS Sheet (Form 26AS)"], ["giddh", "Giddh TDS Working Sheet"], ["books", "TDS Receivable Ledger"]];
+const TDS_SLOTS = [["gov", "Government Portal TDS Sheet (Form 26AS)"], ["giddh", "Giddh TDS Working Sheet"]];
 
 const rupees = p => plain(p / 100);
 
@@ -767,7 +767,7 @@ function tdsBadge(d) {
 async function renderTdsHome() {
   const slots = {};                                      // role -> File
   $app.innerHTML = `<h1>TDS Reconciliation</h1>
-  <p class="muted">Upload the three files and click Reconcile. Excel or CSV.</p>
+  <p class="muted">Upload the two sheets and click Reconcile. You get the TDS receivable sheet to download. Excel or CSV.</p>
   <div class="panel">
     <form id="tdsform">
       ${TDS_SLOTS.map(([k, title], i) => `<div class="slot" data-slot="${k}"><div class="slothead"><label for="tf-${k}">${i + 1}. ${title}</label><span class="badge grey" data-state></span></div>
@@ -814,9 +814,9 @@ async function renderTdsHome() {
     if (!list.length) { el.textContent = "No TDS reconciliations yet."; return; }
     el.classList.remove("muted");
     const money = (d, k) => d.summary && d.summary[k] != null ? rupees(d.summary[k]) : "";
-    el.innerHTML = `<div style="overflow-x:auto"><table><thead><tr><th>Started</th><th>Files</th><th>By</th><th>Result</th><th class="num">Government</th><th class="num">Ledger</th><th class="num">Final receivable</th></tr></thead><tbody>
+    el.innerHTML = `<div style="overflow-x:auto"><table><thead><tr><th>Started</th><th>Files</th><th>By</th><th>Result</th><th class="num">Government</th><th class="num">Giddh</th><th class="num">TDS receivable</th></tr></thead><tbody>
       ${list.map(d => `<tr><td><a href="#/tds/${esc(d.id)}">${esc((d.created_at || "").slice(0, 16).replace("T", " "))}</a></td><td class="small">${d.files.map(f => esc(f.name)).join("<br>")}</td>
-        <td class="small">${esc(d.created_by)}</td><td>${tdsBadge(d)}</td><td class="num">${money(d, "tax")}</td><td class="num">${money(d, "books")}</td><td class="num">${money(d, "final")}</td></tr>`).join("")}</tbody></table></div>`;
+        <td class="small">${esc(d.created_by)}</td><td>${tdsBadge(d)}</td><td class="num">${money(d, "tax")}</td><td class="num">${money(d, "giddh")}</td><td class="num">${money(d, "final")}</td></tr>`).join("")}</tbody></table></div>`;
   } catch (e) { /* handled */ }
 }
 
@@ -833,14 +833,14 @@ async function renderTds(id) {
   let d;
   try { d = await tdsApi(`/api/tds/${id}`, 30); } catch (e) { if (e.message !== "signin") $app.innerHTML = `<div class="error">${esc(e.message)} <a href="#/tds">Back to TDS Reconciliation</a></div>`; return; }
   if (location.hash !== `#/tds/${id}`) return;           // the user moved on while it loaded
-  const R = d.result, done = R && R.status === "done" && d.status === "done";
+  const R = d.result, done = R && R.status === "done" && d.status === "done", two = R && R.kind === "receivable";
   let html = `<div class="row"><div><a href="#/tds">← TDS Reconciliation</a><h1>TDS Reconciliation result</h1>
       <div class="muted small">${d.files.map(f => esc(f.name)).join(" · ")} · started ${esc((d.created_at || "").slice(0, 16).replace("T", " "))} by ${esc(d.created_by)}</div></div>
-      <div class="spacer"></div>${done ? `<a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">Download Excel report</a>` : tdsBadge(d)}</div><div style="margin-top:16px"></div>`;
+      <div class="spacer"></div>${done ? `<a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">${two ? "Download TDS receivable sheet" : "Download Excel report"}</a>` : tdsBadge(d)}</div><div style="margin-top:16px"></div>`;
   if (d.status === "working") {
     if (TDS_WAIT.id !== id) { TDS_WAIT.id = id; TDS_WAIT.from = Date.now(); }
     const s = Math.round((Date.now() - TDS_WAIT.from) / 1000);
-    if (s > 300) { TDS_WAIT.id = ""; $app.innerHTML = html + '<div class="error">This is taking too long. <a href="#/tds">Upload the three files again</a>.</div>'; return; }
+    if (s > 300) { TDS_WAIT.id = ""; $app.innerHTML = html + '<div class="error">This is taking too long. <a href="#/tds">Upload the files again</a>.</div>'; return; }
     $app.innerHTML = html + `<div class="panel"><span class="spinner"></span>Reading the files and matching every entry… ${s} s</div>`;
     pollTimer = setTimeout(() => renderTds(id), 1200);
     return;
@@ -849,12 +849,50 @@ async function renderTds(id) {
   if (d.error) html += `<div class="error">${esc(d.error)} <a href="#/tds">Upload the files again</a></div>`;
   else if (R && R.status === "needs_columns") {
     html += `<div class="info">Could not find ${R.missing.map(esc).join(" and ")}. Say what each sheet is and which column holds what, then read it again.</div>${tdsSheets(d)}`;
-  } else if (done) html += tdsResult(d);
+  } else if (done) html += two ? tdsReceivable(d) : tdsResult(d);
   $app.innerHTML = html;
   bindTds(d);
 }
 
-// Every figure and list here is prepared by the server (recon/tdsreco_report.py).
+// The result of the two uploads. Every figure is prepared by the server (recon/tdsreceivable.py).
+function tdsReceivable(d) {
+  const P = d.result.report, t = P.totals, c = P.checks, n = (x, one, many) => `${x} ${x === 1 ? one : many}`;
+  const tile = (label, v, sub, cls = "") => `<div class="tile ${cls}"><div class="k">${label}</div><div class="v">${rupees(v)}</div><div class="small">${sub}</div></div>`;
+  const some = (names, max) => names.slice(0, max).map(esc).join(", ") + (names.length > max ? ` and ${names.length - max} more` : "");
+  const notes = [
+    P.no_user.length ? `<strong>${n(P.no_user.length, "deductor has", "deductors have")} no username in the Giddh sheet</strong>, so Particulars shows the name only: ${some(P.no_user, 8)}.` : "",
+    P.nil.length ? `<strong>${n(P.nil.length, "deductor has", "deductors have")} no TDS</strong> (0.00 in the Government sheet), so there is no row: ${some(P.nil, 8)}.` : "",
+    P.undated ? "<strong>Some amounts have no date</strong> in the two sheets, so their Date is left blank." : "",
+    ...P.notes.map(x => `<strong>${esc(x.kind)}: ${n(x.count, "deductor", "deductors")}, ${rupees(x.amount)}.</strong> ${esc(x.detail)}`)].filter(Boolean);
+  return `
+  ${c.ok ? "" : `<div class="error"><strong>The figures do not add up. Do not rely on this result.</strong> ${c.failed.map(f => `${esc(f.check)} (${esc(f.where)}): ${rupees(f.a)} against ${rupees(f.b)}`).join("; ")}</div>`}
+  ${P.warnings.map(w => `<div class="error">${esc(w)}</div>`).join("")}
+  <div class="tiles">
+    ${tile("TDS as per Government Portal", t.gov, n(t.gov_parties, "deductor", "deductors"))}
+    ${tile("TDS as per Giddh", t.giddh, n(t.giddh_parties, "deductor", "deductors"))}
+    ${tile("Difference", t.difference, t.differ ? `${n(t.differ, "deductor does", "deductors do")} not agree` : "Every deductor agrees", t.differ ? "warn" : "ok")}
+  </div>
+  <div class="tile final ${t.differ ? "warn" : "ok"}"><div class="k">TDS receivable (closing balance)</div><div class="v">${rupees(t.closing)}</div>
+    <div>${n(P.entries.length, "entry", "entries")}, from the Government sheet. The Giddh sheet is compared, never added.</div></div>
+  <div class="panel" id="tdscompare"><h2>Government and Giddh compared</h2>
+    <div style="overflow-x:auto"><table><thead><tr><th>Result</th><th class="num">Deductors</th><th class="num">Government</th><th class="num">Giddh</th><th>In the receivable sheet</th></tr></thead><tbody>
+    ${P.groups.map(g => `<tr class="${g.count ? "" : "muted"}"><td class="wrap">${esc(g.label)}</td><td class="num">${g.count}</td><td class="num">${rupees(g.gov)}</td><td class="num">${rupees(g.giddh)}</td><td class="wrap small">${esc(g.note)}</td></tr>`).join("")}</tbody></table></div>
+    <p class="small muted" id="tdsread">Read: ${P.read.map(f => `${esc(f.label)}, ${n(f.rows, "row", "rows")}${f.lines ? ` (${n(f.lines, "transaction", "transactions")})` : ""}`).join("; ")}.${d.seconds != null ? ` Processed in ${n(d.seconds, "second", "seconds")}. ${P.ai ? "AI helped to read a sheet with unfamiliar headings." : "No AI was used."}` : ""}
+      ${c.ok ? `The figures add up (${c.passed} of ${c.total} checks).` : ""}</p></div>
+  ${P.differences.length ? `<div class="panel" id="tdsmismatch"><h2>Deductors that do not agree (${P.differences.length})</h2>
+    <div class="scroll" style="max-height:360px"><table><thead><tr><th>Deductor</th><th>Reason</th><th class="num">Government</th><th class="num">Giddh</th><th class="num">Difference</th></tr></thead><tbody>
+    ${P.differences.slice(0, TDS_ROWS).map(x => `<tr><td class="wrap">${esc(x.party)}<div class="small muted">${esc(x.tan)}</div></td><td>${esc(P.labels[x.kind])}</td><td class="num">${rupees(x.gov)}</td><td class="num">${rupees(x.giddh)}</td><td class="num">${rupees(x.diff)}</td></tr>`).join("")}</tbody></table></div>
+    ${P.differences.length > TDS_ROWS ? `<p class="small muted">Showing ${TDS_ROWS} of ${P.differences.length}.</p>` : ""}</div>` : ""}
+  ${notes.length ? `<div class="panel" id="tdsnotes"><h2>Points to know</h2><ul>${notes.map(x => `<li>${x}</li>`).join("")}</ul></div>` : ""}
+  <div class="panel" id="tdsledger"><h2>TDS receivable sheet ${esc(P.head.year)}</h2>
+    <p class="small muted">Each row is a deductor's TDS for one quarter, dated the last day of that quarter. The download has the same rows.</p>
+    <div class="scroll" style="max-height:460px"><table><thead><tr><th>Date</th><th>Particulars</th><th class="num">Debit</th><th class="num">Credit</th><th class="num">Balance</th></tr></thead><tbody>
+    ${P.entries.slice(0, TDS_ROWS).map(e => `<tr><td>${e.date ? dmy(e.date) : ""}</td><td class="wrap">${esc(e.particulars)}</td><td class="num">${e.debit ? rupees(e.debit) : ""}</td><td class="num">${e.credit ? rupees(e.credit) : ""}</td><td class="num">${esc(e.balance)}</td></tr>`).join("")}
+    ${P.entries.length > TDS_ROWS ? "" : `<tr class="total"><td>Total</td><td></td><td class="num">${rupees(t.debit)}</td><td class="num">${rupees(t.credit)}</td><td></td></tr>`}</tbody></table></div>
+    ${P.entries.length > TDS_ROWS ? `<p class="small muted">Showing ${TDS_ROWS} of ${P.entries.length} rows. The download has all of them.</p>` : ""}</div>`;
+}
+
+// Results saved before, when the TDS receivable ledger was a third upload. Prepared by the server (recon/tdsreco_report.py).
 function tdsResult(d) {
   const P = d.result.report, t = P.totals, c = P.checks;
   const tile = (label, v, sub, cls = "") => `<div class="tile ${cls}"><div class="k">${label}</div><div class="v">${v === null ? "Not uploaded" : rupees(v)}</div><div class="small">${sub}</div></div>`;

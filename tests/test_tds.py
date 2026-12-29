@@ -407,21 +407,22 @@ def test_workbook_shows_the_cross_check():
         assert any("Government 26AS and the Giddh" in str(r[0]) for r in rows) == (g is OTHER)
 
 
-def test_api_three_upload_fields(client):
-    def send(*fs):
-        return client.post("/api/tds", data={"meta": json.dumps({"name": "Q1", "roles": [x["role"] for x in fs]})}, files=[("files", (x["name"], x["data"])) for x in fs])
+def saved3(client, *fs):
+    """A record as the version with three upload fields left it: made and run by the server, then read through the API."""
+    from app import tds
+    doc = tds.create("Q1", "admin", [(x["data"], {"name": x["name"], "ext": ".csv", "role": x["role"], "url": None}) for x in fs], {})
+    tds.run(doc["id"])
+    return client.get(f"/api/tds/{doc['id']}").json()
 
+
+def test_records_with_a_ledger_still_open_and_run(client):
     gov, giddh, book = three(giddh=OTHER)
-    d = client.get(f"/api/tds/{send(book, giddh, gov).json()['id']}").json()             # any order
+    d = saved3(client, book, giddh, gov)
     assert d["status"] == "done" and {x["name"]: x["role"] for x in d["files"]} == {"form.csv": "gov", "working.csv": "giddh", "ledger.csv": "books"}
     assert d["result"]["totals"]["tax"] == 2840000 and d["result"]["cross"]["differ"] == 3 and d["summary"]["sheets_differ"] == 3
     assert client.post(f"/api/tds/{d['id']}/settings", json={"rules": {"tolerance": 5}}).status_code == 200      # reconciling again keeps the fields
     assert client.get(f"/api/tds/{d['id']}").json()["result"]["cross"]["differ"] == 3
     assert client.get(f"/api/tds/{d['id']}/report.xlsx").status_code == 200
-    for fs, text in (((gov, book), "Add the Giddh TDS working sheet."), ((giddh, book), "Add the Government 26AS."), ((gov, giddh), "Add the TDS receivable ledger."), ((gov, gov, giddh, book), "one file in each field"),
-                     ((gov, {**gov, "role": "giddh"}, book), "The same file is in two fields: Government 26AS and Giddh TDS working sheet")):
-        r = send(*fs)
-        assert r.status_code == 400 and text in r.json()["detail"]
 
 
 # ------------------------------------------------------------------------------------------------ what the page shows
@@ -473,24 +474,16 @@ def test_report_for_a_result_saved_before_the_upload_fields():
     assert P["totals"]["giddh"] is None and P["totals"]["gov"] == r["totals"]["tax"] and "sheets" not in {i["key"] for i in P["items"]} and P["mismatches"] and len(build_workbook(r)) > 5000
 
 
-def test_api_needs_only_the_three_files(client):
-    gov, giddh, book = three(giddh=OTHER)
-    r = client.post("/api/tds", data={"meta": json.dumps({"roles": ["gov", "giddh", "books"]})}, files=[("files", (x["name"], x["data"])) for x in (gov, giddh, book)])
-    d = client.get(f"/api/tds/{r.json()['id']}").json()
+def test_report_of_a_saved_record(client):
+    d = saved3(client, *three(giddh=OTHER))
     P = d["result"]["report"]
     assert P["totals"]["gov"] == 2840000 and P["totals"]["giddh"] == 2690000 and P["totals"]["sheets_differ"] == 3 and d["summary"]["giddh"] == 2690000
     assert "by" not in d["result"]["cross"]
 
 
 # ------------------------------------------------------------------------------------------------ never stuck, and AI only as a last resort
-def send3(client, *fs):
-    r = client.post("/api/tds", data={"meta": json.dumps({"roles": [x["role"] for x in fs]})}, files=[("files", (x["name"], x["data"])) for x in fs])
-    assert r.status_code == 200, r.text
-    return client.get(f"/api/tds/{r.json()['id']}").json()
-
-
 def test_all_three_files_are_received_and_read(client):
-    d = send3(client, *three(giddh=OTHER))
+    d = saved3(client, *three(giddh=OTHER))
     assert [(x["label"], x["file"], x["rows"]) for x in d["result"]["report"]["read"]] == [("Government 26AS", "form.csv", 3), ("Giddh TDS working sheet", "working.csv", 4), ("TDS receivable ledger", "ledger.csv", 3)]
     assert d["seconds"] < 5 and d["result"]["report"]["ai"] is False
 
@@ -498,7 +491,7 @@ def test_all_three_files_are_received_and_read(client):
 @pytest.mark.parametrize("slot,label", [("gov", "Government 26AS"), ("giddh", "Giddh TDS working sheet"), ("books", "TDS receivable ledger")])
 def test_a_file_that_cannot_be_read_is_named_not_skipped(client, slot, label):
     fs = [{**x, "data": b"alpha,beta\nfoo,bar\n", "name": "odd.csv"} if x["role"] == slot else x for x in three()]
-    d = send3(client, *fs)
+    d = saved3(client, *fs)
     assert d["status"] == "needs_columns" and d["result"]["missing"] == [f"any TDS amounts in the {label} (odd.csv)"]
 
 
@@ -508,7 +501,7 @@ def test_a_run_that_takes_too_long_is_stopped(client, monkeypatch):
     gate = threading.Event()
     monkeypatch.setattr(tds, "LIMIT", 0.2)
     monkeypatch.setattr(tds.tdsreco, "reconcile", lambda *a, **k: gate.wait(5) and {})
-    d = send3(client, *three())
+    d = saved3(client, *three())
     gate.set()
     assert d["status"] == "failed" and "stopped" in d["error"]
     monkeypatch.undo()
@@ -519,14 +512,14 @@ def test_waiting_for_another_run_ends_too(client, monkeypatch):
     from app import tds
     monkeypatch.setattr(tds, "LIMIT", 0.1)
     with tds._one_at_a_time:
-        d = send3(client, *three())
+        d = saved3(client, *three())
     assert d["status"] == "failed" and "busy" in d["error"]
 
 
 def test_a_run_interrupted_by_a_restart_does_not_stay_working(client):
     from app import tds
     from app.store import get_store
-    d = send3(client, *three())
+    d = saved3(client, *three())
     doc = {**get_store().get(tds.COLL, d["id"]), "status": "working"}
     get_store().put(tds.COLL, d["id"], doc)                                  # just started: still working
     assert client.get(f"/api/tds/{d['id']}").json()["status"] == "working"
@@ -550,8 +543,8 @@ def test_ai_is_asked_only_when_a_sheet_cannot_be_read(client, monkeypatch):
             pytest.fail("names were sent to AI")
 
     monkeypatch.setattr(tds, "assistant", lambda: Slow())
-    assert send3(client, *three(giddh=OTHER))["status"] == "done" and not asked                          # readable files: AI is not called at all
-    d = send3(client, *[{**x, "data": b"alpha,beta\nfoo,12\nbar,30\n"} if x["role"] == "giddh" else x for x in three()])
+    assert saved3(client, *three(giddh=OTHER))["status"] == "done" and not asked                          # readable files: AI is not called at all
+    d = saved3(client, *[{**x, "data": b"alpha,beta\nfoo,12\nbar,30\n"} if x["role"] == "giddh" else x for x in three()])
     assert d["status"] == "needs_columns" and asked == [1]                                               # asked once; no answer: the user picks the columns
 
 

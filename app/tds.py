@@ -1,4 +1,5 @@
-"""TDS reconciliations: 26AS / TDS sheets against the TDS receivable ledger (recon/tdsreco.py).
+"""TDS reconciliations: the Government 26AS and the Giddh sheet, and the TDS receivable sheet made from them (recon/tdsreceivable.py).
+Records from before, with a TDS receivable ledger as a third file, still open and run as they did (recon/tdsreco.py).
 
 Kept like payment checks: a small document in the "checks" collection (kind "tds"), with the uploads and the result
 as blobs, so no new table or setting is needed. The Excel workbook is rebuilt from the saved result on download.
@@ -6,13 +7,14 @@ as blobs, so no new table or setting is needed. The Excel workbook is rebuilt fr
 from __future__ import annotations
 
 import datetime as dt
+import re
 import threading
 import time
 import traceback
 import uuid
 from typing import Optional
 
-from recon import tdsreco
+from recon import tdsreceivable, tdsreco
 from recon.tdsreco_ai import assistant
 from recon.tdsreco_excel import REVIEW_NOTE, build_workbook, review_items
 from recon.tdsreco_read import UnreadableFile
@@ -26,7 +28,7 @@ IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 LIMIT = 120                                    # seconds one reconciliation may take, and may wait for its turn
 TOO_LONG = f"This took longer than {LIMIT} seconds, so it was stopped. Check that the files hold only the sheets needed, then upload them again."
 BUSY = "The server was busy with other reconciliations. Upload the files again in a few minutes."
-STOPPED = "This reconciliation was interrupted, most likely because the server restarted. Upload the three files again."
+STOPPED = "This reconciliation was interrupted, most likely because the server restarted. Upload the files again."
 _lock = threading.Lock()
 _one_at_a_time = threading.Lock()              # the server has 256 MB: large statements are worked on one by one
 
@@ -87,13 +89,19 @@ def list_recent(limit: int = 200) -> list[dict]:
     return [public(d) for d in docs[:limit]]
 
 
+def two_sheets(files: list[dict]) -> bool:
+    """The two upload fields of the page. Older records also have a ledger, or files without a field."""
+    return sorted(f.get("role") or "" for f in files) == sorted(tdsreceivable.FIELDS)
+
+
 def _work(files: list[dict], rules, setup) -> dict:
     """Rules only. AI is asked once, and only when a sheet could not be read at all (and a key is set)."""
-    res = tdsreco.reconcile(files, rules, setup)
+    reconcile = tdsreceivable.reconcile if two_sheets(files) else tdsreco.reconcile
+    res = reconcile(files, rules, setup)
     helper = assistant() if res["status"] == "needs_columns" else None
     if helper:
         try:
-            return {**tdsreco.reconcile(files, rules, setup, helper), "ai": True}
+            return {**reconcile(files, rules, setup, helper), "ai": True}
         except UnreadableFile:
             raise
         except Exception:                      # no answer, or a slow one: the user picks the columns instead
@@ -140,7 +148,10 @@ def run(tds_id: str) -> None:
         finally:
             _one_at_a_time.release()
         summary = None
-        if res["status"] == "done":
+        if res["status"] == "done" and res.get("kind") == "receivable":
+            t = res["totals"]
+            summary = {"tax": t["gov"], "giddh": t["giddh"], "final": t["closing"], "difference": 0, "checks_ok": all(c["ok"] for c in res["checks"]), "sheets_differ": t["differ"], "to_confirm": 0}
+        elif res["status"] == "done":
             t = res["totals"]
             summary = {"books": t["books"], "tax": t["tax"], "difference": t["difference"], "checks_ok": all(c["ok"] for c in res["checks"]),
                        "cutoff_ok": not any(f["kind"] == "Check the cutoff date" for f in res["flags"]), "final": t["adjusted"], "sheets_differ": (res["cross"] or {}).get("differ", 0),
@@ -189,7 +200,11 @@ def view(doc: dict) -> dict:
     """What the page shows. Ledger rows stay on the server; the workbook has them."""
     out = {**public(doc), "rules": doc.get("rules") or {}, "result": None, "roles": tdsreco.ROLES, "fields": tdsreco.FIELD_LABELS}
     res = get_json(f"tds/{doc['id']}/result.json") if doc.get("has_result") else None
-    if res:
+    if res and res.get("kind") == "receivable":
+        out["result"] = {k: res[k] for k in ("kind", "status", "missing", "tables") if k in res}
+        if res["status"] == "done":
+            out["result"]["report"] = tdsreceivable.report(res)
+    elif res:
         keep = ("status", "missing", "tables", "covered_to", "covered_by", "sources", "cross", "totals", "counts", "adjustments", "flags", "checks",
                 "reviews", "expected_tds", "unplaced", "unknown_pairs")
         out["result"] = {k: res[k] for k in keep if k in res}
@@ -202,8 +217,12 @@ def view(doc: dict) -> dict:
     return out
 
 
-def workbook(doc: dict) -> bytes:
+def workbook(doc: dict) -> tuple[bytes, str]:
+    """The Excel download and its file name."""
     res = get_json(f"tds/{doc['id']}/result.json")
     if not res or res.get("status") != "done":
         raise FileNotFoundError("the result is no longer stored")
-    return build_workbook(res)
+    if res.get("kind") == "receivable":
+        return tdsreceivable.workbook(res), tdsreceivable.filename(res)
+    fname = re.sub(r"[^A-Za-z0-9]+", "_", doc.get("name") or "").strip("_") or "result"
+    return build_workbook(res), f"TDS_Reconciliation_{fname}.xlsx"
