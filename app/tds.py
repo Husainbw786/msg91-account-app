@@ -87,7 +87,7 @@ def run(tds_id: str) -> None:
         if res["status"] == "done":
             t = res["totals"]
             summary = {"books": t["books"], "tax": t["tax"], "difference": t["difference"], "checks_ok": all(c["ok"] for c in res["checks"]),
-                       "cutoff_ok": not any(f["kind"] == "Check the cutoff date" for f in res["flags"]), "final": t["adjusted"],
+                       "cutoff_ok": not any(f["kind"] == "Check the cutoff date" for f in res["flags"]), "final": t["adjusted"], "sheets_differ": (res["cross"] or {}).get("differ", 0),
                        "to_confirm": sum(1 for k in ("parties", "timing") for r in res["reviews"][k] if not r["decision"]),
                        "open": sum(c["parties"] for k, c in res["counts"].items() if not k.startswith("Matched"))}
         update(tds_id, status=res["status"], error=None, has_result=True, summary=summary)
@@ -133,7 +133,7 @@ def view(doc: dict) -> dict:
     out = {**public(doc), "rules": doc.get("rules") or {}, "result": None, "roles": tdsreco.ROLES, "fields": tdsreco.FIELD_LABELS}
     res = get_json(f"tds/{doc['id']}/result.json") if doc.get("has_result") else None
     if res:
-        keep = ("status", "missing", "tables", "covered_to", "covered_by", "sources", "totals", "counts", "adjustments", "flags", "checks",
+        keep = ("status", "missing", "tables", "covered_to", "covered_by", "sources", "cross", "totals", "counts", "adjustments", "flags", "checks",
                 "reviews", "expected_tds", "unplaced", "unknown_pairs")
         out["result"] = {k: res[k] for k in keep if k in res}
         cols = ("status", "party", "tan", "ledger", "tax", "in_period", "later", "matched", "timing", "only_books", "excess", "only_tax", "short", "confirm_books", "confirm_tax", "alias_books", "alias_tax", "note")

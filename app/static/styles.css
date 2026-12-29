@@ -95,9 +95,16 @@ select.role.changed { border-color: var(--accent); background: #eef3ff; }
 textarea, input[type=date], input[type=number] { width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; font: inherit;
   background: #fff; color: var(--text); }
 textarea { min-height: 64px; resize: vertical; }
-.filerow { display: grid; grid-template-columns: minmax(0, 1fr) 220px auto; gap: 10px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
-.filerow .name { overflow-wrap: anywhere; }
-@media (max-width: 700px) { .filerow { grid-template-columns: 1fr; } }
+.slot { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin-top: 12px; }
+.slot.filled { background: #f7faf8; }
+.slot p { margin: 2px 0 8px; }
+.slothead { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.slothead label { margin: 0; }
+.slothead .badge { flex: none; }
+.slotlink { margin-top: 8px; }
+.slotlink input { flex: 1; width: auto; min-width: 160px; }
+.slotfile .name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
+.slot [hidden] { display: none; }
 input[type=file].over { border-color: var(--accent); background: #eef3ff; }
 
 ul.where { margin: 4px 0 0 0; padding: 0 0 0 16px; font-size: 12px; }

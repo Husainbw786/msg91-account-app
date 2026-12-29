@@ -58,6 +58,11 @@ def review_items(R: dict) -> list[tuple]:
     open_t = [r for r in R["reviews"]["timing"] if not r["decision"]]
     of = lambda *kinds: [f for f in fl if f["kind"] in kinds]        # noqa: E731
     out = [(f"Cutoff date: {f['detail']}", 1, None, "Check the period the 26AS covers") for f in of("Check the cutoff date")]
+    out += [(f["detail"], 1, None, "Check the files, then start again if one is in the wrong field") for f in of("Check the upload fields")]
+    x = R.get("cross")
+    if x and x["differ"]:
+        out.append(("Deductors that differ between the Government 26AS and the Giddh sheet", x["differ"], abs(x["gov"] - x["giddh"]),
+                    "Find out why. The Government 26AS is used; the Giddh sheet is only compared"))
     out += [("Party matches to confirm", len(open_p), sum(r["booked"] for r in open_p), "Say whether the two names are the same party"),
             ("Potential timing differences to confirm", len(open_t), sum(r["gap"] for r in open_t), "Say whether the later entries include the earlier credit"),
             ("Credits proposed for booking", sum(a["type"] == "Book" for a in J), sum(a["amount"] for a in J if a["type"] == "Book"), "Confirm the invoice for each before posting"),
@@ -151,6 +156,13 @@ def build_workbook(R: dict) -> bytes:
     st.append([T("Difference", BOLD), None, ("f", f"ROUND(C{r3}-C{r4},2)", t["difference"] / 100, RED if t["difference"] else SUM)])
     st += [[], [T(h, HEAD) for h in ("Result by status", "Lines", "26AS TDS (₹)", "Ledger (₹)")]]
     st += [[T(k, _tone(k)), ("n", c["parties"], 0), A(c["tax"]), A(c["books"])] for k, c in R["counts"].items()]
+    x = R.get("cross")
+    if x:
+        st += [[], [T("Cross-check of the two TDS sheets", TITLE)], [T("Only the Government 26AS is used in the reconciliation. The Giddh sheet is compared with it and never added.", NOTE)],
+               [T(h, HEAD) for h in ("Sheet", "Deductors", "TDS (₹)", "", "File")],
+               [T("Government 26AS"), ("n", x["gov_parties"], 0), A(x["gov"]), None, T(x["gov_file"], WRAP)], [T("Giddh TDS working sheet"), ("n", x["giddh_parties"], 0), A(x["giddh"]), None, T(x["giddh_file"], WRAP)]]
+        st.append([T("Difference", BOLD), None, F(f"C{len(st) - 1}-C{len(st)}", x["gov"] - x["giddh"], SUM), None,
+                   T(f"{x['differ']} deductor(s) differ. See Duplicates and Flags." if x["differ"] else "Every deductor agrees.", AMBER if x["differ"] else OK)])
     good = all(c["ok"] for c in R["checks"])
     st += [[], [T("A. Arithmetic validation: " + ("passed" if good else "FAILED"), TITLE)], [T("Do the figures add up? " + REVIEW_NOTE, NOTE)],
            [T(h, HEAD) for h in ("Check", "Result", "Figure A (₹)", "Figure B (₹)", "Where")]]
@@ -211,7 +223,7 @@ def build_workbook(R: dict) -> bytes:
               A(q["total"]) if q["role"] in ("tax_statement", "books") else None,
               T(label(q) + (f". {q['hidden']} hidden rows were included." if q["hidden"] else ""), WRAP)] for q in R["tables"]]
     info += [[], [T("TDS sheets compared", TITLE)], head("File", "Sheet", "Use", "", "Deductors", "Total (₹)", "Dates")]
-    info += [[T(s["file"], WRAP), T(s["sheet"]), T("Same statement, used as a cross-check" if s["copy"] else "Used", WRAP), None, ("n", s["parties"], 0), A(s["total"]),
+    info += [[T(s["file"], WRAP), T(s["sheet"]), T("Compared only, not added" if s.get("slot") == "giddh" else "Same statement, used as a cross-check" if s["copy"] else "Used", WRAP), None, ("n", s["parties"], 0), A(s["total"]),
               T(f"{s['from']} to {s['to']}" if s["from"] else "No dates")] for s in src]
     ru = R["rules"]
     info += [[], [T("Settings used", TITLE)], [T("Ignore differences up to (₹)"), ("n", ru["tolerance"] / 100, 0)],

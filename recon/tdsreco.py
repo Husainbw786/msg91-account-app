@@ -25,7 +25,10 @@ CONFIRMED = "Matched (later entry, confirmed)"
 RANK = [TIMING, ALIAS, "Partially matched", "In books, not in 26AS", "In 26AS, not in books", LATE, "Matched", "Matched (grouped)", CONFIRMED]
 BUCKETS = ("matched", "timing", "only_books", "excess", "only_tax", "short", "rounding", "confirm_books", "confirm_tax", "alias_books", "alias_tax")
 ROLES = {"tax_statement": "26AS / TDS sheet", "books": "TDS receivable ledger", "name_map": "Name list", "ignore": "Not used"}
-_SAID = {"tds": "tax_statement", "tax_statement": "tax_statement", "books": "books", "name_map": "name_map", "ignore": "ignore"}
+FIELD = "the upload field"
+# The three upload fields. A Giddh sheet is only ever compared with the government sheet, never added to it.
+SLOTS = {"gov": "Government 26AS", "giddh": "Giddh TDS working sheet", "books": "TDS receivable ledger"}
+_SAID = {"gov": "tax_statement", "giddh": "tax_statement", "tds": "tax_statement", "tax_statement": "tax_statement", "books": "books", "name_map": "name_map", "ignore": "ignore"}
 MONEY = ("tax", "deposited", "debit", "credit", "amount")
 _TOTAL = re.compile(r"^(grand |gross |sub ?-?)?totals?( tds| tax| amount)?[\s:.()₹]*$|^opening bal|^closing bal|^reckoning|"
                     r"^balance (b/?f|c/?f|c/?d|b/?d)|^(by|to) (opening|closing|balance)", re.I)
@@ -52,7 +55,7 @@ def _role_of(t: dict, ai: dict, scores: dict) -> tuple[str, str]:
     if not money and "party" in c and ("user" in c or "tan" in c):
         return "name_map", "layout"
     said = _SAID.get(t["role"].lower())
-    if said and money:
+    if said and money and not t.get("slots"):
         return said, "you"
     txt = " ".join([t["file"], t["sheet"], t["title"], *t["pre"]]).lower()
     hd = " ".join(h[1] for h in t["headers"]).lower()
@@ -75,6 +78,8 @@ def _role_of(t: dict, ai: dict, scores: dict) -> tuple[str, str]:
         s += 1
     if money:
         scores[t["id"]] = s
+        if t.get("slots") and said:
+            return said, FIELD
         if abs(s) >= 2:
             return ("tax_statement" if s > 0 else "books"), "layout"
     if ai.get(t["id"], {}).get("role") in ROLES:
@@ -134,6 +139,24 @@ def _extract(t: dict, cols: dict, role: str) -> tuple[list, list, int]:
     return recs, ctrl, total
 
 
+def _check_fields(tables: list[dict], roles: dict, scores: dict) -> list[str]:
+    """Files put in named fields: leave out sheets of another kind inside a workbook, and notice files in the wrong field."""
+    odd = {}
+    for slot in SLOTS:
+        mine = [t for t in tables if t["role"] == slot and roles[t["id"]][1] == FIELD]
+        wrong = [t for t in mine if (scores[t["id"]] >= 2 if slot == "books" else scores[t["id"]] <= -2)]
+        if wrong and len(wrong) < len(mine):
+            for t in wrong:
+                roles[t["id"]] = ("ignore", "layout (another kind of sheet)")
+        elif wrong:
+            odd[slot] = wrong[0]["file"]
+    if "gov" in odd and "books" in odd:
+        raise UnreadableFile(f"The files look swapped: {odd['gov']} looks like a ledger and {odd['books']} looks like a 26AS. "
+                             "Put each file in its own field and try again.")
+    return [f"{f} was uploaded as the {SLOTS[s]}, but it looks like {'a 26AS / TDS sheet' if s == 'books' else 'a ledger'}. Check that each file is in the right field."
+            for s, f in odd.items()]
+
+
 def build_records(tables: list[dict], ai: Optional[dict] = None) -> dict:
     """ai: {table id: {role, columns}} proposals, used only for tables or columns the rules could not settle."""
     ai, scores = ai or {}, {}
@@ -143,9 +166,13 @@ def build_records(tables: list[dict], ai: Optional[dict] = None) -> dict:
         t["cols_by"] = "you" if t.get("set_role") else "headings"
         if not t["cols"] and guess:
             t["cols"], t["cols_by"] = guess, "AI"
+    slots = {t["role"] for t in tables} & {"gov", "giddh"}
+    for t in tables:
+        t["slots"] = bool(slots)
     roles = {t["id"]: _role_of(t, ai, scores) for t in tables}
+    out["field_notes"] = _check_fields(tables, roles, scores) if slots else []
     if not any(r == "books" for r, _ in roles.values()):       # take the sheet that looks least like a 26AS
-        taxy = [t for t in tables if roles[t["id"]][0] == "tax_statement" and roles[t["id"]][1] != "you"]
+        taxy = [t for t in tables if roles[t["id"]][0] == "tax_statement" and roles[t["id"]][1] not in ("you", FIELD)]
         said = next((t for t in taxy if ai.get(t["id"], {}).get("role") == "books"), None)
         pick = said or (min(taxy, key=lambda t: scores.get(t["id"], 0)) if len(taxy) > 1 else None)
         if pick:
@@ -191,7 +218,7 @@ def build_records(tables: list[dict], ai: Optional[dict] = None) -> dict:
             out["controls"].append({"check": "Transaction lines add up to each deductor total", "where": where, "b": total,
                                     "a": sum(sum(y["tax"] for y in x["txns"]) if x["txns"] else x["tax"] for x in recs)})
         for x in recs:
-            x.update(src=t["id"], file=t["file"], sheet=t["sheet"], name=x["party"])
+            x.update(src=t["id"], file=t["file"], sheet=t["sheet"], name=x["party"], slot=t["role"] if t["slots"] else "")
             if role == "tax_statement":
                 if not x["txns"] and x["date"]:
                     x["txns"] = [{k: x[k] for k in ("row", "date", "tax", "gross", "status")}]
@@ -260,6 +287,35 @@ def _quarter_end(d: str) -> str:
     return f"{y}-" + ["03-31", "06-30", "09-30", "12-31"][q - 1]
 
 
+def _copies(sheets: list[dict]) -> tuple[list, list]:
+    """Sheets that hold data, and (copy, original) pairs. At least 60% of the TDS the same means the same statement."""
+    base, copies = [], []
+    for s in sheets:
+        twin = None
+        for m in base:
+            if s["from"] and m["from"] and (s["from"] > m["to"] or s["to"] < m["from"]):
+                continue
+            same = sum(abs(p["tax"]) for k, p in s["p"].items() if k in m["p"] and abs(m["p"][k]["tax"] - p["tax"]) <= 100)
+            if same >= 0.6 * sum(abs(p["tax"]) for p in s["p"].values()):
+                twin = m
+                break
+        if twin:
+            copies.append((s, twin))
+        else:
+            base.append(s)
+    return base, copies
+
+
+def _whole(sheets: list[dict]) -> dict:
+    """The sheets of one file as one statement, for comparing it with another file."""
+    out = {"file": " and ".join(dict.fromkeys(s["file"] for s in sheets)), "slot": sheets[0]["slot"] if sheets else "", "p": {}}
+    for s in sheets:
+        for k, p in s["p"].items():
+            q = out["p"].setdefault(k, {"name": p["name"], "tan": p["tan"], "tax": 0})
+            q["tax"] += p["tax"]
+    return out
+
+
 def match_parties(rec: dict, rules: dict) -> dict:
     tax, books, names, tol = rec["tax"], rec["books"], rec["map"], rules["tolerance"]
     ignored = {k for k in map(name_key, rules.get("ignore_parties") or []) if k}
@@ -272,7 +328,7 @@ def match_parties(rec: dict, rules: dict) -> dict:
     srcs: dict = {}
     repeated = []
     for x in tax:
-        s = srcs.setdefault(x["src"], {"id": x["src"], "file": x["file"], "sheet": x["sheet"], "total": 0, "lines": 0,
+        s = srcs.setdefault(x["src"], {"id": x["src"], "slot": x["slot"], "file": x["file"], "sheet": x["sheet"], "total": 0, "lines": 0,
                                        "from": None, "to": None, "p": {}})
         nk = name_key(x["party"])
         tan = x["tan"] or tan_of.get(nk, "")
@@ -293,20 +349,15 @@ def match_parties(rec: dict, rules: dict) -> dict:
 
     # 2. a second sheet is either a copy of the same statement (a cross-check) or more data (added)
     order = sorted(srcs.values(), key=lambda s: (-s["lines"], -s["total"]))
-    base, copies = [], []
-    for s in order:
-        twin = None
-        for m in base:
-            if s["from"] and m["from"] and (s["from"] > m["to"] or s["to"] < m["from"]):
-                continue
-            same = sum(abs(p["tax"]) for k, p in s["p"].items() if k in m["p"] and abs(m["p"][k]["tax"] - p["tax"]) <= 100)
-            if same >= 0.6 * sum(abs(p["tax"]) for p in s["p"].values()):
-                twin = m
-                break
-        if twin:
-            copies.append((s, twin))
-        else:
-            base.append(s)
+    giddh = [s for s in order if s["slot"] == "giddh"]
+    base, copies = _copies([s for s in order if s["slot"] != "giddh"])
+    cross, only_giddh = None, []
+    if giddh:                                                  # named by the user: compared with the government sheet, never added
+        order = [s for s in order if s["slot"] != "giddh"] + giddh
+        whole, ours = _whole(base), _whole(_copies(giddh)[0])
+        only_giddh = [(ours, whole)]
+        cross = {"gov": sum(p["tax"] for p in whole["p"].values()), "giddh": sum(p["tax"] for p in ours["p"].values()), "gov_file": whole["file"], "giddh_file": ours["file"],
+                 "gov_parties": len(whole["p"]), "giddh_parties": len(ours["p"]), "differ": 0}
     parties: dict = {}
 
     def put(p):
@@ -320,14 +371,16 @@ def match_parties(rec: dict, rules: dict) -> dict:
         for p in s["p"].values():
             put(p)
     diffs = []
-    for s, twin in copies:
+    for s, twin in copies + only_giddh:
         for k in dict.fromkeys([*s["p"], *twin["p"]]):
             one, two = twin["p"].get(k), s["p"].get(k)
             a, b = (one or {}).get("tax", 0), (two or {}).get("tax", 0)
             if abs(a - b) > tol or not one or not two:
                 diffs.append({"party": (one or two)["name"], "tan": (one or two)["tan"], "a_sheet": twin["file"], "a": a,
                               "b_sheet": s["file"], "b": b})
-            if not one and k not in parties:
+                if cross and s is only_giddh[0][0]:
+                    cross["differ"] += 1
+            if not one and k not in parties and s["slot"] != "giddh":
                 put(two)                                       # only in the copy: kept, and shown as a difference
     for s in order:
         for k, p in s["p"].items():
@@ -343,6 +396,9 @@ def match_parties(rec: dict, rules: dict) -> dict:
         for t in p["txns"]:
             per_q[_quarter_end(t["date"])] = per_q.get(_quarter_end(t["date"]), 0) + 1
     covered, by, cutoff_note = rules.get("covered_to"), "your setting", ""
+    if not per_q:                                              # an undated government sheet: the Giddh sheet's dates still give the period
+        for t in (t for s in giddh for p in s["p"].values() for t in p["txns"]):
+            per_q[_quarter_end(t["date"])] = per_q.get(_quarter_end(t["date"]), 0) + 1
     seen_to = max((q for q, n in per_q.items() if n >= 0.1 * max(per_q.values())), default=None)
     if not covered:
         covered, by = seen_to, "the dates of the 26AS lines"
@@ -452,8 +508,9 @@ def match_parties(rec: dict, rules: dict) -> dict:
     return {"parties": parties, "entries": entries, "ask": list(ask.values()), "free": [(p["key"], p["name"], p["tax"]) for p in free],
             "sheet_diffs": diffs, "repeated": repeated, "covered_to": covered, "covered_by": by if covered else "",
             "unknown_pairs": unknown_pairs, "no": no, "cutoff_note": cutoff_note, "left_tax": sum(p["tax"] for p in left_tax.values()),
-            "sources": [{**{k: s[k] for k in ("id", "file", "sheet", "total", "lines", "from", "to")}, "parties": len(s["p"]),
-                         "copy": any(c is s for c, _ in copies)} for s in order]}
+            "cross": cross, "field_notes": rec["field_notes"],
+            "sources": [{**{k: s[k] for k in ("id", "slot", "file", "sheet", "total", "lines", "from", "to")}, "parties": len(s["p"]),
+                         "copy": s["slot"] == "giddh" or any(c is s for c, _ in copies)} for s in order]}
 
 
 def _pick(T: int, inn: list, lat: list, tol: int) -> Optional[list]:
@@ -609,7 +666,7 @@ def settle(rec: dict, m: dict, rules: dict, proposals: Optional[list] = None) ->
         t[k.lower()] = sum(a["amount"] for a in adj if a["type"] == k)
     t["adjusted"] = t["books"] + t["book"] - t["reverse"]
     checks = list(rec["controls"])
-    twin = next((q for q in m["sources"] if q["copy"]), None)
+    twin = next((q for q in m["sources"] if q["copy"] and q["slot"] != "giddh"), None)      # the Giddh comparison is shown on its own
     if twin:
         checks.append({"check": "TDS sheets agree with each other", "where": " and ".join(q["file"] for q in m["sources"]),
                        "a": m["sources"][0]["total"], "b": twin["total"]})
@@ -719,6 +776,8 @@ def _settle_one(x, T, es, inn, lat, p, tol, total, mark, journal, flags, verdict
 def _flags(parties, entries, m, flags, tol, upto) -> None:
     if m["cutoff_note"]:
         flags.insert(0, {"kind": "Check the cutoff date", "party": "", "tan": "", "amount": 0, "detail": m["cutoff_note"]})
+    for note in m["field_notes"]:
+        flags.insert(0, {"kind": "Check the upload fields", "party": "", "tan": "", "amount": 0, "detail": note})
     seen: dict = {}
     for e in entries:
         seen.setdefault((e["key"] or e["name"], e["user"], e["date"], e["amount"], e["doc"]), []).append(e)
@@ -766,7 +825,7 @@ def expected_tds(rec: dict) -> dict:
 
 # ================================================================================================ entry point
 def reconcile(files: list[dict], rules: Optional[dict] = None, setup: Optional[dict] = None, assist: Any = None) -> dict:
-    """files: [{name, data (bytes), role ('', 'tds', 'books')}].  setup: {table id: {role, cols}} chosen by the user.
+    """files: [{name, data (bytes), role ('', 'tds', 'books', or the upload field: 'gov', 'giddh', 'books')}].  setup: {table id: {role, cols}} chosen by the user.
     assist: optional object with layouts(tables) and names(ask, free), see recon/tdsreco_ai.py.
     Returns a JSON-ready dict; status 'needs_columns' when the 26AS or the ledger could not be recognised."""
     rules = {"tolerance": 100, "covered_to": None, "ignore_parties": [], "same_party": [], "not_same": [], "timing": {}, "decided": {}, **(rules or {})}
@@ -796,5 +855,5 @@ def reconcile(files: list[dict], rules: Optional[dict] = None, setup: Optional[d
     known = {r["ledger"] for r in res["reviews"]["parties"] if r["decision"] != "different"}
     unplaced = [{"name": a["name"], "amount": sum(a["amounts"]), "near": [m["parties"][k]["name"] for k in a["near"][:5]]}
                 for a in m["ask"] if a["name"] not in known]
-    return {**out, "status": "done", "covered_to": m["covered_to"], "covered_by": m["covered_by"], "sources": m["sources"],
+    return {**out, "status": "done", "covered_to": m["covered_to"], "covered_by": m["covered_by"], "sources": m["sources"], "cross": m["cross"],
             "unknown_pairs": m["unknown_pairs"], "unplaced": unplaced, "expected_tds": expected_tds(rec), **res}
