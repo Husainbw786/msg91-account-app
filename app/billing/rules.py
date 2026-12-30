@@ -44,6 +44,22 @@ Spain|Sri Lanka|Sudan|Suriname|Sweden|Switzerland|Syria|Taiwan|Tajikistan|Tanzan
 Turkey|Turkmenistan|Tuvalu|Uganda|Ukraine|United Arab Emirates|United Kingdom|United States|Uruguay|Uzbekistan|Vanuatu|Vatican City|Venezuela|
 Vietnam|Yemen|Zambia|Zimbabwe"""
 COUNTRIES = tuple(n.strip() for n in _NAMES.replace("\n", "").split("|"))
+# ISO codes, in the order of the names above (Giddh asks for them)
+_CODES = """AF AL DZ AD AO AG AR AM AW AU AT AZ BS BH BD BB BY BE BZ BJ BM BT BO BA BW BR VG BN BG BF BI KH CM CA CV KY CF TD CL CN CO KM CG CR HR CU CW
+CY CZ CD DK DJ DM DO EC EG SV GQ ER EE SZ ET FJ FI FR GA GM GE DE GH GI GR GD GT GG GN GW GY HT HN HK HU IS IN ID IR IQ IE IM IL IT CI JM JP
+JE JO KZ KE KI XK KW KG LA LV LB LS LR LY LI LT LU MO MG MW MY MV ML MT MH MR MU MX FM MD MC MN ME MA MZ MM NA NR NP NL NZ NI NE NG KP MK NO
+OM PK PW PS PA PG PY PE PH PL PT PR QA RO RU RW KN LC VC WS SM ST SA SN RS SC SL SG SK SI SB SO ZA KR SS ES LK SD SR SE CH SY TW TJ TZ TH TL
+TG TO TT TN TR TM TV UG UA AE GB US UY UZ VU VA VE VN YE ZM ZW"""
+CODES = dict(zip(COUNTRIES, _CODES.split()))
+# Indian states: the first two digits of a GSTIN -> (code, name). The state decides between CGST + SGST and IGST.
+STATES = {"01": ("JK", "Jammu and Kashmir"), "02": ("HP", "Himachal Pradesh"), "03": ("PB", "Punjab"), "04": ("CH", "Chandigarh"), "05": ("UK", "Uttarakhand"),
+          "06": ("HR", "Haryana"), "07": ("DL", "Delhi"), "08": ("RJ", "Rajasthan"), "09": ("UP", "Uttar Pradesh"), "10": ("BR", "Bihar"), "11": ("SK", "Sikkim"),
+          "12": ("AR", "Arunachal Pradesh"), "13": ("NL", "Nagaland"), "14": ("MN", "Manipur"), "15": ("MZ", "Mizoram"), "16": ("TR", "Tripura"),
+          "17": ("ML", "Meghalaya"), "18": ("AS", "Assam"), "19": ("WB", "West Bengal"), "20": ("JH", "Jharkhand"), "21": ("OR", "Odisha"), "22": ("CG", "Chhattisgarh"),
+          "23": ("MP", "Madhya Pradesh"), "24": ("GJ", "Gujarat"), "26": ("DN", "Dadra and Nagar Haveli and Daman and Diu"), "27": ("MH", "Maharashtra"),
+          "29": ("KA", "Karnataka"), "30": ("GA", "Goa"), "31": ("LD", "Lakshadweep"), "32": ("KL", "Kerala"), "33": ("TN", "Tamil Nadu"), "34": ("PY", "Puducherry"),
+          "35": ("AN", "Andaman and Nicobar Islands"), "36": ("TS", "Telangana"), "37": ("AP", "Andhra Pradesh"), "38": ("LA", "Ladakh")}
+STATE_NAMES = tuple(sorted(name for _, name in STATES.values()))
 
 
 def _key(s: str) -> str:
@@ -100,6 +116,18 @@ def show(minor: Optional[int], currency: str = "") -> str:
 
 
 GSTIN = re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d]\b")
+
+
+def state_for(country_name: Optional[str], gstin: str, text: str = "") -> str:
+    """The Indian state: from the GSTIN, or the one state the text names. "" when it is not clear."""
+    if country_name != IN:
+        return ""
+    if gstin and gstin[:2] in STATES:
+        return STATES[gstin[:2]][1]
+    found = [n for n in STATE_NAMES if re.search(rf"\b{re.escape(n)}\b", text, re.I)]
+    return found[0] if len(found) == 1 else ""
+
+
 EMAIL = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 
 
@@ -111,7 +139,7 @@ def is_link(url: str) -> bool:
 # ------------------------------------------------------------------------ what a ticket still needs
 OPEN = ("new", "link_sent", "invoice_sent")
 STATUSES = (*OPEN, "paid", "recorded", "closed")
-REMIND_FIRST, REMIND_EVERY = 5, 3                 # days
+REMIND_FIRST, REMIND_EVERY, REMIND_MAX = 5, 3, 5  # days, days, automatic reminders for one invoice
 
 
 def kyc_ok(t: dict) -> bool:
@@ -148,7 +176,7 @@ def problems(t: dict, entities: dict) -> list[dict]:
 def reminder_due(t: dict, now) -> bool:
     """An invoice went out before the money came: remind after 5 days, then every 3."""
     import datetime as dt
-    if t.get("status") != "invoice_sent":
+    if t.get("status") != "invoice_sent" or t.get("no_reminders") or (t.get("giddh") or {}).get("paid"):
         return False
     sent = [d for d in t.get("drafts") or [] if d["state"] == "sent" and d.get("sent_at")]
     last = max((d["sent_at"] for d in sent if d["kind"] == "reminder"), default=None)

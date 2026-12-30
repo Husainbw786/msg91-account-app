@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from recon.ai import default_backend
 
 from .. import auth
-from . import drafts, extract, mail, rules, sync, tickets
+from . import books, extract, giddh, mail, rules, sync, tickets
 
 log = logging.getLogger("app.billing")
 router = APIRouter()
@@ -67,7 +67,25 @@ def overview(user: dict = Depends(user_)):
     conf, st = tickets.settings(), tickets.state()
     return {"tickets": [tickets.public(t, conf) for t in tickets.all_tickets()[:1000]], "skipped": st["skipped"],
             "mailboxes": [{k: b.get(k) for k in ("email", "checked_to", "error")} for b in st["mailboxes"]], "checking": sync.running(),
-            "ai": default_backend() is not None, "can_connect": mail.configured()}
+            "totals": _totals(conf), "auto_reminders": conf["auto_reminders"], "ai": default_backend() is not None, "can_connect": mail.configured()}
+
+
+def _totals(conf: dict) -> list[dict]:
+    """Per company and currency: money still to come, and money received this month (India time)."""
+    month, rows = books.today()[:7], {}
+    for t in tickets.all_tickets():
+        ent = rules.entity_for(t.get("country"))
+        if not ent or not t.get("amount") or not t.get("currency"):
+            continue
+        r = rows.setdefault((ent, t["currency"]), {"waiting": 0, "waiting_count": 0, "received": 0, "received_count": 0})
+        if t["status"] in ("link_sent", "invoice_sent"):
+            r["waiting"] += t["amount"]
+            r["waiting_count"] += 1
+        elif t.get("payment") and t["payment"]["received_on"][:7] == month:
+            r["received"] += t["payment"]["amount"]
+            r["received_count"] += 1
+    return [{"company": conf["entities"][e]["name"], **r, "waiting": rules.show(r["waiting"], c), "received": rules.show(r["received"], c)}
+            for (e, c), r in sorted(rows.items(), key=lambda x: rules.ENTITIES.index(x[0][0])) if r["waiting_count"] or r["received_count"]]
 
 
 class Pasted(BaseModel):
@@ -86,13 +104,13 @@ def paste(body: Pasted, user: dict = Depends(user_)):
     tid = sync.ticket_id(fp := sync.fingerprint(sender, body.subject, text, date))
     if tickets.get(tid):
         raise HTTPException(409, "This email was already added today.")
-    msg = {"from": sender, "to": "", "cc": "", "subject": body.subject.strip() or "Pasted request", "date": date, "text": text, "url": "", "fp": fp}
+    msg = {"from": sender, "to": "", "cc": "", "subject": body.subject.strip() or "Pasted request", "date": date, "text": text, "files": 0, "url": "", "fp": fp}
     return {"id": tickets.create(tid, msg, None, extract.read(body.subject, text, default_backend()), user["username"])["id"]}
 
 
 @router.get("/api/billing/options")
 def options(user: dict = Depends(user_)):
-    return {"countries": rules.COUNTRIES, "currencies": rules.CURRENCIES, "gateways": rules.GATEWAYS, "entities": tickets.settings()["entities"]}
+    return {"countries": rules.COUNTRIES, "states": rules.STATE_NAMES, "currencies": rules.CURRENCIES, "gateways": rules.GATEWAYS, "entities": tickets.settings()["entities"]}
 
 
 @router.get("/api/billing/tickets/{tid}")
@@ -110,6 +128,7 @@ class Details(BaseModel):
     company: str = Field("", max_length=200)
     email: str = Field("", max_length=300)
     country: str = Field("", max_length=80)
+    state: str = Field("", max_length=80)
     address: str = Field("", max_length=500)
     gstin: str = Field("", max_length=20)
     currency: Literal["", "INR", "USD", "GBP", "AED", "EUR"] = ""
@@ -128,6 +147,9 @@ def details(tid: str, body: Details, user: dict = Depends(user_)):
         raise HTTPException(400, "Choose the country from the list.")
     if f["gstin"] and not rules.GSTIN.fullmatch(f["gstin"]):
         raise HTTPException(400, "This GSTIN is not in the right format (15 characters).")
+    f["state"] = (rules.state_for(f["country"], f["gstin"]) or f["state"]) if f["country"] == rules.IN else ""
+    if f["state"] and f["state"] not in rules.STATE_NAMES:
+        raise HTTPException(400, "Choose the state from the list.")
     if f["link"] and not rules.is_link(f["link"]):
         raise HTTPException(400, "The payment link must be a full address starting with https://")
     return _do(tickets.set_details, tid, f, user["username"])
@@ -184,13 +206,34 @@ class Payment(BaseModel):
     reference: str = Field("", max_length=200)
     received_on: dt.date
     confirm: bool = False
+    giddh: bool = False                                         # also make the invoice (if there is none) and the receipt in Giddh
 
 
 @router.post("/api/billing/tickets/{tid}/payment")
 def payment(tid: str, body: Payment, user: dict = Depends(user_)):
     if body.received_on > dt.date.today() + dt.timedelta(days=1):
         raise HTTPException(400, "The payment date is in the future.")
-    return _do(tickets.set_payment, tid, _amount(body.amount), body.gateway, body.reference.strip(), body.received_on.isoformat(), body.confirm, user["username"])
+    done = _do(tickets.set_payment, tid, _amount(body.amount), body.gateway, body.reference.strip(), body.received_on.isoformat(), body.confirm, user["username"])
+    if not body.giddh:
+        return done
+    try:
+        return _do(books.record, tid, user["username"])
+    except HTTPException as exc:                                # the payment stays confirmed; the page says what is missing for Giddh
+        return {**done, "giddh": {**done["giddh"], "state": "failed", "error": exc.detail}}
+
+
+@router.post("/api/billing/tickets/{tid}/giddh/{step}")
+def in_giddh(tid: str, step: Literal["invoice", "record", "recheck"], user: dict = Depends(user_)):
+    return _do(getattr(books, step), tid, user["username"])
+
+
+class Reminders(BaseModel):
+    on: bool
+
+
+@router.post("/api/billing/tickets/{tid}/reminders")
+def set_reminders(tid: str, body: Reminders, user: dict = Depends(user_)):
+    return _do(tickets.set_reminders, tid, body.on, user["username"])
 
 
 class Invoice(BaseModel):
@@ -231,22 +274,33 @@ class LinkIn(BaseModel):
     url: str = Field(max_length=1000)
 
 
+class GiddhIn(BaseModel):
+    company: str = Field("", max_length=120)                    # Giddh's unique names
+    income: str = Field("", max_length=120)
+    income_name: str = Field("", max_length=200)
+    tax: str = Field("", max_length=120)
+    tax_rate: float = Field(0, ge=0, le=100)
+    accounts: dict[Literal["Stripe", "Razorpay", "PayPal", "Bank transfer", "Other"], str] = Field(default_factory=dict)
+
+
 class EntityIn(BaseModel):
     name: str = Field(min_length=1, max_length=120)
     currency: Literal["", "INR", "USD", "GBP", "AED", "EUR"] = ""
+    giddh: GiddhIn = Field(default_factory=GiddhIn)
 
 
 class SettingsIn(BaseModel):
     entities: dict[Literal["IN", "UK", "UAE", "INTL"], EntityIn]
     senders: list[str] = Field(default_factory=list, max_length=300)
     links: list[LinkIn] = Field(default_factory=list, max_length=300)
+    auto_reminders: bool = False
     start_from: Optional[dt.date] = None
 
 
 @router.get("/api/billing/settings")
 def get_settings(admin: dict = Depends(admin_)):
     s = tickets.settings()
-    return {**{k: s[k] for k in ("entities", "senders", "start_from")}, "links": [{**x, "amount": f"{x['amount'] / 100:.2f}"} for x in s["links"]]}
+    return {**{k: s[k] for k in ("entities", "senders", "start_from", "auto_reminders")}, "giddh_keys": {e: giddh.configured(e) for e in rules.ENTITIES}, "links": [{**x, "amount": f"{x['amount'] / 100:.2f}"} for x in s["links"]]}
 
 
 @router.put("/api/billing/settings")
@@ -260,9 +314,41 @@ def put_settings(body: SettingsIn, admin: dict = Depends(admin_)):
         raise HTTPException(400, "Every saved payment link must start with https://")
     if len({(x["entity"], x["currency"], x["amount"]) for x in links}) < len(links):
         raise HTTPException(400, "Two saved links have the same company, currency and amount. Keep one.")
-    tickets.save_settings({"entities": {k: v.model_dump() for k, v in body.entities.items()}, "senders": senders, "links": links,
+    entities, old = {k: v.model_dump() for k, v in body.entities.items()}, tickets.settings()["entities"]
+    for k, e in entities.items():
+        g, had = e["giddh"], old[k].get("giddh") or {}
+        g["company"], g["accounts"] = g["company"].strip(), {a: v.strip() for a, v in g["accounts"].items() if v.strip()}
+        if not g["company"]:
+            e["giddh"] = {}
+            continue
+        if g["company"] == had.get("company") and had.get("currency"):
+            g["currency"] = had["currency"]
+            continue
+        found = _ask(giddh.company, k, g["company"])            # a new company: it must exist, and its currency is Giddh's word, not typed in
+        g["currency"] = found["currency"]
+        if e["currency"] and found["currency"] != e["currency"]:
+            raise HTTPException(400, f"{e['name']} is set to {e['currency']}, but the Giddh company {found['name']} keeps its books in {found['currency']}.")
+    ids = [e["giddh"]["company"] for e in entities.values() if e["giddh"]]
+    if len(set(ids)) < len(ids):
+        raise HTTPException(400, "Two companies are linked to the same Giddh company.")
+    tickets.save_settings({"entities": entities, "senders": senders, "links": links, "auto_reminders": body.auto_reminders,
                            "start_from": body.start_from.isoformat() if body.start_from else ""})
     return {"ok": True}
+
+
+def _ask(fn, entity: str, *args):
+    if not giddh.configured(entity):
+        raise HTTPException(409, "The Giddh key is not set on the server (GIDDH_AUTH_KEY).")
+    try:
+        return fn(entity, *args)
+    except (giddh.Refused, giddh.Unclear) as exc:
+        raise HTTPException(400, f"Giddh: {exc}")
+
+
+@router.get("/api/billing/giddh/{entity}")
+def giddh_choices(entity: Literal["IN", "UK", "UAE", "INTL"], company: str, admin: dict = Depends(admin_)):
+    """The company as Giddh knows it, with the accounts and taxes to choose from. Changes nothing."""
+    return {**_ask(giddh.company, entity, company.strip()), **_ask(giddh.choices, entity, company.strip())}
 
 
 @router.post("/api/billing/mailboxes")
@@ -335,5 +421,5 @@ def sync_task(request: Request):
     r = sync.run()
     if r["busy"]:
         return PlainTextResponse("A check is already running")
-    text = f"{r['emails']} emails read, {r['tickets']} new requests, {r['replies']} replies"
+    text = f"{r['emails']} emails read, {r['tickets']} new requests, {r['replies']} replies, {r['reminders']} reminders sent"
     return PlainTextResponse(text + (f". Problems: {len(r['errors'])} mailbox(es)" if r["errors"] else ""), status_code=502 if r["errors"] else 200)

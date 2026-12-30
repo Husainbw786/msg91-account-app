@@ -5,5 +5,8 @@
   mail.py     the mailboxes, through viaSocket's Gmail app
   tickets.py  tickets, settings and every change to them
   sync.py     turns new emails into tickets
+  giddh.py    Giddh's API: companies, customers, invoices, payments
+  books.py    a ticket's invoice and receipt in Giddh, one step at a time
+  reminders.py  automatic reminders for unpaid invoices
   routes.py   the web API
 """

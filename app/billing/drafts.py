@@ -20,6 +20,8 @@ def body(kind: str, t: dict, company: str, to_customer: bool) -> str:
     elif kind == "kyc_request":
         mid = ("Before we can share the payment link, we need your KYC documents for our records:\n"
                "- GST registration certificate (if registered)\n- PAN card of the business\n- Registered business address\n\nPlease reply to this email with them attached.")
+    elif kind == "invoice" and t.get("payment"):
+        mid = f"Thank you, we have received the payment. Here is invoice {inv.get('number') or ''} of {amount}{for_what}:\n{inv.get('url') or ''}"
     elif kind == "invoice":
         mid = f"Please find invoice {inv.get('number') or ''} of {amount}{for_what}:\n{inv.get('url') or ''}{pay}"
     else:

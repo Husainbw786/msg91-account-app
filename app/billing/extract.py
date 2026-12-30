@@ -132,6 +132,7 @@ def checked(got: dict, text: str) -> dict:
     out["country"] = rules.country(out["country"]) or ""
     if out["country"] and not rules.country_in_text(out["country"], text):
         unverified.append("country")
+    out["state"] = rules.state_for(out["country"], out["gstin"], text)
     return {**out, "is_request": bool(got.get("is_request")), "invoice_first": bool(got.get("invoice_first")), "unverified": unverified}
 
 

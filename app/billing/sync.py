@@ -18,7 +18,7 @@ import httpx
 from recon.ai import default_backend
 
 from ..store import StoreError
-from . import extract, mail, tickets
+from . import extract, mail, reminders, tickets
 
 log = logging.getLogger("app.billing")
 BUDGET = 200                                        # seconds one check may take (the timer allows 5 minutes)
@@ -141,7 +141,7 @@ class Check:
         text, sender, subject = extract.plain(body.get("plain"), body.get("html")), e.get("from") or "", (e.get("subject") or "")[:300]
         fp, source = fingerprint(sender, subject, text, when.isoformat()), {"mailbox": me, "thread_id": e["threadId"]}
         msg = {"from": sender[:300], "to": (e.get("to") or "")[:1000], "cc": (e.get("cc") or "")[:1000], "subject": subject, "date": when.isoformat(),
-               "text": text, "url": e.get("emailUrl") if str(e.get("emailUrl") or "").startswith("https://") else "", "fp": fp}
+               "text": text, "files": int(e.get("attachmentCount") or 0), "url": e.get("emailUrl") if str(e.get("emailUrl") or "").startswith("https://") else "", "fp": fp}
         if fp in self.by_fp:                        # the copy another mailbox received
             tid = self.by_fp[fp]
             if self.by_thread.get((me, e["threadId"])) != tid:
@@ -189,7 +189,8 @@ def run(since: dt.datetime | None = None) -> dict:
                 log.exception("billing: could not read %s", box["email"])
                 errors[box["email"]] = str(exc)[:300] or type(exc).__name__
                 check._save_box(box["email"], error=errors[box["email"]])
-        return {"busy": False, **check.count, "complete": complete and not errors, "errors": errors}
+        sent = reminders.run(check.late)            # after the mail, so that a reply that just came in stops the reminder
+        return {"busy": False, **check.count, "reminders": sent, "complete": complete and not errors, "errors": errors}
     finally:
         _running.release()
 

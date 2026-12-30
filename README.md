@@ -112,6 +112,7 @@ view"; the whole workbook is fetched, so tab selection works).
 | `RECON_AI=off` | Switch AI off even when keys are set |
 | `STORAGE`, `DBDASH_DB_ID`, `DBDASH_AUTH_KEY`, `DBDASH_TABLE_USERS/RUNS/FILES/PROFILES/CHECKS`, `DBDASH_TABLE_RECONCILIATIONS`, `DBDASH_TABLE_PAYMENT_CHECKS` | `dbdash` keeps users, runs, files and learned formats in viaSocket Table (DB Dash) database Reconcile_app; `sqlite` keeps them in a local file. Staging and production do not share their run history |
 | `DBDASH_TABLE_BILLING` | Billing tickets, settings and mailboxes (fields `name` and `data`). Until it is set they live in the runs table |
+| `GIDDH_AUTH_KEY` | Giddh's API key for billing. `GIDDH_AUTH_KEY_IN`, `_UK`, `_UAE`, `_INTL` set another key for one company |
 | `CRON_SECRET` | Made by Embarko for an app with timers. Without it the billing email check on the timer is refused |
 | `DATA_DIR` / `RECON_DATA_DIR` | Where the SQLite database, uploads, reports and learned profiles live |
 | `APP_URL` | The app's public https address (links in the readable tables; page images for the PDF vision reader) |
@@ -128,12 +129,17 @@ view"; the whole workbook is fetched, so tab selection works).
    is dropped; a country worked out from an address has to be confirmed.
 3. **Company.** By rule, never by AI: India, UK and UAE have their own company, every other known country is billed in USD, an unknown country stops the
    request. Indian customers need KYC, or a person's decision to continue without it.
-4. **Emails.** Drafted, then checked and sent by a person. Nothing goes out by itself, reminders included (due 5 days after an unpaid invoice, then every 3).
+4. **Emails.** Drafted, then checked and sent by a person. Only reminders can go out by themselves, once an administrator turns that on (5 days after an unpaid
+   invoice, then every 3, at most 5, in office hours, to the customer with the salesperson in copy). When it is off they are only suggested.
    An email whose sending got no clear answer is never sent again until a person has looked in the Sent folder.
-5. **Payment and Giddh.** A person confirms the payment, makes the invoice and receipt in Giddh, and enters the invoice number. The app does not write to Giddh yet.
+5. **Payment and Giddh.** A person confirms the payment. The app then makes the invoice (unless it was made earlier for a customer who wanted it first) and the
+   receipt in the company's Giddh, checks that Giddh shows nothing left to pay, and drafts the email with the invoice. The amount of a request includes tax.
+   A step without a clear answer is never repeated: "Check in Giddh" looks what became of it. Short or excess payments, other currencies and invoices made by hand
+   stay with a person. A company that is not linked to Giddh works by hand: the invoice number is typed in.
 
 **Setting up:** set `VIASOCKET_*` and `APP_URL`; sign in as an administrator; Billing → Settings: connect each mailbox, then add the sales team's addresses, the
-companies and the reusable payment links. Users → "Allow billing" gives a person access; administrators always have it.
+companies and the reusable payment links. For Giddh, set `GIDDH_AUTH_KEY`, then link each company in the same settings: its unique name, income account, tax and
+the account each gateway's money goes to. Moving from test to real companies is only that: another key and other names. Users → "Allow billing" gives a person access; administrators always have it.
 
 ### Deploying to Embarko
 

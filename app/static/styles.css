@@ -119,3 +119,4 @@ button.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .bmail { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; background: var(--bg); border-radius: 8px; padding: 12px; margin: 8px 0; max-height: 420px; overflow: auto; }
 #bdraft { scroll-margin-top: 64px; } #bdraft textarea { min-height: 240px; }
 .blinks select { min-width: 92px; } .blinks input { min-width: 110px; }
+.bgid { border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin-top: 10px; } .bgid summary { color: var(--text); font-weight: 600; }

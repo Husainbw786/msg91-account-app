@@ -1,0 +1,178 @@
+"""Giddh over its API (https://giddh.com/api), one company at a time. Only what billing needs; tickets are not known here.
+
+Keys come from the environment and never reach the browser: GIDDH_AUTH_KEY for all companies, or GIDDH_AUTH_KEY_IN, _UK,
+_UAE, _INTL for one. A change that gets no clear answer raises Unclear: it may have happened, so it is never repeated blindly."""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import os
+import re
+from typing import Any, Optional
+from urllib.parse import quote
+
+import httpx
+
+from . import rules
+
+DEBTORS = "sundrydebtors"
+V2 = {"voucherVersion": 2}
+
+
+class Refused(RuntimeError):
+    """Giddh said no. Nothing was changed."""
+
+    def __init__(self, message: str, status: int = 0):
+        super().__init__(message)
+        self.status = status
+
+
+class Unclear(RuntimeError):
+    """No clear answer to a change."""
+
+
+def _key(entity: str) -> str:
+    return os.environ.get(f"GIDDH_AUTH_KEY_{entity}") or os.environ.get("GIDDH_AUTH_KEY") or ""
+
+
+def configured(entity: str) -> bool:
+    return bool(_key(entity))
+
+
+def request(entity: str, method: str, path: str, params: Optional[dict] = None, body: Any = None) -> Any:
+    """The "body" of Giddh's answer. path parts must be quoted by the caller."""
+    base = (os.environ.get("GIDDH_API_URL") or "https://api.giddh.com").rstrip("/")
+    changes = method != "GET"
+    try:
+        with httpx.Client(timeout=60) as c:
+            r = c.request(method, base + path, params=params, json=body, headers={"Auth-Key": _key(entity), "Accept": "application/json", "User-Agent": "accounts-billing/1.0"})
+    except httpx.ConnectError as exc:
+        raise Refused("Could not reach Giddh.") from exc
+    except httpx.HTTPError as exc:
+        raise (Unclear if changes else Refused)("Giddh did not answer in time.") from exc
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    if r.status_code >= 500 or r.status_code == 408:
+        raise (Unclear if changes else Refused)(str(data.get("message") or f"Giddh had a problem ({r.status_code})."))
+    if r.status_code >= 400 or data.get("status") == "error":
+        text = "Giddh did not accept the key." if r.status_code == 401 else str(data.get("message") or f"Giddh refused the request ({r.status_code}).")
+        raise Refused(text[:300], r.status_code)
+    if data.get("status") != "success":
+        raise (Unclear if changes else Refused)("Giddh gave an answer this app does not understand.")
+    return data.get("body")
+
+
+def _co(company: str) -> str:
+    return "/company/" + quote(company, safe="")
+
+
+def day(iso: str) -> str:
+    """2026-12-30 -> 30-12-2026, as Giddh writes dates."""
+    return dt.date.fromisoformat(iso[:10]).strftime("%d-%m-%Y")
+
+
+def minor(value) -> int:
+    return round(float(value or 0) * 100)
+
+
+# ------------------------------------------------------------------------ setting up
+def company(entity: str, unique: str) -> dict:
+    b = request(entity, "GET", _co(unique)) or {}
+    return {"unique": b.get("uniqueName") or unique, "name": b.get("name") or "", "currency": b.get("baseCurrency") or "", "version": b.get("voucherVersion"),
+            "invoices_left": (b.get("subscription") or {}).get("invoicesRemaining")}
+
+
+def choices(entity: str, unique: str) -> dict:
+    """What can be picked in the settings: income accounts, accounts money arrives in, and taxes. Customers are left out."""
+    income, money = [], []
+    for page in range(1, 21):
+        b = request(entity, "GET", _co(unique) + "/flatten-accounts", {"page": page, "count": 200}) or {}
+        for a in b.get("results") or []:
+            groups, row = {g.get("uniqueName") for g in a.get("parentGroups") or []}, {"unique": a.get("uniqueName"), "name": a.get("name")}
+            if groups & {"revenuefromoperations", "otherincome"}:
+                income.append(row)
+            elif groups & {"bankaccounts", "cash"} or ("currentassets" in groups and DEBTORS not in groups):
+                money.append(row)
+        if page >= (b.get("totalPages") or 1):
+            break
+    taxes = [{"unique": t.get("uniqueName"), "name": t.get("name"), "rate": (t.get("taxDetail") or [{}])[-1].get("taxValue") or 0} for t in request(entity, "GET", _co(unique) + "/tax") or []]
+    return {"income": income, "money": money, "taxes": taxes}
+
+
+# ------------------------------------------------------------------------ customers
+def find_customers(entity: str, unique: str, q: str) -> list[dict]:
+    b = request(entity, "GET", _co(unique) + "/v3/account-search", {"q": q, "page": 1, "count": 30}) or {}
+    return [{"unique": a.get("uniqueName"), "name": a.get("name")} for a in b.get("results") or []
+            if a.get("type", "ACCOUNT") == "ACCOUNT" and any(g.get("uniqueName") == DEBTORS for g in a.get("parentGroups") or [])][:15]
+
+
+def customer_id(t: dict) -> str:
+    """The same customer always gets the same account: by GSTIN, else email, else name."""
+    who = (t.get("gstin") or t.get("email") or t.get("company") or t.get("customer") or "").strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "", (t.get("company") or t.get("customer") or "").lower())[:20]
+    return f"{slug or 'customer'}{hashlib.sha256(who.encode()).hexdigest()[:8]}"
+
+
+def _address(t: dict) -> dict:
+    state = next(((code, name, digits) for digits, (code, name) in rules.STATES.items() if name == t.get("state")), None)
+    return {"address": t.get("address") or "", "gstNumber": t.get("gstin") or "", "isDefault": True, "isComposite": False,
+            **({"stateCode": state[0], "stateName": state[1]} if state else {})}
+
+
+def ensure_customer(entity: str, unique: str, t: dict) -> str:
+    acc = customer_id(t)
+    try:
+        request(entity, "GET", f"/v2{_co(unique)}/accounts/{quote(acc, safe='')}")
+        return acc
+    except Refused as exc:
+        if exc.status != 404:
+            raise
+    made = request(entity, "POST", f"/v2{_co(unique)}/groups/{DEBTORS}/accounts", body={
+        "name": t.get("company") or t.get("customer"), "uniqueName": acc, "email": t.get("email") or "", "openingBalanceType": "DEBIT", "openingBalance": 0,
+        "currency": t["currency"], "country": {"countryCode": rules.CODES[t["country"]]}, "addresses": [_address(t)]}) or {}
+    return made.get("uniqueName") or acc
+
+
+# ------------------------------------------------------------------------ invoices and payments
+def _voucher(b: dict) -> dict:
+    return {"number": str(b.get("number") or b.get("voucherNumber") or ""), "uid": b.get("uniqueName") or "", "url": b.get("viewInvoiceLink") or "",
+            "total": minor((b.get("grandTotal") or {}).get("amountForAccount")), "due": minor((b.get("balanceTotal") or b.get("balanceDue") or {}).get("amountForAccount")),
+            "status": str(b.get("status") if b.get("balanceTotal") else b.get("balanceStatus") or b.get("status") or "").upper()}
+
+
+def create_invoice(entity: str, conf: dict, account: str, t: dict, date: str, due: str, note: str) -> dict:
+    """A sales invoice whose total, tax included, is the ticket's amount."""
+    rate = float(conf.get("tax_rate") or 0) if conf.get("tax") else 0
+    net = round(t["amount"] / (1 + rate / 100)) / 100
+    a = _address(t)
+    party = {"name": t.get("company") or t.get("customer"), "address": [a["address"]] if a["address"] else [], "countryCode": rules.CODES[t["country"]], "gstNumber": a["gstNumber"],
+             **({"stateCode": a["stateCode"], "state": {"code": a["stateCode"], "name": a["stateName"]}} if a.get("stateCode") else {})}
+    b = request(entity, "POST", f"/v4{_co(conf['company'])}/accounts/{quote(account, safe='')}/vouchers/generate", V2, {
+        "type": "sales", "date": day(date), "dueDate": day(due), "exchangeRate": 1,
+        "account": {"uniqueName": account, "name": party["name"], "currency": {"code": t["currency"]}, "billingDetails": party, "shippingDetails": party},
+        "entries": [{"date": day(date), "description": note, "voucherType": "sales",
+                     "transactions": [{"account": {"uniqueName": conf["income"], "name": conf.get("income_name") or conf["income"]}, "amount": {"amountForAccount": net, "amountForCompany": net}}],
+                     "taxes": [{"uniqueName": conf["tax"], "calculationMethod": "OnTaxableAmount"}] if conf.get("tax") else [], "discounts": []}],
+        "templateDetails": {"other": {}}}) or {}
+    v = _voucher(b)
+    if not v["number"] or not v["uid"]:
+        raise Unclear("Giddh did not say which invoice it made.")
+    return v
+
+
+def get_invoice(entity: str, unique: str, account: str, uid: str) -> dict:
+    return _voucher(request(entity, "POST", f"/v4{_co(unique)}/accounts/{quote(account, safe='')}/vouchers", V2, {"uniqueName": uid, "type": "sales"}) or {})
+
+
+def find_invoices(entity: str, unique: str, account: str, date: str) -> list[dict]:
+    """The customer's invoices of one day, to see whether an unclear one was made."""
+    b = request(entity, "POST", _co(unique) + "/vouchers/get-all", {**V2, "type": "sales", "page": 1, "count": 200}, {"from": day(date), "to": day(date)}) or {}
+    return [_voucher(i) for i in b.get("items") or [] if (i.get("account") or {}).get("uniqueName") == account]
+
+
+def pay(entity: str, unique: str, uid: str, amount: int, date: str, into: str, note: str) -> None:
+    request(entity, "POST", f"{_co(unique)}/invoices/{quote(uid, safe='')}/action", V2,
+            {"action": "paid", "amount": amount / 100, "paymentDate": day(date), "accountUniqueName": into, "description": note})

@@ -16,7 +16,7 @@ from . import drafts, mail, rules
 
 COLL = "billing"
 TICKET, SETTINGS, STATE = "billing_ticket", "billing_settings", "billing_state"
-DETAILS = ("customer", "company", "email", "country", "address", "gstin", "currency", "amount", "description", "invoice_first")
+DETAILS = ("customer", "company", "email", "country", "state", "address", "gstin", "currency", "amount", "description", "invoice_first")
 SENDING_LIMIT = 600                                 # seconds after which "sending" means the server stopped midway
 _lock = threading.RLock()
 
@@ -33,7 +33,7 @@ def now() -> dt.datetime:
 def settings() -> dict:
     s = get_store().get(COLL, "billing-settings") or {}
     ents = {k: {**v, **((s.get("entities") or {}).get(k) or {})} for k, v in rules.DEFAULT_ENTITIES.items()}
-    return {"kind": SETTINGS, "entities": ents, "senders": s.get("senders") or [], "links": s.get("links") or [], "start_from": s.get("start_from") or ""}
+    return {"kind": SETTINGS, "entities": ents, "senders": s.get("senders") or [], "auto_reminders": bool(s.get("auto_reminders")), "links": s.get("links") or [], "start_from": s.get("start_from") or ""}
 
 
 def save_settings(s: dict) -> None:
@@ -83,7 +83,7 @@ def create(tid: str, message: dict, source: Optional[dict], fields: dict, by: st
         t = {"id": tid, "kind": TICKET, "created_at": now().isoformat(), "received_at": message.get("date"), "status": "new",
              **{k: fields.get(k) for k in DETAILS}, "unverified": fields.get("unverified") or [], "read_by": fields.get("read_by"),
              "kyc": {"status": "missing"}, "link": "", "messages": [message], "sources": [source] if source else [], "new_reply": False,
-             "drafts": [], "payment": None, "invoice": {"number": "", "url": ""}, "history": []}
+             "drafts": [], "payment": None, "invoice": {"number": "", "url": ""}, "giddh": None, "no_reminders": False, "history": []}
         t["link"] = suggest_link(t)
         _note(t, by, "Ticket created from an email" if source else "Ticket created from pasted text")
         _save(t)
@@ -125,6 +125,9 @@ def set_details(tid: str, fields: dict, by: str) -> dict:
         sent = {d["kind"] for d in t["drafts"] if d["state"] == "sent"}
         if money and "invoice" in sent:
             raise Refused("The invoice has already gone out, so its country, currency and amount cannot change. Close this request and start a new one.")
+        g = t.get("giddh") or {}
+        if money and (g.get("uid") or g.get("state") in ("working", "unclear")):
+            raise Refused("The invoice is already in Giddh, so its country, currency and amount cannot change here.")
         t.update({k: fields[k] for k in changed})
         link = fields.get("link", old_link)
         t["link"] = ("" if money and link == old_link else link) or suggest_link(t)
@@ -149,9 +152,14 @@ def set_kyc(tid: str, status: str, by: str) -> dict:
 
 
 # ------------------------------------------------------------------------ emails
+def invoice_emailed(t: dict) -> bool:
+    return any(d["kind"] == "invoice" and d["state"] == "sent" for d in t["drafts"])
+
+
 def _check_can_send(t: dict, kind: str) -> None:
-    _open(t)
-    if kind in ("payment_link", "invoice"):
+    if kind != "invoice" or t["status"] == "closed":    # the invoice also goes out after the payment
+        _open(t)
+    if kind in ("payment_link", "invoice") and t["status"] in rules.OPEN:
         found = rules.problems(t, settings()["entities"])
         if found:
             raise Refused(found[0]["text"])
@@ -321,6 +329,13 @@ def set_invoice(tid: str, number: str, url: str, recorded: bool, by: str) -> dic
             if recorded and t["status"] != "paid":
                 raise Refused("Confirm the payment first.")
             old = t["invoice"].get("number")
+            g = t.get("giddh") or {}
+            if g.get("state") == "working":
+                raise Refused("Giddh is being updated right now. Try again in a moment.")
+            if g.get("uid") and old != number:
+                raise Refused(f"Invoice {old} was made in Giddh by this app. Its number cannot be changed here.")
+            if not g.get("uid"):
+                t["giddh"] = None                   # a person took over: this one is kept by hand
             t["invoice"] = {"number": number, "url": url or t["invoice"].get("url") or ""}
             t["drafts"] = [d for d in t["drafts"] if d["state"] != "draft" or d["kind"] not in ("invoice", "reminder")]
             if recorded:
@@ -328,6 +343,13 @@ def set_invoice(tid: str, number: str, url: str, recorded: bool, by: str) -> dic
                 return f"Invoice {number} and its receipt recorded in Giddh"
             return f"Invoice number changed from {old} to {number}" if old and old != number else f"Invoice {number} added"
         return change(tid, fn, by)
+
+
+def set_reminders(tid: str, on: bool, by: str) -> dict:
+    def fn(t):
+        t["no_reminders"] = not on
+        return "Reminders turned on" if on else "Reminders turned off"
+    return change(tid, fn, by)
 
 
 def close(tid: str, reason: str, by: str) -> dict:
@@ -358,12 +380,15 @@ def undo(tid: str, by: str) -> dict:
 def public(t: dict, conf: dict, full: bool = False) -> dict:
     ent = rules.entity_for(t.get("country"))
     open_ = t["status"] in rules.OPEN
-    out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "new_reply", "payment", "invoice")}
+    out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "new_reply", "payment", "invoice", "no_reminders")}
     out.update(entity=ent, billed_by=conf["entities"][ent]["name"] if ent else "", problems=rules.problems(t, conf["entities"]) if open_ else [],
                kyc_needed=ent == "IN", reminder_due=rules.reminder_due(t, now()), subject=t["messages"][0].get("subject"), sender=t["messages"][0].get("from"),
                amount_text=rules.show(t.get("amount"), t.get("currency") or ""), unclear=any(settle(d)["state"] in ("unknown", "failed") for d in t["drafts"]))
+    from . import books                             # books builds on this module
+    g = books.view(t)
+    out.update(giddh={k: g.get(k) for k in ("state", "step", "error", "uid", "account", "paid")}, giddh_ready=books.linked(ent, conf), invoice_emailed=invoice_emailed(t))
     if full:
         box = mailbox_for(t)
-        out.update(link=t["link"], messages=[{k: m.get(k) for k in ("from", "to", "cc", "subject", "date", "text", "url")} for m in t["messages"]],
+        out.update(link=t["link"], messages=[{k: m.get(k) for k in ("from", "to", "cc", "subject", "date", "text", "url", "files")} for m in t["messages"]],
                    drafts=[settle(d) for d in t["drafts"]], history=t["history"], send_from=box[0]["email"] if box else "")
     return out
