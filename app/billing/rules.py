@@ -91,6 +91,18 @@ def entity_for(country_name: Optional[str]) -> Optional[str]:
     return {IN: "IN", UK: "UK", UAE: "UAE"}.get(country_name, "INTL")
 
 
+def entity_of(t: dict) -> Optional[str]:
+    """The company that bills this request: by country, unless a person decided that a UK or UAE client who pays in US
+    dollars is billed by the USD company."""
+    ent = entity_for(t.get("country"))
+    return "INTL" if ent in ("UK", "UAE") and t.get("billed_as") == "INTL" else ent
+
+
+def books_in(e: dict) -> str:
+    """The currency a company bills in: what Giddh says once it is linked, else the setting."""
+    return (e.get("giddh") or {}).get("currency") or e.get("currency") or ""
+
+
 def to_minor(value) -> Optional[int]:
     """'1,18,000.50' -> 11800050 (paise / cents). None when it is not a positive amount with at most two decimals."""
     s = re.sub(r"[,\s]", "", str(value if value is not None else ""))
@@ -154,7 +166,11 @@ def problems(t: dict, entities: dict) -> list[dict]:
     def add(code, text):
         out.append({"code": code, "text": text})
 
-    ent = entity_for(t.get("country"))
+    ent = entity_of(t)
+    if t.get("old"):
+        add("old", "This is an old email. Say whether it was already billed, or still has to be.")
+    if t.get("maybe_same") and not t.get("separate"):
+        add("duplicate", "The same client already has a request for the same amount. Open it and compare, so that nobody is billed twice.")
     if not ent:
         add("country", "Choose the customer's country. It decides which company bills.")
     if not (t.get("customer") or t.get("company")):
@@ -166,11 +182,16 @@ def problems(t: dict, entities: dict) -> list[dict]:
     unsure = [f for f in t.get("unverified") or [] if t.get(f)]
     if unsure:
         add("unverified", "Check these, they could not be confirmed from the email's own text: " + ", ".join(unsure) + ". Save the details to confirm.")
-    want = (entities.get(ent) or {}).get("currency") if ent else ""
-    if want and t.get("currency") and t["currency"] != want:
-        add("currency_mismatch", f"{entities[ent]['name']} bills in {want}, but this request is in {t['currency']}.")
+    want = books_in(entities.get(ent) or {}) if ent else ""
+    if want and t.get("currency") and t["currency"] != want and not (ent in ("UK", "UAE") and t.get("billed_as") == "own"):
+        if ent in ("UK", "UAE"):
+            add("who_bills", f"{entities[ent]['name']} keeps its books in {want}, but this request is in {t['currency']}. Choose who bills it.")
+        else:
+            add("currency_mismatch", f"{entities[ent]['name']} bills in {want}, but this request is in {t['currency']}.")
     if not kyc_ok(t):
         add("kyc", "Documents have arrived. Check them, then mark KYC as received." if t.get("kyc_docs") else "KYC has not been received. Ask for it, or continue without it.")
+    if t.get("new_reply"):
+        add("reply", "A new email has arrived. Read it first: it may change something." + (f" It mentions {', '.join(show(a) for a in t['reply_amounts'][:4])}." if t.get("reply_amounts") else ""))
     return out
 
 

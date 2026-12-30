@@ -5,7 +5,7 @@ import sys
 import httpx
 import pytest
 
-from tests.test_billing import INDIA, MAIL, details, do, first, fresh, gmail, paid, send, tickets  # noqa: F401
+from tests.test_billing import D, INDIA, MAIL, details, do, first, fresh, gmail, paid, send, tickets  # noqa: F401
 
 
 @pytest.fixture()
@@ -18,7 +18,7 @@ def client(tmp_path, monkeypatch, gmail):  # noqa: F811
     c.fake = FakeGiddh()
     monkeypatch.setattr(c.giddh, "request", c.fake.request)
     ents = {k: {**v, "giddh": LINKS[k]} for k, v in c.tickets.settings()["entities"].items()}
-    c.tickets.save_settings({"entities": ents, "links": [{"entity": "INTL", "currency": "USD", "amount": 15000, "url": "https://pay.example/150"}], "start_from": "2026-12-01"})
+    c.tickets.save_settings({"entities": ents, "links": [{"entity": "INTL", "currency": "USD", "amount": 15000, "url": "https://pay.example/150"}], "start_from": D("2026-12-01")[:10]})
     c.tickets.change_state(lambda s: s["mailboxes"].append({"email": "accounts@co.example", "script_id": "accounts", "auth_id": "x"}))
     return c
 
@@ -67,6 +67,7 @@ def test_india_without_a_state_waits_for_it(client, gmail):  # noqa: F811
 def test_the_same_customer_keeps_one_account(client, gmail):  # noqa: F811
     paid(client, first(client, gmail), giddh=True)
     b = {"id": client.post("/api/billing/tickets", json={"text": MAIL + "\nsecond order"}).json()["id"]}
+    do(client, b, "/separate")
     paid(client, b, giddh=True)
     assert len(client.fake.customers) == 1 and len(client.fake.vouchers) == 2
 

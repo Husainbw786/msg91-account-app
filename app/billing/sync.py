@@ -22,9 +22,10 @@ from . import extract, mail, reminders, rules, tickets
 
 log = logging.getLogger("app.billing")
 BUDGET = 200                                        # seconds one check may take (the timer allows 5 minutes)
+BILLED = re.compile(r"invoice (?:is |has been )?(?:attached|enclosed|shared|sent)|(?:attached|enclosed|find|sharing) (?:the |your )?(?:tax )?invoice|payment (?:is |has been )?received|received (?:the |your )?payment", re.I)
 SEEN = 4000                                         # email ids remembered per mailbox
 BATCH = 300                                         # emails held in memory at once (the server has 256 MB)
-SKIP_LABELS = {"SENT", "DRAFT", "SPAM", "TRASH", "CHAT"}
+SKIP_LABELS = {"DRAFT", "SPAM", "TRASH", "CHAT"}
 _running = threading.Lock()
 
 
@@ -38,8 +39,9 @@ def fingerprint(sender: str, subject: str, text: str, date: str) -> str:
     return hashlib.sha256("|".join([addr, re.sub(r"\s+", " ", subject or "").strip().lower(), re.sub(r"\s+", "", text)[:4000], (date or "")[:10]]).encode()).hexdigest()
 
 
-def ticket_id(fp: str) -> str:
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, "billing:" + fp))
+def ticket_id(fp: str, part: int = 0) -> str:
+    """part: 1, 2 ... for the further clients of one email."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "billing:" + fp + (f":{part}" if part else "")))
 
 
 def _date(value: str) -> dt.datetime:
@@ -75,10 +77,10 @@ class Check:
             self._index(t)
 
     def _index(self, t: dict) -> None:
-        for s in t["sources"]:
-            self.by_thread[(s["mailbox"], s["thread_id"])] = t["id"]
+        for s in t["sources"]:                      # one email may ask for several clients: then its answers belong to each
+            self.by_thread.setdefault((s["mailbox"], s["thread_id"]), {})[t["id"]] = 1
         for m in t["messages"]:
-            self.by_fp[m["fp"]] = t["id"]
+            self.by_fp.setdefault(m["fp"], {})[t["id"]] = 1
         if t.get("email") and asked_for_kyc(t):
             self.by_client.setdefault(t["email"].lower(), t["id"])
 
@@ -142,35 +144,40 @@ class Check:
 
     def email(self, e: dict, me: str, when: dt.datetime) -> None:
         self.count["emails"] += 1
-        if SKIP_LABELS & set(e.get("labelIds") or []):
+        labels, thread = set(e.get("labelIds") or []), (me, e["threadId"])
+        own = "SENT" in labels                      # our answers are kept with their request, and never start one
+        if SKIP_LABELS & labels or (own and thread not in self.by_thread):
             return
         body = e.get("body") or {}
         text, sender, subject = extract.plain(body.get("plain"), body.get("html")), e.get("from") or "", (e.get("subject") or "")[:300]
         fp, source = fingerprint(sender, subject, text, when.isoformat()), {"mailbox": me, "thread_id": e["threadId"]}
         msg = {"from": sender[:300], "to": (e.get("to") or "")[:1000], "cc": (e.get("cc") or "")[:1000], "subject": subject, "date": when.isoformat(),
-               "text": text, "files": int(e.get("attachmentCount") or 0), "url": e.get("emailUrl") if str(e.get("emailUrl") or "").startswith("https://") else "", "fp": fp}
+               "text": text, "files": int(e.get("attachmentCount") or 0), "own": own, "url": e.get("emailUrl") if str(e.get("emailUrl") or "").startswith("https://") else "", "fp": fp}
         if fp in self.by_fp:                        # the copy another mailbox received
-            tid = self.by_fp[fp]
-            if self.by_thread.get((me, e["threadId"])) != tid:
-                self._index(tickets.change(tid, lambda t: t["sources"].append(source), "system"))
+            for tid in list(self.by_fp[fp]):
+                if tid not in self.by_thread.get(thread, {}):
+                    self._index(tickets.change(tid, lambda t: t["sources"].append(source), "system"))
             return
-        tid = self.by_thread.get((me, e["threadId"]))
-        if not tid and msg["files"]:                # documents sent in a new email instead of a reply
+        tids = list(self.by_thread.get(thread, {}))
+        if not tids and msg["files"]:                # documents sent in a new email instead of a reply
             tid = self.by_client.get(_address(sender))
             if tid:
                 tickets.change(tid, lambda t: t["sources"].append(source), "system")
-        if tid:
-            self._index(tickets.change(tid, lambda t: self._reply(t, msg), "system"))
-            self.count["replies"] += 1
+                tids = [tid]
+        if tids:
+            for tid in tids:
+                self._index(tickets.change(tid, lambda t: self._reply(t, dict(msg)), "system"))
+            self.count["replies"] += not own
             return
         if not _allowed(sender, self.conf["senders"]) or not extract.KEYWORDS.search(subject + "\n" + text):
             return
         got = extract.read(subject, text, self.ai)
-        if not got["is_request"]:
+        if not got:
             self._skip(e, when, "")
             return
-        self._index(tickets.create(ticket_id(fp), msg, source, got, "system"))
-        self.count["tickets"] += 1
+        for i, fields in enumerate(got):
+            self._index(tickets.create(ticket_id(fp, i), msg, source, fields, "system"))
+            self.count["tickets"] += 1
 
     def _skip(self, e: dict, when: dt.datetime, why: str) -> None:
         self.count["skipped"] += 1
@@ -178,14 +185,18 @@ class Check:
         row = {"from": str(e.get("from") or "")[:300], "subject": str(e.get("subject") or "")[:300], "date": when.isoformat(), "url": url if url.startswith("https://") else "", "why": why}
         tickets.change_state(lambda s: s.update(skipped=[row, *s["skipped"]][:50]))
 
-    def _reply(self, t: dict, msg: dict) -> str:
+    def _reply(self, t: dict, msg: dict) -> str | None:
         t["messages"].append(msg)
         t["messages"].sort(key=lambda m: m.get("date") or "")
         t["messages"] = [t["messages"][0], *t["messages"][1:][-30:]]
-        if _address(msg["from"]) not in self.ours:   # our own answer, seen by another mailbox in copy, is not news
-            t["new_reply"] = True
-            if msg["files"] and asked_for_kyc(t):
-                t["kyc_docs"] = True
+        if msg["own"] or _address(msg["from"]) in self.ours:       # our own answer is not news, but may say it was billed
+            if BILLED.search(msg["text"]):
+                t["billed_hint"] = True
+            return None if msg["own"] else f"Our own email from {msg['from']}"
+        t["new_reply"] = True
+        t["reply_amounts"] = sorted({*(t.get("reply_amounts") or []), *(a for a in extract.money_in(msg["text"]) if a != t.get("amount"))})[:8]
+        if msg["files"] and asked_for_kyc(t):
+            t["kyc_docs"] = True
         return f"New email from {msg['from']}"
 
 

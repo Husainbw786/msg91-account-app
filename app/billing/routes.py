@@ -74,7 +74,7 @@ def _totals(conf: dict, every: list[dict]) -> list[dict]:
     """Per company and currency: money still to come, and money received this month (India time)."""
     month, rows = books.today()[:7], {}
     for t in every:
-        ent = rules.entity_for(t.get("country"))
+        ent = rules.entity_of(t)
         if not ent or not t.get("amount") or not t.get("currency"):
             continue
         r = rows.setdefault((ent, t["currency"]), {"waiting": 0, "waiting_count": 0, "received": 0, "received_count": 0})
@@ -105,7 +105,8 @@ def paste(body: Pasted, user: dict = Depends(user_)):
     if tickets.get(tid):
         raise HTTPException(409, "This email was already added today.")
     msg = {"from": sender, "to": "", "cc": "", "subject": body.subject.strip() or "Pasted request", "date": date, "text": text, "files": 0, "url": "", "fp": fp}
-    return {"id": tickets.create(tid, msg, None, extract.read(body.subject, text, default_backend()), user["username"])["id"]}
+    got = extract.read(body.subject, text, default_backend()) or [extract.checked({}, text)]          # a person says it is a request
+    return {"id": tid, "ids": [tickets.create(sync.ticket_id(fp, i), msg, None, g, user["username"])["id"] for i, g in enumerate(got)]}
 
 
 @router.get("/api/billing/options")
@@ -166,7 +167,7 @@ def kyc(tid: str, body: Kyc, user: dict = Depends(user_)):
 
 @router.post("/api/billing/tickets/{tid}/seen")
 def seen(tid: str, user: dict = Depends(user_)):
-    return _do(tickets.change, tid, lambda t: t.update(new_reply=False), user["username"])
+    return _do(tickets.change, tid, lambda t: t.update(new_reply=False, reply_amounts=[]), user["username"])
 
 
 class NewDraft(BaseModel):
@@ -206,6 +207,7 @@ class Payment(BaseModel):
     reference: str = Field("", max_length=200)
     received_on: dt.date
     confirm: bool = False
+    no_kyc: bool = False                                        # record it although KYC is missing
     giddh: bool = False                                         # also make the invoice (if there is none) and the receipt in Giddh
 
 
@@ -213,7 +215,7 @@ class Payment(BaseModel):
 def payment(tid: str, body: Payment, user: dict = Depends(user_)):
     if body.received_on > dt.date.today() + dt.timedelta(days=1):
         raise HTTPException(400, "The payment date is in the future.")
-    done = _do(tickets.set_payment, tid, _amount(body.amount), body.gateway, body.reference.strip(), body.received_on.isoformat(), body.confirm, user["username"])
+    done = _do(tickets.set_payment, tid, _amount(body.amount), body.gateway, body.reference.strip(), body.received_on.isoformat(), body.confirm, body.no_kyc, user["username"])
     if not body.giddh:
         return done
     try:
@@ -225,6 +227,49 @@ def payment(tid: str, body: Payment, user: dict = Depends(user_)):
 @router.post("/api/billing/tickets/{tid}/giddh/{step}")
 def in_giddh(tid: str, step: Literal["invoice", "record", "recheck"], user: dict = Depends(user_)):
     return _do(getattr(books, step), tid, user["username"])
+
+
+class WhoBills(BaseModel):
+    who: Literal["own", "INTL"]
+
+
+@router.post("/api/billing/tickets/{tid}/who-bills")
+def who_bills(tid: str, body: WhoBills, user: dict = Depends(user_)):
+    return _do(tickets.who_bills, tid, body.who, user["username"])
+
+
+class Rate(BaseModel):
+    rate: float = Field(gt=0, lt=100000)
+
+
+@router.post("/api/billing/tickets/{tid}/rate")
+def rate(tid: str, body: Rate, user: dict = Depends(user_)):
+    return _do(tickets.set_rate, tid, body.rate, user["username"])
+
+
+@router.post("/api/billing/tickets/{tid}/separate")
+def separate(tid: str, user: dict = Depends(user_)):
+    return _do(tickets.settle_same, tid, user["username"])
+
+
+@router.post("/api/billing/tickets/{tid}/still-to-bill")
+def still_to_bill(tid: str, user: dict = Depends(user_)):
+    return _do(tickets.still_to_bill, tid, user["username"])
+
+
+class Before(BaseModel):
+    number: str = Field(min_length=1, max_length=60)
+    gateway: Literal["Stripe", "Razorpay", "PayPal", "Bank transfer", "Other"]
+    received_on: dt.date
+
+
+@router.post("/api/billing/tickets/{tid}/already-billed")
+def already_billed(tid: str, body: Before, user: dict = Depends(user_)):
+    if body.received_on > dt.date.today() + dt.timedelta(days=1):
+        raise HTTPException(400, "The payment date is in the future.")
+    if not body.number.strip():
+        raise HTTPException(400, "Enter the invoice number from Giddh.")
+    return _do(tickets.already_billed, tid, body.number.strip(), body.gateway, body.received_on.isoformat(), user["username"])
 
 
 class Reminders(BaseModel):

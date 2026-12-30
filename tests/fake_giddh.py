@@ -62,7 +62,8 @@ class FakeGiddh:
         raise AssertionError(path)
 
     def _invoice(self, co, acc, body):
-        assert (co, acc) in self.customers and body["account"]["currency"]["code"] == COMPANIES[co][1]
+        cur = body["account"]["currency"]["code"]
+        assert self.customers[(co, acc)]["currency"] == cur and (cur == COMPANIES[co][1]) == (body["exchangeRate"] == 1)
         n, e = len(self.vouchers) + 1, body["entries"][0]
         total = sum(x["amount"]["amountForAccount"] for x in e["transactions"])
         total = round(total * (1.18 if e["taxes"] and not self.ignore_tax else 1), 2)

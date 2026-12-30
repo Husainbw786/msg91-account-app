@@ -110,10 +110,10 @@ def find_customers(entity: str, unique: str, q: str) -> list[dict]:
 
 
 def customer_id(t: dict) -> str:
-    """The same client always gets the same account."""
+    """The same client always gets the same account, one for each currency (a Giddh account has one)."""
     who = (t.get("client_id") or t.get("gstin") or t.get("email") or t.get("company") or t.get("customer") or "").strip().lower()
     slug = re.sub(r"[^a-z0-9]+", "", (t.get("company") or t.get("customer") or "").lower())[:20]
-    return f"{slug or 'customer'}{hashlib.sha256(who.encode()).hexdigest()[:8]}"
+    return f"{slug or 'customer'}{hashlib.sha256(who.encode()).hexdigest()[:8]}{(t.get('currency') or '').lower()}"
 
 
 def _address(t: dict) -> dict:
@@ -144,17 +144,18 @@ def _voucher(b: dict) -> dict:
 
 
 def create_invoice(entity: str, conf: dict, account: str, t: dict, date: str, due: str, note: str) -> dict:
-    """A sales invoice whose total, tax included, is the ticket's amount."""
+    """A sales invoice whose total, tax included, is the ticket's amount. In another currency than the books, at the ticket's rate."""
+    exchange = float(t.get("rate") or 1) if conf.get("currency") not in (None, "", t["currency"]) else 1
     rate = float(conf.get("tax_rate") or 0) if conf.get("tax") else 0
     net = round(t["amount"] / (1 + rate / 100)) / 100
     a = _address(t)
     party = {"name": t.get("company") or t.get("customer"), "address": [a["address"]] if a["address"] else [], "countryCode": rules.CODES[t["country"]], "gstNumber": a["gstNumber"],
              **({"stateCode": a["stateCode"], "state": {"code": a["stateCode"], "name": a["stateName"]}} if a.get("stateCode") else {})}
     b = request(entity, "POST", f"/v4{_co(conf['company'])}/accounts/{quote(account, safe='')}/vouchers/generate", V2, {
-        "type": "sales", "date": day(date), "dueDate": day(due), "exchangeRate": 1,
+        "type": "sales", "date": day(date), "dueDate": day(due), "exchangeRate": exchange,
         "account": {"uniqueName": account, "name": party["name"], "currency": {"code": t["currency"]}, "billingDetails": party, "shippingDetails": party},
         "entries": [{"date": day(date), "description": note, "voucherType": "sales",
-                     "transactions": [{"account": {"uniqueName": conf["income"], "name": conf.get("income_name") or conf["income"]}, "amount": {"amountForAccount": net, "amountForCompany": net}}],
+                     "transactions": [{"account": {"uniqueName": conf["income"], "name": conf.get("income_name") or conf["income"]}, "amount": {"amountForAccount": net, "amountForCompany": round(net * exchange, 2)}}],
                      "taxes": [{"uniqueName": conf["tax"], "calculationMethod": "OnTaxableAmount"}] if conf.get("tax") else [], "discounts": []}],
         "templateDetails": {"other": {}}}) or {}
     v = _voucher(b)

@@ -105,6 +105,8 @@ def current_user(request: Request) -> dict:
     if not u or not u.get("active") or u.get("session_version") != request.session.get("sv"):
         request.session.clear()
         raise HTTPException(status_code=401, detail="Sign in required")
+    if u.get("must_change") and request.scope.get("path") not in ("/api/me", "/api/me/password"):
+        raise HTTPException(403, "Choose your own password first.")
     return {"username": u["username"], "name": u.get("name"), "is_admin": u.get("is_admin"), "billing": bool(u.get("billing")), "id": u["username"],
             "must_change": u.get("must_change")}
 

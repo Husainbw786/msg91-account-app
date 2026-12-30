@@ -53,6 +53,8 @@ def test_wrong_passwords_never_lock_the_account(client):
 
 def test_admin_cannot_deactivate_self(client):
     login(client, "admin", "Bootstrap-Pass1")
+    assert client.get("/api/users").status_code == 403                 # the temporary password has to be replaced first
+    client.post("/api/me/password", json={"old_password": "Bootstrap-Pass1", "new_password": "My-New-Pass42"})
     me = [u for u in client.get("/api/users").json() if u["username"] == "admin"][0]
     assert client.patch(f"/api/users/{me['id']}", json={"active": False}).status_code == 400
 

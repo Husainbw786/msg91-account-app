@@ -17,6 +17,7 @@ from . import clients, drafts, mail, rules
 COLL, LINKS = "billing", "billing_links"
 TICKET, SETTINGS, STATE, LINK = "billing_ticket", "billing_settings", "billing_state", "billing_link"
 DETAILS = ("customer", "company", "email", "country", "state", "address", "gstin", "currency", "amount", "description", "invoice_first")
+SAME_DAYS, OLD_DAYS = 30, 14                       # same client and amount within: maybe the same request; older on arrival: an old email
 SENDING_LIMIT = 600                                 # seconds after which "sending" means the server stopped midway
 _lock = threading.RLock()
 
@@ -96,6 +97,24 @@ def _note(t: dict, by: str, what: str) -> None:
     t["history"].append({"at": now().isoformat(), "by": by, "what": what})
 
 
+def _age(date: Optional[str]) -> float:
+    return (now() - dt.datetime.fromisoformat(date)).total_seconds() / 86400 if date else 0
+
+
+def same_as(t: dict) -> str:
+    """Another request of the same client for the same amount, not long before or after: it may be the same one sent again."""
+    if not t.get("amount"):
+        return ""
+    name = lambda x: clients._name(x.get("company") or x.get("customer"))
+    for o in all_tickets():
+        if o["id"] == t["id"] or o["status"] == "closed" or (o.get("amount"), o.get("currency")) != (t["amount"], t.get("currency")):
+            continue
+        if (o["client_id"] == t["client_id"] if o.get("client_id") and t.get("client_id") else name(o) and name(o) == name(t)) \
+                and abs(_age(o.get("received_at")) - _age(t.get("received_at"))) <= SAME_DAYS:
+            return o["id"]
+    return ""
+
+
 def create(tid: str, message: dict, source: Optional[dict], fields: dict, by: str) -> dict:
     """message: {from, to, cc, subject, date, text, url, fp}; source: {mailbox, thread_id} or None when it was pasted."""
     with _lock:
@@ -105,8 +124,11 @@ def create(tid: str, message: dict, source: Optional[dict], fields: dict, by: st
         t = {"id": tid, "kind": TICKET, "created_at": now().isoformat(), "received_at": message.get("date"), "status": "new",
              **{k: fields.get(k) for k in DETAILS}, "unverified": fields.get("unverified") or [], "read_by": fields.get("read_by"),
              "client_id": None, "kyc": None, "kyc_docs": False, "link": "", "messages": [message], "sources": [source] if source else [], "new_reply": False,
-             "drafts": [], "payment": None, "invoice": {"number": "", "url": ""}, "giddh": None, "no_reminders": False, "history": []}
+             "drafts": [], "payment": None, "invoice": {"number": "", "url": ""}, "giddh": None, "no_reminders": False,
+             "billed_as": "", "rate": None, "maybe_same": "", "separate": False, "old": bool(source) and _age(message.get("date")) > OLD_DAYS, "billed_hint": False,
+             "reply_amounts": [], "history": []}
         clients.link(t)
+        t["maybe_same"] = same_as(t)
         t["link"] = suggest_link(t)
         _note(t, by, "Ticket created from an email" if source else "Ticket created from pasted text")
         _save(t)
@@ -133,7 +155,7 @@ def _open(t: dict) -> None:
 
 def suggest_link(t: dict) -> str:
     """A saved link for exactly this company, currency and amount."""
-    ent = rules.entity_for(t.get("country"))
+    ent = rules.entity_of(t)
     return next((x["url"] for x in links() if (x["entity"], x["currency"], x["amount"]) == (ent, t.get("currency"), t.get("amount"))), "")
 
 
@@ -152,7 +174,12 @@ def set_details(tid: str, fields: dict, by: str) -> dict:
         if money and (g.get("uid") or g.get("state") in ("working", "unclear")):
             raise Refused("The invoice is already in Giddh, so its country, currency and amount cannot change here.")
         t.update({k: fields[k] for k in changed})
+        if set(changed) & {"country", "currency"}:
+            t["billed_as"], t["rate"] = "", None
+        who = t.get("client_id")
         clients.link(t)
+        if money or t["client_id"] != who:
+            t["maybe_same"], t["separate"] = same_as(t), False
         link = fields.get("link", old_link)
         t["link"] = ("" if money and link == old_link else link) or suggest_link(t)
         if changed or t["link"] != old_link:        # unsent emails quote the old details
@@ -171,6 +198,8 @@ def set_kyc(tid: str, status: str, by: str) -> dict:
     said = {"received": "KYC received", "waived": "Continued without KYC", "missing": "KYC marked as missing"}
 
     def fn(t):
+        if status == "received" and t.get("kyc_docs"):  # the new email was the one with the documents
+            t["new_reply"], t["reply_amounts"] = False, []
         t["kyc"], t["kyc_docs"] = {"status": status, "by": by, "at": now().isoformat()}, False
         return said[status]
     with _lock:
@@ -178,6 +207,55 @@ def set_kyc(tid: str, status: str, by: str) -> dict:
         if status != "waived" and t.get("client_id"):
             client_kyc(t["client_id"], status, by, skip=tid)
         return t
+
+
+def who_bills(tid: str, who: str, by: str) -> dict:
+    """A UK or UAE client who pays in another currency: billed by its own company ("own") or by the USD company ("INTL")."""
+    def fn(t):
+        _open(t)
+        if rules.entity_for(t.get("country")) not in ("UK", "UAE"):
+            raise Refused("This choice is only for clients in the UK and the UAE.")
+        if (t.get("giddh") or {}).get("uid") or t["invoice"].get("number"):
+            raise Refused("There is already an invoice, so the company cannot change.")
+        if t.get("billed_as") != who:
+            t["billed_as"], t["link"] = who, ""
+            t["link"] = suggest_link(t)
+            t["drafts"] = [d for d in t["drafts"] if d["state"] not in ("draft", "failed")]
+            t["status"] = "new"                     # a link that already went out was another company's
+        return f"Billed by {settings()['entities'][rules.entity_of(t)]['name']}"
+    return change(tid, fn, by)
+
+
+def set_rate(tid: str, rate: float, by: str) -> dict:
+    def fn(t):
+        t["rate"] = rate
+        return f"Exchange rate: 1 {t.get('currency')} = {rate:g}"
+    return change(tid, fn, by)
+
+
+def settle_same(tid: str, by: str) -> dict:
+    return change(tid, lambda t: t.update(separate=True) or "Confirmed: a separate order, not the same request again", by)
+
+
+def still_to_bill(tid: str, by: str) -> dict:
+    return change(tid, lambda t: t.update(old=False) or "Old email: still to be billed", by)
+
+
+def already_billed(tid: str, number: str, gateway: str, received_on: str, by: str) -> dict:
+    """An old email whose billing was finished before this dashboard: kept for the record, nothing goes to Giddh or to anyone."""
+    with _lock:
+        def fn(t):
+            _open(t)
+            ent = rules.entity_of(t)
+            if not (ent and t.get("amount") and t.get("currency")):
+                raise Refused("Complete the country, currency and amount first.")
+            if any(o["id"] != tid and rules.entity_of(o) == ent and o["invoice"].get("number", "").lower() == number.lower() for o in all_tickets()):
+                raise Refused(f"Invoice {number} is already on another request.")
+            t["payment"] = {"amount": t["amount"], "gateway": gateway, "reference": "", "received_on": received_on, "by": by, "at": now().isoformat()}
+            t["invoice"] = {"number": number, "url": t["invoice"].get("url") or ""}
+            t.update(status="recorded", old=False, before=True, new_reply=False, reply_amounts=[], drafts=[d for d in t["drafts"] if d["state"] == "sent"])
+            return f"Already billed before this dashboard: invoice {number}"
+        return change(tid, fn, by)
 
 
 def client_kyc(cid: str, status: str, by: str, skip: str = "") -> dict:
@@ -195,7 +273,7 @@ def client_kyc(cid: str, status: str, by: str, skip: str = "") -> dict:
 
 # ------------------------------------------------------------------------ emails
 def invoice_emailed(t: dict) -> bool:
-    return any(d["kind"] == "invoice" and d["state"] == "sent" for d in t["drafts"])
+    return bool(t.get("before")) or any(d["kind"] == "invoice" and d["state"] == "sent" for d in t["drafts"])
 
 
 def _check_can_send(t: dict, kind: str) -> None:
@@ -230,7 +308,7 @@ def recipients(t: dict) -> tuple[str, str]:
 def new_draft(tid: str, kind: str, to_customer: bool, by: str) -> dict:
     def fn(t):
         _check_can_send(t, kind)
-        ent = rules.entity_for(t.get("country"))
+        ent = rules.entity_of(t)
         company = settings()["entities"][ent]["name"] if ent else ""
         to, cc = recipients(t)
         customer = (t.get("email") or "").lower()
@@ -340,16 +418,21 @@ def resolve(tid: str, did: str, went_out: bool, by: str) -> dict:
 
 
 # ------------------------------------------------------------------------ money and Giddh
-def set_payment(tid: str, amount: int, gateway: str, reference: str, received_on: str, confirm: bool, by: str) -> dict:
+def set_payment(tid: str, amount: int, gateway: str, reference: str, received_on: str, confirm: bool, no_kyc: bool, by: str) -> dict:
     def fn(t):
         _open(t)
-        if not (t.get("amount") and t.get("currency") and rules.entity_for(t.get("country"))):
+        if not (t.get("amount") and t.get("currency") and rules.entity_of(t)):
             raise Refused("Complete the country, currency and amount first.")
+        stop = next((p for p in rules.problems(t, settings()["entities"]) if p["code"] in ("old", "duplicate", "who_bills")), None)
+        if stop:
+            raise Refused(stop["text"])
+        if not rules.kyc_ok(t) and not no_kyc:
+            raise Refused("KYC of this client is still missing. Settle it first, or tick the box to record the payment without it.")
         if amount != t["amount"] and not confirm:
             raise Refused(f"The request is for {rules.show(t['amount'], t['currency'])}, but you entered {rules.show(amount, t['currency'])}. Tick the box to record it anyway.")
         t["payment"] = {"amount": amount, "gateway": gateway, "reference": reference, "received_on": received_on, "by": by, "at": now().isoformat()}
         t["status"] = "paid"
-        return f"Payment of {rules.show(amount, t['currency'])} received through {gateway}"
+        return f"Payment of {rules.show(amount, t['currency'])} received through {gateway}" + ("" if rules.kyc_ok(t) else ", while KYC was missing")
     return change(tid, fn, by)
 
 
@@ -359,10 +442,10 @@ def set_invoice(tid: str, number: str, url: str, recorded: bool, by: str) -> dic
         t0 = get(tid)
         if t0 is None:
             raise KeyError(tid)
-        ent = rules.entity_for(t0.get("country"))
+        ent = rules.entity_of(t0)
         if not ent:
             raise Refused("Choose the customer's country first.")
-        if any(o["id"] != tid and rules.entity_for(o.get("country")) == ent and o["invoice"].get("number", "").lower() == number.lower() for o in all_tickets()):
+        if any(o["id"] != tid and rules.entity_of(o) == ent and o["invoice"].get("number", "").lower() == number.lower() for o in all_tickets()):
             raise Refused(f"Invoice {number} is already on another request.")
 
         def fn(t):
@@ -397,7 +480,7 @@ def set_reminders(tid: str, on: bool, by: str) -> dict:
 def close(tid: str, reason: str, by: str) -> dict:
     def fn(t):
         _open(t)
-        t["status"], t["new_reply"] = "closed", False
+        t["status"], t["new_reply"], t["old"] = "closed", False, False
         return "Closed: " + reason
     return change(tid, fn, by)
 
@@ -420,9 +503,9 @@ def undo(tid: str, by: str) -> dict:
 
 # ------------------------------------------------------------------------ what the page shows
 def public(t: dict, conf: dict, full: bool = False) -> dict:
-    ent = rules.entity_for(t.get("country"))
+    ent = rules.entity_of(t)
     open_ = t["status"] in rules.OPEN
-    out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "kyc_docs", "client_id", "new_reply", "payment", "invoice", "no_reminders")}
+    out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "kyc_docs", "client_id", "new_reply", "payment", "invoice", "no_reminders", "old", "before", "billed_hint", "billed_as", "rate")}
     out["kyc_asked"] = not rules.kyc_ok(t) and any(d["kind"] == "kyc_request" and d["state"] == "sent" for d in t["drafts"])
     out.update(entity=ent, billed_by=conf["entities"][ent]["name"] if ent else "", problems=rules.problems(t, conf["entities"]) if open_ else [],
                reminder_due=rules.reminder_due(t, now()), subject=t["messages"][0].get("subject"), sender=t["messages"][0].get("from"),
@@ -430,8 +513,12 @@ def public(t: dict, conf: dict, full: bool = False) -> dict:
     from . import books                             # books builds on this module
     g = books.view(t)
     out.update(giddh={k: g.get(k) for k in ("state", "step", "error", "uid", "account", "paid")}, giddh_ready=books.linked(ent, conf), invoice_emailed=invoice_emailed(t))
+    out["kyc_missing"] = not rules.kyc_ok(t)
     if full:
+        base, cur = conf["entities"].get(ent) or {}, t.get("currency")
+        out.update(maybe_same=t.get("maybe_same") if not t.get("separate") else "", books_in=rules.books_in(base), needs_rate=bool(cur and t.get("billed_as") == "own" and rules.books_in(base) not in ("", cur)),
+                   own_name=(conf["entities"].get(rules.entity_for(t.get("country"))) or {}).get("name"), usd_name=conf["entities"]["INTL"]["name"])
         box = mailbox_for(t)
-        out.update(link=t["link"], messages=[{k: m.get(k) for k in ("from", "to", "cc", "subject", "date", "text", "url", "files")} for m in t["messages"]],
+        out.update(link=t["link"], messages=[{k: m.get(k) for k in ("from", "to", "cc", "subject", "date", "text", "url", "files", "own")} for m in t["messages"]],
                    drafts=[settle(d) for d in t["drafts"]], history=t["history"], send_from=box[0]["email"] if box else "")
     return out

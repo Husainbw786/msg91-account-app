@@ -39,7 +39,7 @@ def _settled(t: dict) -> dict:
 
 def setup(t: dict) -> tuple[str, dict]:
     """(entity, its Giddh settings), or Refused with what is missing."""
-    ent = rules.entity_for(t.get("country"))
+    ent = rules.entity_of(t)
     if not ent:
         raise Refused("Choose the customer's country first.")
     e = tickets.settings()["entities"][ent]
@@ -48,7 +48,10 @@ def setup(t: dict) -> tuple[str, dict]:
         raise Refused(f"The Giddh key for {name} is not set on the server.")
     if not conf.get("company") or not conf.get("income"):
         raise Refused(f"{name} is not linked to Giddh yet. An administrator does this in Billing settings.")
-    if conf.get("currency") != t.get("currency"):
+    if conf.get("currency") != t.get("currency") and ent in ("UK", "UAE") and t.get("billed_as") == "own":
+        if not t.get("rate"):
+            raise Refused(f"Enter the exchange rate first: how much {conf.get('currency')} is 1 {t.get('currency')}?")
+    elif conf.get("currency") != t.get("currency"):
         raise Refused(f"{name} keeps its books in {conf.get('currency') or 'an unknown currency'}, but this request is in {t.get('currency') or 'no currency'}. Make this invoice in Giddh by hand.")
     if ent == "IN" and conf.get("tax") and not t.get("state"):
         raise Refused("Choose the customer's state. It decides which GST applies.")

@@ -127,9 +127,11 @@ view"; the whole workbook is fetched, so tab selection works).
    email from the sales team that asks for a payment link or an invoice becomes a request; replies join it. The same email in two mailboxes is one request.
    A request can also be pasted in.
 2. **Reading.** AI when it is configured, labelled lines ("Country: Germany") otherwise. An amount, name or address that is not in the email's own text
-   is dropped; a country worked out from an address has to be confirmed.
+   is dropped; a country worked out from an address, "1.5 lakh" or "1.500,00" has to be confirmed. An email about several customers
+   becomes one request for each.
 3. **Company.** By rule, never by AI: India, UK and UAE have their own company, every other known country is billed in USD, an unknown country stops the
-   request. Every client needs KYC, in every country: once for the client (a person marks the documents as
+   request. When a UK or UAE client pays in another currency than the company's books, a person chooses who bills (own company, at an
+   exchange rate that is typed in, or the USD company) before anything goes out. Every client needs KYC, in every country: once for the client (a person marks the documents as
    received; attachments that arrive after asking are pointed out), or a person's decision to continue without it for one request.
 4. **Emails.** Drafted, then checked and sent by a person. Only reminders can go out by themselves, once an administrator turns that on (5 days after an unpaid
    invoice, then every 3, at most 5, in office hours, to the customer with the salesperson in copy). When it is off they are only suggested.
@@ -138,6 +140,9 @@ view"; the whole workbook is fetched, so tab selection works).
    receipt in the company's Giddh, checks that Giddh shows nothing left to pay, and drafts the email with the invoice. The amount of a request includes tax.
    A step without a clear answer is never repeated: "Check in Giddh" looks what became of it. Short or excess payments, other currencies and invoices made by hand
    stay with a person. A company that is not linked to Giddh works by hand: the invoice number is typed in.
+
+**What holds a request back** (`rules.problems`): missing or unconfirmed details, KYC, the same client and amount within 30 days (maybe the same request
+again), an unread reply (it may correct the amount), and an email older than 14 days on arrival (already billed, or not?).
 
 **Setting up:** set `VIASOCKET_*` and `APP_URL`; sign in as an administrator; Billing → Settings: connect each mailbox, then add the sales team's addresses, the
 companies and the reusable payment links. For Giddh, set `GIDDH_AUTH_KEY`, then link each company in the same settings: its unique name, income account, tax and

@@ -27,7 +27,7 @@ def test_a_gstin_decides():
 def test_kyc_is_asked_for_once(client, gmail):  # noqa: F811
     t = first(client, gmail)                                                            # KYC received here
     b = paste(client, MAIL + "\nsecond order")
-    assert b["client_id"] == t["client_id"] and b["kyc"]["status"] == "received" and b["problems"] == []
+    assert b["client_id"] == t["client_id"] and b["kyc"]["status"] == "received" and [p["code"] for p in b["problems"]] == ["duplicate"]
     other = paste(client, MAIL.replace("Nordlicht Test GmbH", "Someone Else AG").replace("maya@nordlicht.example", "x@else.example"))
     assert other["client_id"] != t["client_id"] and other["kyc"]["status"] == "missing"
 

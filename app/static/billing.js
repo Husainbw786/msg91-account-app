@@ -7,13 +7,14 @@ const BILL_STATUS = { new: ["amber", "New"], link_sent: ["grey", "Link sent"], i
 const BILL_KINDS = { payment_link: "Payment link", kyc_request: "KYC request", invoice: "Invoice", reminder: "Payment reminder" };
 const BILL_FILTERS = {
   todo: ["Needs action", t => billTodo(t)],
+  old: ["Old emails", t => t.old && t.status !== "closed"],
   waiting: ["Waiting for payment", t => t.status === "link_sent" || t.status === "invoice_sent"],
   done: ["Recorded", t => t.status === "recorded"],
   all: ["All", () => true],
 };
 const billGiddhStuck = t => ["unclear", "wrong", "failed"].includes(t.giddh.state) && t.status !== "recorded" && t.status !== "closed";
 function billTodo(t) {
-  if (t.status === "closed") return false;
+  if (t.status === "closed" || t.old) return false;
   return t.status === "new" || t.status === "paid" || t.reminder_due || t.new_reply || t.unclear || billGiddhStuck(t) || (t.giddh.paid && billOpen(t)) || (t.status === "recorded" && !t.invoice_emailed);
 }
 const billWhen = iso => iso ? new Date(iso + "Z").toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
@@ -22,18 +23,20 @@ const billError = (el, e) => { if (e.message !== "signin") el.innerHTML = `<div 
 
 // What a person has to do next, in one line.
 function billNext(t) {
+  if (t.old && billOpen(t)) return "Already billed?";
   if (t.unclear) return "Check the last email";
   if (t.kyc_docs) return "Check the KYC documents";
   if (t.new_reply) return "Read the new reply";
   if (billGiddhStuck(t)) return "Check Giddh";
   if (t.giddh.paid && billOpen(t)) return "Giddh shows it paid: confirm it";
+  if (t.status === "new" && t.problems.length && ["duplicate", "who_bills"].includes(t.problems[0].code)) return t.problems[0].code === "duplicate" ? "Same request twice?" : "Choose who bills";
   if (t.status === "new") return t.problems.length ? (t.problems[0].code === "kyc" ? (t.kyc_asked ? "Wait for the KYC documents" : "Ask for KYC") : "Complete the details") : "Send the payment link";
   if (t.reminder_due) return "Send a reminder";
   return { link_sent: "Wait for the payment", invoice_sent: "Wait for the payment", paid: "Record it in Giddh", recorded: t.invoice_emailed ? "" : "Send the invoice" }[t.status] || "";
 }
 function billBadges(t) {
   const [c, l] = BILL_STATUS[t.status];
-  return `<span class="badge ${c}">${l}</span>${billOpen(t) && t.problems.some(p => p.code === "kyc") ? (t.kyc_docs ? ' <span class="badge amber">KYC documents received</span>' : t.kyc_asked ? ' <span class="badge grey">KYC asked for</span>' : ' <span class="badge red">KYC needed</span>') : ""}${t.new_reply ? ' <span class="badge amber">New reply</span>' : ""}`;
+  return `<span class="badge ${c}">${l}</span>${billOpen(t) && t.problems.some(p => p.code === "kyc") ? (t.kyc_docs ? ' <span class="badge amber">KYC documents received</span>' : t.kyc_asked ? ' <span class="badge grey">KYC asked for</span>' : ' <span class="badge red">KYC needed</span>') : ""}${t.old && billOpen(t) ? ' <span class="badge grey">Old email</span>' : ""}${t.problems.some(p => p.code === "duplicate") && !t.old ? ' <span class="badge red">Possible duplicate</span>' : ""}${!billOpen(t) && t.status !== "closed" && t.kyc_missing && t.payment && !t.before ? ' <span class="badge red">KYC missing</span>' : ""}${t.new_reply ? ' <span class="badge amber">New reply</span>' : ""}`;
 }
 
 function renderBilling() {
@@ -98,7 +101,10 @@ function billPaste() {
     ev.preventDefault();
     const b = ev.target.querySelector("button"), msg = document.getElementById("bpmsg");
     b.disabled = true; msg.innerHTML = '<span class="spinner"></span>Reading…';
-    try { location.hash = "#/billing/request/" + (await jpost("/api/billing/tickets", { sender: document.getElementById("bps").value, subject: document.getElementById("bpj").value, text: document.getElementById("bpt").value })).id; }
+    try {
+      const r = await jpost("/api/billing/tickets", { sender: document.getElementById("bps").value, subject: document.getElementById("bpj").value, text: document.getElementById("bpt").value });
+      if (r.ids.length > 1) { BILL.filter = "todo"; renderBillHome(); } else location.hash = "#/billing/request/" + r.id;     // several clients in one email: all are in the list
+    }
     catch (e) { billError(msg, e); b.disabled = false; }
   };
 }
@@ -154,8 +160,16 @@ async function renderBillTicket(id, given) {
     <div id="bmsg"></div>
     ${unclear.map(d => `<div class="error"><strong>The ${BILL_KINDS[d.kind].toLowerCase()} email to ${esc(d.to)} may have been sent.</strong> ${esc(d.error || "")} Look in the Sent folder of ${esc(t.send_from || "the mailbox")}, then tell us:
       <div class="row" style="margin-top:8px"><button class="secondary" data-settle="${esc(d.id)}" data-out="1">It was sent</button><button class="secondary" data-settle="${esc(d.id)}" data-out="">It was not sent</button></div></div>`).join("")}
-    ${t.new_reply ? '<div class="info row"><span>A new email arrived in this conversation. Read it below.</span><div class="spacer"></div><button class="secondary" id="bseen">Mark as read</button></div>' : ""}
-    ${open ? `<div class="panel"><h2>Next</h2>
+    ${t.new_reply ? '<div class="info row"><span>A new email arrived in this conversation. Read it below, it may change something.${t.problems.filter(p => p.code === "reply").map(p => p.text.includes("mentions") ? ` <strong>${esc(p.text.slice(p.text.indexOf("It mentions")))}</strong>` : "").join("")}</span><div class="spacer"></div><button class="secondary" id="bseen">Mark as read</button></div>' : ""}
+    ${open && t.old ? `<div class="panel"><h2>Old email: was it already billed?</h2><p style="margin-top:0">${t.billed_hint ? "<strong>Our own reply in this conversation mentions an invoice or a payment, so it probably was.</strong> " : ""}Nothing is created in Giddh and nothing is sent when you save it as already billed.</p>
+      <form id="bbefore"><div class="grid2"><div><label for="bbn">Invoice number in Giddh</label><input type="text" id="bbn" value="${esc(t.invoice.number)}" required></div><div><label for="bbg">Paid through</label><select id="bbg" required>${sel(O.gateways, "", "Choose")}</select></div>
+        <div><label for="bbd">Payment date</label><input type="date" id="bbd" required></div></div><div class="row" style="margin-top:12px"><button type="submit">Already billed</button><button type="button" class="secondary" id="bstill">It still has to be billed</button><span id="bbmsg"></span></div></form></div>` : ""}
+    ${open && !t.old && t.maybe_same ? `<div class="error"><strong>Is this the same request again?</strong> This client already has a request for the same amount. <a href="#/billing/request/${esc(t.maybe_same)}">Open the other one</a> and compare. If it is the same, close this one.
+      <div class="row" style="margin-top:8px"><button class="secondary" id="bsep">It is a separate order</button></div></div>` : ""}
+    ${open && !t.old && t.problems.some(p => p.code === "who_bills") ? `<div class="panel"><h2>Who bills this client?</h2><p style="margin-top:0">${esc(t.own_name)} keeps its books in ${esc(t.books_in)}, but the client pays in ${esc(t.currency)}.</p>
+      <div class="row"><button class="secondary" data-who="own">${esc(t.own_name)}, invoice in ${esc(t.currency)}</button>${t.currency === "USD" ? `<button class="secondary" data-who="INTL">${esc(t.usd_name)}, in USD</button>` : ""}</div></div>` : ""}
+    ${open && t.billed_as ? `<p class="small muted">Billed by ${esc(t.billed_by)}, chosen by a person. <a href="#" id="bwhoagain">${t.billed_as === "own" && t.currency === "USD" ? `Let ${esc(t.usd_name)} bill instead` : t.billed_as === "INTL" ? `Let ${esc(t.own_name)} bill instead` : ""}</a></p>` : ""}
+    ${open && !t.old ? `<div class="panel"><h2>Next</h2>
       ${t.problems.length ? `<p style="margin-top:0">Before a payment link or invoice can go out:</p>${t.problems.map(p => `<div class="check no"><span class="mark">✗</span><div>${esc(p.text)}</div></div>`).join("")}` : '<div class="check ok"><span class="mark">✓</span><div>The details are complete.</div></div>'}
       ${t.kyc_docs ? '<div class="info">An email with attachments came in after you asked for KYC. Open it in Gmail and check the documents. If they are right, click "KYC received".</div>' : ""}
       ${`<div class="row" style="margin-top:12px"><strong>KYC:</strong> ${{ received: `<span class="badge green">Received</span> <span class="small muted">${esc(billWhen(t.kyc.at))}, ${esc(t.kyc.by)}. Counts for every request of this client.</span>`, waived: `<span class="badge amber">Continued without it by ${esc(t.kyc.by)}</span>`, missing: '<span class="badge red">Not received</span>' }[t.kyc.status]}
@@ -177,21 +191,22 @@ async function renderBillTicket(id, given) {
         <div class="grid2">${field("customer", "Customer")}${field("company", "Company")}${field("email", "Customer's email")}
           <div><label for="bf-country">Country${t.unverified.includes("country") ? ' <span class="badge amber">Please check</span>' : ""}</label><select id="bf-country" data-k="country" ${open ? "" : "disabled"}>${sel(O.countries, t.country, "Choose")}</select></div>
           <div><label for="bf-currency">Currency${t.unverified.includes("currency") ? ' <span class="badge amber">Please check</span>' : ""}</label><select id="bf-currency" data-k="currency" ${open ? "" : "disabled"}>${sel(O.currencies, t.currency, "Choose")}</select></div>
-          <div><label for="bf-amount">Amount to be paid</label><input type="text" inputmode="decimal" id="bf-amount" data-k="amount" value="${t.amount ? (t.amount / 100).toFixed(2) : ""}" ${open ? "" : "disabled"}></div>
+          <div><label for="bf-amount">Amount to be paid${t.unverified.includes("amount") ? ' <span class="badge amber">Please check</span>' : ""}</label><input type="text" inputmode="decimal" id="bf-amount" data-k="amount" value="${t.amount ? (t.amount / 100).toFixed(2) : ""}" ${open ? "" : "disabled"}></div>
           ${field("description", "For")}${field("gstin", "GSTIN")}${t.country === "India" ? `<div><label for="bf-state">State</label><select id="bf-state" data-k="state" ${open ? "" : "disabled"}>${sel(O.states, t.state, "Choose")}</select></div>` : ""}</div>
         ${field("address", "Billing address")}${field("link", "Payment link", 'placeholder="https://"')}
         <label style="font-weight:400"><input type="checkbox" id="bf-first" ${t.invoice_first ? "checked" : ""} ${open ? "" : "disabled"}> The customer needs the invoice before paying</label>
         ${open ? `<div class="row" style="margin-top:12px"><button type="submit">${t.unverified.length ? "Confirm and save" : "Save details"}</button><span id="bfmsg"></span></div>` : ""}</form></div>
-      <div><div class="panel"><h2>Invoice in Giddh</h2>${billGiddh(t)}${t.status === "recorded" || G.uid ? `<p style="margin:0">Invoice <strong>${esc(t.invoice.number)}</strong>${t.status === "recorded" ? " and its receipt are recorded." : " is in Giddh."}${t.invoice.url ? ` <a href="${esc(t.invoice.url)}" target="_blank" rel="noopener">Open invoice</a>` : ""}</p>` : t.status === "closed" ? '<p class="muted" style="margin:0">This request is closed.</p>' :
+      <div><div class="panel"><h2>Invoice in Giddh</h2>${t.needs_rate && !G.uid && t.status !== "recorded" && t.status !== "closed" ? `<form id="brate" class="row" style="margin-bottom:12px"><label for="brv" style="margin:0">Exchange rate: 1 ${esc(t.currency)} =</label><input type="text" inputmode="decimal" id="brv" value="${t.rate || ""}" style="width:110px" required><span>${esc(t.books_in)}</span><button type="submit" class="secondary">Save rate</button><span id="brmsg"></span></form>` : ""}${billGiddh(t)}${t.status === "recorded" || G.uid ? `<p style="margin:0">Invoice <strong>${esc(t.invoice.number)}</strong>${t.status === "recorded" ? " and its receipt are recorded." : " is in Giddh."}${t.invoice.url ? ` <a href="${esc(t.invoice.url)}" target="_blank" rel="noopener">Open invoice</a>` : ""}</p>` : t.status === "closed" ? '<p class="muted" style="margin:0">This request is closed.</p>' :
           `${t.giddh_ready ? '<details style="margin-top:12px"><summary>Enter an invoice made by hand</summary>' : ""}<p class="small muted">Create the invoice${t.billed_by ? ` in ${esc(t.billed_by)}` : ""} in Giddh, then enter it here.</p><form id="binv"><label for="bin">Invoice number</label><input type="text" id="bin" value="${esc(t.invoice.number)}" required><label for="biu">Link to the invoice</label><input type="text" id="biu" value="${esc(t.invoice.url)}" placeholder="https://">
           ${t.status === "paid" ? '<label style="font-weight:400"><input type="checkbox" id="bir" required> The invoice and the receipt entry are both in Giddh</label>' : ""}<div class="row" style="margin-top:12px"><button type="submit" class="${t.status === "paid" ? "" : "secondary"}">${t.status === "paid" ? "Mark as recorded" : "Save invoice"}</button><span id="bimsg"></span></div></form>${t.giddh_ready ? "</details>" : ""}`}</div>
         <div class="panel"><h2>Payment</h2>${t.payment ? `<p style="margin:0">${esc((t.payment.amount / 100).toLocaleString("en-IN", { minimumFractionDigits: 2 }))} ${esc(t.currency)} through ${esc(t.payment.gateway)} on ${dmy(t.payment.received_on)}${t.payment.reference ? `, reference ${esc(t.payment.reference)}` : ""}.<br><span class="small muted">Confirmed by ${esc(t.payment.by)}</span></p>` : open ? `<form id="bpay"><div class="grid2">
             <div><label for="bpa">Amount received</label><input type="text" inputmode="decimal" id="bpa" value="${t.amount ? (t.amount / 100).toFixed(2) : ""}" required></div><div><label for="bpg">Received through</label><select id="bpg" required>${sel(O.gateways, "", "Choose")}</select></div>
             <div><label for="bpd">Date received</label><input type="date" id="bpd" required></div><div><label for="bpr">Payment reference</label><input type="text" id="bpr"></div></div>
+            ${t.kyc_missing ? '<label style="font-weight:400"><input type="checkbox" id="bpk"> <strong>KYC is still missing.</strong> Record the payment without it</label>' : ""}
             <label style="font-weight:400"><input type="checkbox" id="bpc"> Record it even if the amount is different</label>
             ${t.giddh_ready ? '<label style="font-weight:400"><input type="checkbox" id="bpgi" checked> Also record it in Giddh: the invoice, if there is none yet, and the receipt</label>' : ""}<div class="row" style="margin-top:12px"><button type="submit" class="secondary">Confirm payment received</button><span id="bpmsg2"></span></div></form>` : '<p class="muted" style="margin:0">No payment.</p>'}</div></div></div>
     ${log.length ? `<div class="panel"><h2>Emails sent</h2>${log.map(d => `<details><summary>${BILL_KINDS[d.kind]} to ${esc(d.to)} · ${d.state === "sending" ? "sending now" : esc(billWhen(d.sent_at))} · ${esc(d.sent_by || "")}</summary><pre class="bmail">${esc(d.body)}</pre></details>`).join("")}</div>` : ""}
-    <div class="panel"><h2>Email conversation</h2>${t.messages.map((m, i) => `<details ${i === t.messages.length - 1 ? "open" : ""}><summary>${esc(m.from || "Pasted request")} · ${esc(billWhen(m.date))}</summary>${m.files ? `<p class="small"><span class="badge grey">${m.files} attachment${m.files === 1 ? "" : "s"}</span> Open the email in Gmail to see ${m.files === 1 ? "it" : "them"}.</p>` : ""}${m.url ? `<p class="small"><a href="${esc(m.url)}" target="_blank" rel="noopener">Open in Gmail</a></p>` : ""}<pre class="bmail">${esc(m.text)}</pre></details>`).join("")}
+    <div class="panel"><h2>Email conversation</h2>${t.messages.map((m, i) => `<details ${i === t.messages.length - 1 ? "open" : ""}><summary>${m.own ? "We wrote" : esc(m.from || "Pasted request")} · ${esc(billWhen(m.date))}</summary>${m.files ? `<p class="small"><span class="badge grey">${m.files} attachment${m.files === 1 ? "" : "s"}</span> Open the email in Gmail to see ${m.files === 1 ? "it" : "them"}.</p>` : ""}${m.url ? `<p class="small"><a href="${esc(m.url)}" target="_blank" rel="noopener">Open in Gmail</a></p>` : ""}<pre class="bmail">${esc(m.text)}</pre></details>`).join("")}
       <p class="small muted">Details ${t.read_by === "ai" ? "read by AI and checked against this text" : "read from labelled lines, without AI"}.</p></div>
     <details class="panel"><summary>History (${t.history.length})</summary><ul class="small">${t.history.slice().reverse().map(h => `<li>${esc(billWhen(h.at))} · ${esc(h.by)}: ${esc(h.what)}</li>`).join("")}</ul></details>
     <div class="row">${open ? '<button class="secondary" id="bclose">Close without billing</button>' : `<button class="secondary" id="bundo">${{ recorded: "Undo: not recorded yet", paid: "Undo the payment", closed: "Open again" }[t.status]}</button>`}</div>`;
@@ -221,6 +236,12 @@ function bindBillTicket(t) {
   const on = (sel, fn) => document.querySelectorAll(sel).forEach(b => b.onclick = () => fn(b));
   on("[data-kyc]", b => act("/kyc", { status: b.dataset.kyc }, null, b));
   on("[data-giddh]", b => { b.textContent = "Asking Giddh…"; const was = b.dataset.giddh; act("/giddh/" + was, {}, null, b).then(ok => { if (!ok) renderBillTicketButton(b, was); }); });
+  on("[data-who]", b => act("/who-bills", { who: b.dataset.who }, null, b));
+  if ($("bwhoagain")) $("bwhoagain").onclick = ev => { ev.preventDefault(); act("/who-bills", { who: t.billed_as === "own" ? "INTL" : "own" }); };
+  if ($("bsep")) $("bsep").onclick = () => act("/separate");
+  if ($("bstill")) $("bstill").onclick = () => act("/still-to-bill");
+  if ($("bbefore")) { $("bbd").value = (t.received_at || "").slice(0, 10); $("bbefore").onsubmit = ev => { ev.preventDefault(); act("/already-billed", { number: $("bbn").value, gateway: $("bbg").value, received_on: $("bbd").value }, $("bbmsg"), ev.submitter); }; }
+  if ($("brate")) $("brate").onsubmit = ev => { ev.preventDefault(); act("/rate", { rate: +$("brv").value.replace(",", ".") || 0 }, $("brmsg"), ev.submitter); };
   if ($("brem")) $("brem").onchange = ev => act("/reminders", { on: ev.target.checked });
   on("[data-settle]", b => act(`/settle/${b.dataset.settle}`, { went_out: !!b.dataset.out }, null, b));
   on("[data-draft]", async b => { if (await act("/drafts", { kind: b.dataset.draft, to_customer: !!b.dataset.customer }, null, b)) { const d = $("bdraft"); if (d) { d.scrollIntoView({ block: "start" }); $("bdbody").focus({ preventScroll: true }); } } });
@@ -245,7 +266,7 @@ function bindBillTicket(t) {
   if ($("bpay")) {
     const n = new Date();
     $("bpd").value = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
-    $("bpay").onsubmit = ev => { ev.preventDefault(); act("/payment", { amount: $("bpa").value, gateway: $("bpg").value, reference: $("bpr").value, received_on: $("bpd").value, confirm: $("bpc").checked, giddh: !!$("bpgi") && $("bpgi").checked }, $("bpmsg2"), ev.submitter); };
+    $("bpay").onsubmit = ev => { ev.preventDefault(); act("/payment", { amount: $("bpa").value, gateway: $("bpg").value, reference: $("bpr").value, received_on: $("bpd").value, confirm: $("bpc").checked, no_kyc: !!$("bpk") && $("bpk").checked, giddh: !!$("bpgi") && $("bpgi").checked }, $("bpmsg2"), ev.submitter); };
   }
 }
 

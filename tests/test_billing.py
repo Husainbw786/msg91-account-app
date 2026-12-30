@@ -26,6 +26,15 @@ INDIA = "Please generate the payment link.\nCustomer Name: Asha Rao\nCompany: Te
 LINK = "https://pay.example/150"
 
 
+def D(date):
+    """Dates here are written as if today were 30 December 2026, and move along with the real day."""
+    return (dt.datetime.fromisoformat(date.replace("Z", "+00:00")) + (dt.date.today() - dt.date(2026, 12, 30))).isoformat()
+
+
+def read(subject, text, ai=None):
+    return extract.read(subject, text, ai)[0]
+
+
 # ------------------------------------------------------------------------ rules
 @pytest.mark.parametrize("name,entity", [("India", "IN"), ("in", "IN"), ("UK", "UK"), ("England", "UK"), ("U.K.", "UK"), ("Dubai", "UAE"), ("U.A.E", "UAE"), ("usa", "INTL"),
                                          ("Germany", "INTL"), ("Indonesia", "INTL"), ("Jersey", "INTL"), ("Ukraine", "INTL"), ("Unted Kingdom", None), ("", None), ("Europe", None)])
@@ -50,44 +59,45 @@ def test_amounts_are_shown_with_indian_grouping_for_rupees_only():
 # ------------------------------------------------------------------------ reading an email
 class Ai:
     def __init__(self, **answer):
-        self.answer = {f: "" for f in extract.FIELDS} | {"is_request": True, "invoice_first": False} | answer
+        yes = answer.pop("is_request", True)
+        self.answer = {"is_request": yes, "requests": [{f: "" for f in extract.FIELDS} | {"invoice_first": False} | answer]}
 
     def json(self, *a, **k):
         return self.answer
 
 
 def test_labelled_lines_are_read_without_ai_and_the_total_wins():
-    r = extract.read("Payment link", MAIL)
+    r = read("Payment link", MAIL)
     assert (r["customer"], r["company"], r["email"], r["country"], r["currency"], r["amount"], r["description"]) == (
         "Maya Fischer", "Nordlicht Test GmbH", "maya@nordlicht.example", "Germany", "USD", 15000, "Blog inclusion")
     assert r["unverified"] == [] and r["read_by"] == "rules"
-    r = extract.read("", INDIA)
+    r = read("", INDIA)
     assert (r["amount"], r["currency"], r["gstin"], r["country"]) == (11800050, "INR", "29ABCDE1234F1Z5", "India")
 
 
 def test_what_ai_makes_up_is_dropped():
-    r = extract.read("", MAIL, Ai(customer="John Invented", company="Nordlicht Test GmbH", email="x@evil.example", amount="999", currency="USD", country="Germany", gstin="27AAAAA0000A1Z5"))
+    r = read("", MAIL, Ai(customer="John Invented", company="Nordlicht Test GmbH", email="x@evil.example", amount="999", currency="USD", country="Germany", gstin="27AAAAA0000A1Z5"))
     assert (r["customer"], r["email"], r["amount"], r["gstin"]) == ("", "", None, "") and r["company"] == "Nordlicht Test GmbH" and r["read_by"] == "ai"
 
 
 def test_a_country_worked_out_from_an_address_has_to_be_confirmed():
     text = "Send the payment link for 150 to Acme, 12 Main Road, Bengaluru. Contact us in case of doubt."
-    r = extract.read("", text, Ai(company="Acme", country="India", amount="150", currency="INR"))
+    r = read("", text, Ai(company="Acme", country="India", amount="150", currency="INR"))
     assert r["country"] == "India" and r["unverified"] == ["currency", "country"]
-    assert extract.read("", text, Ai(company="Acme", country="United States", amount="150"))["unverified"] == ["country"]           # "us" is a word here
+    assert read("", text, Ai(company="Acme", country="United States", amount="150"))["unverified"] == ["country"]           # "us" is a word here
 
 
 def test_ai_failing_falls_back_to_the_rules():
     class Broken:
         def json(self, *a, **k):
             raise RuntimeError
-    assert extract.read("", MAIL, Broken())["amount"] == 15000
+    assert read("", MAIL, Broken())["amount"] == 15000
 
 
 def test_html_only_emails():
     t = extract.plain("", "<style>p{}</style><table><tr><td>Country:</td><td>Germany</td></tr><tr><td>Total:</td><td>&euro;90</td></tr></table>")
-    r = extract.by_rules(t)
-    assert "p{}" not in t and (r["country"], r["amount"], r["currency"]) == ("Germany", "90", "EUR")
+    r = read("", t)
+    assert "p{}" not in t and (r["country"], r["amount"], r["currency"]) == ("Germany", 9000, "EUR")
 
 
 # ------------------------------------------------------------------------ the app, with a pretend Gmail
@@ -96,7 +106,7 @@ class Gmail:
         self.boxes, self.sent, self.fail = {}, [], None
 
     def add(self, box, id, text=MAIL, sender="Sam Seller <sam@sales.example>", subject="Payment link", date="2026-12-20T10:00:00.000Z", thread=None, labels=("INBOX",), **k):
-        self.boxes.setdefault(box, []).insert(0, {"id": id, "threadId": thread or "t-" + id, "from": sender, "to": "accounts@co.example", "cc": "", "subject": subject, "date": date,
+        self.boxes.setdefault(box, []).insert(0, {"id": id, "threadId": thread or "t-" + id, "from": sender, "to": "accounts@co.example", "cc": "", "subject": subject, "date": D(date) if date[:2] == "20" else date,
                                                   "body": {"plain": text, "html": ""}, "labelIds": list(labels), "emailUrl": "https://mail.google.com/" + id} | k)
 
     def run(self, script, action, data, version=None, timeout=0):
@@ -141,7 +151,7 @@ def gmail(monkeypatch):
 @pytest.fixture()
 def client(tmp_path, monkeypatch, gmail):
     c = fresh(tmp_path, monkeypatch)
-    c.tickets.save_settings({"links": [{"entity": "INTL", "currency": "USD", "amount": 15000, "url": LINK}], "start_from": "2026-12-01"})
+    c.tickets.save_settings({"links": [{"entity": "INTL", "currency": "USD", "amount": 15000, "url": LINK}], "start_from": D("2026-12-01")[:10]})
     c.tickets.change_state(lambda s: s["mailboxes"].extend({"email": f"{n}@co.example", "script_id": n, "auth_id": "secret-" + n} for n in ("accounts", "jay")))
     return c
 
@@ -454,9 +464,12 @@ def test_who_may_use_billing(tmp_path, monkeypatch, gmail):
     admin = fresh(tmp_path, monkeypatch, signed_in=False)
     assert admin.get("/api/billing").status_code == 401 and admin.post("/api/billing/tickets", json={"text": "x"}).status_code == 401
     admin.post("/auth/login", json={"username": "admin", "password": "Bootstrap-Pass1"})
+    admin.post("/api/me/password", json={"old_password": "Bootstrap-Pass1", "new_password": "Admin-Pass-22"})
     temp = admin.post("/api/users", json={"username": "priya"}).json()["temporary_password"]
     priya = type(admin)(admin.app)
     priya.post("/auth/login", json={"username": "priya", "password": temp})
+    assert priya.get("/api/runs").status_code == 403 and priya.get("/api/me").status_code == 200                     # a temporary password opens nothing
+    assert priya.post("/api/me/password", json={"old_password": temp, "new_password": "Priya-Pass-22"}).status_code == 200
     assert priya.get("/api/billing").status_code == 403 and priya.get("/api/runs").status_code == 200
     assert admin.patch("/api/users/priya", json={"billing": True}).json()["billing"] is True
     assert priya.get("/api/billing").status_code == 200 and priya.get("/api/me").json()["user"]["billing"] is True
