@@ -81,7 +81,7 @@ def test_documents_arriving_are_pointed_out_but_not_accepted(client, gmail, thre
         gmail.add("accounts", "early", "logo", date="2026-12-20T11:00:00.000Z", attachmentCount=1, **mail)
         again(client)
         assert not tickets(client)[0]["kyc_docs"]                                       # nobody had asked yet
-    send(client, t, "kyc_request")
+    assert not t["kyc_asked"] and send(client, t, "kyc_request")["kyc_asked"]
     gmail.add("accounts", "plain", "Will do", date="2026-12-21T10:00:00.000Z", **(mail | {"thread": "t-m1"}))
     again(client)
     assert not tickets(client)[0]["kyc_docs"]

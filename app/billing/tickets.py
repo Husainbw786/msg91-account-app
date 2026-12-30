@@ -423,6 +423,7 @@ def public(t: dict, conf: dict, full: bool = False) -> dict:
     ent = rules.entity_for(t.get("country"))
     open_ = t["status"] in rules.OPEN
     out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "kyc_docs", "client_id", "new_reply", "payment", "invoice", "no_reminders")}
+    out["kyc_asked"] = not rules.kyc_ok(t) and any(d["kind"] == "kyc_request" and d["state"] == "sent" for d in t["drafts"])
     out.update(entity=ent, billed_by=conf["entities"][ent]["name"] if ent else "", problems=rules.problems(t, conf["entities"]) if open_ else [],
                reminder_due=rules.reminder_due(t, now()), subject=t["messages"][0].get("subject"), sender=t["messages"][0].get("from"),
                amount_text=rules.show(t.get("amount"), t.get("currency") or ""), unclear=any(settle(d)["state"] in ("unknown", "failed") for d in t["drafts"]))

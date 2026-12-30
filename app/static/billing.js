@@ -27,13 +27,13 @@ function billNext(t) {
   if (t.new_reply) return "Read the new reply";
   if (billGiddhStuck(t)) return "Check Giddh";
   if (t.giddh.paid && billOpen(t)) return "Giddh shows it paid: confirm it";
-  if (t.status === "new") return t.problems.length ? (t.problems[0].code === "kyc" ? "Ask for KYC" : "Complete the details") : "Send the payment link";
+  if (t.status === "new") return t.problems.length ? (t.problems[0].code === "kyc" ? (t.kyc_asked ? "Wait for the KYC documents" : "Ask for KYC") : "Complete the details") : "Send the payment link";
   if (t.reminder_due) return "Send a reminder";
   return { link_sent: "Wait for the payment", invoice_sent: "Wait for the payment", paid: "Record it in Giddh", recorded: t.invoice_emailed ? "" : "Send the invoice" }[t.status] || "";
 }
 function billBadges(t) {
   const [c, l] = BILL_STATUS[t.status];
-  return `<span class="badge ${c}">${l}</span>${billOpen(t) && t.problems.some(p => p.code === "kyc") ? (t.kyc_docs ? ' <span class="badge amber">KYC documents received</span>' : ' <span class="badge red">KYC needed</span>') : ""}${t.new_reply ? ' <span class="badge amber">New reply</span>' : ""}`;
+  return `<span class="badge ${c}">${l}</span>${billOpen(t) && t.problems.some(p => p.code === "kyc") ? (t.kyc_docs ? ' <span class="badge amber">KYC documents received</span>' : t.kyc_asked ? ' <span class="badge grey">KYC asked for</span>' : ' <span class="badge red">KYC needed</span>') : ""}${t.new_reply ? ' <span class="badge amber">New reply</span>' : ""}`;
 }
 
 function renderBilling() {
