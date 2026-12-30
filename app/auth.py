@@ -70,12 +70,12 @@ def _parse(s):
 
 def new_user(username: str, name: str, password: str, is_admin: bool, must_change: bool = True) -> dict:
     return {"id": username, "username": username, "name": name, "password_hash": hash_password(password),
-            "is_admin": is_admin, "active": True, "must_change": must_change, "failed_attempts": 0,
+            "is_admin": is_admin, "billing": False, "active": True, "must_change": must_change, "failed_attempts": 0,
             "locked_until": None, "session_version": 1, "created_at": _iso(_now()), "last_login": None}
 
 
 def public(u: dict) -> dict:
-    return {k: u.get(k) for k in ("id", "username", "name", "is_admin", "active", "must_change", "last_login")}
+    return {k: u.get(k) for k in ("id", "username", "name", "is_admin", "billing", "active", "must_change", "last_login")}
 
 
 def get_user(username: str):
@@ -105,7 +105,7 @@ def current_user(request: Request) -> dict:
     if not u or not u.get("active") or u.get("session_version") != request.session.get("sv"):
         request.session.clear()
         raise HTTPException(status_code=401, detail="Sign in required")
-    return {"username": u["username"], "name": u.get("name"), "is_admin": u.get("is_admin"), "id": u["username"],
+    return {"username": u["username"], "name": u.get("name"), "is_admin": u.get("is_admin"), "billing": bool(u.get("billing")), "id": u["username"],
             "must_change": u.get("must_change")}
 
 

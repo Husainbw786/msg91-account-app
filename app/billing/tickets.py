@@ -1,0 +1,369 @@
+"""Billing tickets: one document per request in the "billing" collection, and the only code that changes them.
+
+  new -> link_sent (or invoice_sent, when the customer needs the invoice first) -> paid -> recorded.   closed = not billed
+
+Every change goes through change(), one at a time, and is written to the ticket's history with who did it. An email is
+marked "sending" and saved before it goes out, so a double click or a restart can never send it twice."""
+from __future__ import annotations
+
+import datetime as dt
+import threading
+import uuid
+from typing import Callable, Optional
+
+from ..store import get_store
+from . import drafts, mail, rules
+
+COLL = "billing"
+TICKET, SETTINGS, STATE = "billing_ticket", "billing_settings", "billing_state"
+DETAILS = ("customer", "company", "email", "country", "address", "gstin", "currency", "amount", "description", "invoice_first")
+SENDING_LIMIT = 600                                 # seconds after which "sending" means the server stopped midway
+_lock = threading.RLock()
+
+
+class Refused(ValueError):
+    """What was asked cannot be done; the text says why, for the person."""
+
+
+def now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
+
+
+# ------------------------------------------------------------------------ settings and mailbox state
+def settings() -> dict:
+    s = get_store().get(COLL, "billing-settings") or {}
+    ents = {k: {**v, **((s.get("entities") or {}).get(k) or {})} for k, v in rules.DEFAULT_ENTITIES.items()}
+    return {"kind": SETTINGS, "entities": ents, "senders": s.get("senders") or [], "links": s.get("links") or [], "start_from": s.get("start_from") or ""}
+
+
+def save_settings(s: dict) -> None:
+    with _lock:
+        get_store().put(COLL, "billing-settings", {**settings(), **s, "kind": SETTINGS})
+
+
+def state() -> dict:
+    s = get_store().get(COLL, "billing-state") or {}
+    return {"kind": STATE, "mailboxes": s.get("mailboxes") or [], "skipped": s.get("skipped") or []}
+
+
+def change_state(fn: Callable[[dict], None]) -> None:
+    with _lock:
+        s = state()
+        fn(s)
+        get_store().put(COLL, "billing-state", s)
+
+
+# ------------------------------------------------------------------------ tickets
+def get(tid: str) -> Optional[dict]:
+    t = get_store().get(COLL, tid)
+    return t if t and t.get("kind") == TICKET else None
+
+
+def all_tickets() -> list[dict]:
+    out = [t for t in get_store().list(COLL) if t.get("kind") == TICKET]
+    out.sort(key=lambda t: t.get("received_at") or t["created_at"], reverse=True)
+    return out
+
+
+def _save(t: dict) -> None:
+    t["updated_at"] = now().isoformat()
+    get_store().put(COLL, t["id"], t)
+
+
+def _note(t: dict, by: str, what: str) -> None:
+    t["history"].append({"at": now().isoformat(), "by": by, "what": what})
+
+
+def create(tid: str, message: dict, source: Optional[dict], fields: dict, by: str) -> dict:
+    """message: {from, to, cc, subject, date, text, url, fp}; source: {mailbox, thread_id} or None when it was pasted."""
+    with _lock:
+        have = get(tid)
+        if have:
+            return have
+        t = {"id": tid, "kind": TICKET, "created_at": now().isoformat(), "received_at": message.get("date"), "status": "new",
+             **{k: fields.get(k) for k in DETAILS}, "unverified": fields.get("unverified") or [], "read_by": fields.get("read_by"),
+             "kyc": {"status": "missing"}, "link": "", "messages": [message], "sources": [source] if source else [], "new_reply": False,
+             "drafts": [], "payment": None, "invoice": {"number": "", "url": ""}, "history": []}
+        t["link"] = suggest_link(t)
+        _note(t, by, "Ticket created from an email" if source else "Ticket created from pasted text")
+        _save(t)
+        return t
+
+
+def change(tid: str, fn: Callable[[dict], Optional[str]], by: str) -> dict:
+    """fn changes the ticket and returns the line for its history (None: nothing worth noting)."""
+    with _lock:
+        t = get(tid)
+        if t is None:
+            raise KeyError(tid)
+        what = fn(t)
+        if what:
+            _note(t, by, what)
+        _save(t)
+        return t
+
+
+def _open(t: dict) -> None:
+    if t["status"] not in rules.OPEN:
+        raise Refused("This request is already paid or closed.")
+
+
+def suggest_link(t: dict) -> str:
+    """A saved link for exactly this company, currency and amount."""
+    ent = rules.entity_for(t.get("country"))
+    return next((x["url"] for x in settings()["links"] if (x["entity"], x["currency"], x["amount"]) == (ent, t.get("currency"), t.get("amount"))), "")
+
+
+def set_details(tid: str, fields: dict, by: str) -> dict:
+    """Saving also confirms what could not be checked against the email. A link belongs to one amount and company: when
+    those change, the old link goes, a saved one for the new amount is put in, and a link already sent no longer counts."""
+    def fn(t):
+        _open(t)
+        old_link = t["link"]
+        changed = [k for k in DETAILS if k in fields and fields[k] != t.get(k)]
+        money = bool(set(changed) & {"country", "currency", "amount"})
+        sent = {d["kind"] for d in t["drafts"] if d["state"] == "sent"}
+        if money and "invoice" in sent:
+            raise Refused("The invoice has already gone out, so its country, currency and amount cannot change. Close this request and start a new one.")
+        t.update({k: fields[k] for k in changed})
+        link = fields.get("link", old_link)
+        t["link"] = ("" if money and link == old_link else link) or suggest_link(t)
+        if changed or t["link"] != old_link:        # unsent emails quote the old details
+            t["drafts"] = [d for d in t["drafts"] if d["state"] not in ("draft", "failed")]
+        confirmed, t["unverified"] = t["unverified"], []
+        what = [*changed, *(["payment link"] if t["link"] != old_link else [])]
+        if money and t["status"] == "link_sent":
+            t["status"] = "new"
+            return "Changed " + ", ".join(what) + ". The payment link sent earlier was for the old details, so a new one has to go out"
+        return "Changed " + ", ".join(what) if what else "Confirmed the details" if confirmed else None
+    return change(tid, fn, by)
+
+
+def set_kyc(tid: str, status: str, by: str) -> dict:
+    said = {"received": "KYC received", "waived": "Continued without KYC", "missing": "KYC marked as missing"}
+
+    def fn(t):
+        t["kyc"] = {"status": status, "by": by, "at": now().isoformat()}
+        return said[status]
+    return change(tid, fn, by)
+
+
+# ------------------------------------------------------------------------ emails
+def _check_can_send(t: dict, kind: str) -> None:
+    _open(t)
+    if kind in ("payment_link", "invoice"):
+        found = rules.problems(t, settings()["entities"])
+        if found:
+            raise Refused(found[0]["text"])
+    if kind == "payment_link" and not rules.is_link(t.get("link") or ""):
+        raise Refused("Add the payment link first. It must start with https://")
+    if kind == "invoice" and not (t["invoice"].get("number") and rules.is_link(t["invoice"].get("url") or "")):
+        raise Refused("Add the invoice number and the link to the invoice first.")
+    if kind == "kyc_request" and rules.kyc_ok(t):
+        raise Refused("KYC is not needed for this request, or is already settled.")
+    if kind == "reminder" and t["status"] == "new":
+        raise Refused("Nothing has been sent to this customer yet, so there is nothing to remind them of.")
+    if any(d["kind"] == kind and settle(d)["state"] in ("sending", "unknown") for d in t["drafts"]):
+        raise Refused("An earlier email of this kind may already have gone out. Settle that one first.")
+
+
+def recipients(t: dict) -> tuple[str, str]:
+    """Reply to whoever wrote, keeping the others on the email in copy (our own mailboxes left out)."""
+    from email.utils import getaddresses
+    ours = {m["email"] for m in state()["mailboxes"]}
+    first = t["messages"][0]
+    to = [a.lower() for _, a in getaddresses([first.get("from") or ""]) if "@" in a]
+    rest = [a.lower() for _, a in getaddresses([first.get("to") or "", first.get("cc") or ""]) if "@" in a]
+    return ", ".join(to), ", ".join(dict.fromkeys(a for a in rest if a not in ours and a not in to))
+
+
+def new_draft(tid: str, kind: str, to_customer: bool, by: str) -> dict:
+    def fn(t):
+        _check_can_send(t, kind)
+        ent = rules.entity_for(t.get("country"))
+        company = settings()["entities"][ent]["name"] if ent else ""
+        to, cc = recipients(t)
+        customer = (t.get("email") or "").lower()
+        if to_customer and customer not in to.split(", "):
+            if not customer:
+                raise Refused("Add the customer's email address first.")
+            to, cc = customer, ", ".join(a for a in dict.fromkeys((to + ", " + cc).split(", ")) if a and a != customer)
+        t["drafts"] = [d for d in t["drafts"] if d["state"] != "draft"]      # one open draft at a time
+        t["drafts"].append({"id": str(uuid.uuid4()), "kind": kind, "state": "draft", "to": to, "cc": cc, "created_by": by,
+                            "body": drafts.body(kind, t, company, bool(customer) and customer in to.split(", "))})
+        return None
+    return change(tid, fn, by)
+
+
+def _draft(t: dict, did: str) -> dict:
+    d = next((d for d in t["drafts"] if d["id"] == did), None)
+    if d is None:
+        raise Refused("This draft was replaced. Reload the page.")
+    return d
+
+
+def settle(d: dict) -> dict:
+    """An email left "sending" by a server that stopped: nobody knows whether it went out."""
+    if d["state"] == "sending" and (now() - dt.datetime.fromisoformat(d["sent_at"])).total_seconds() > SENDING_LIMIT:
+        return {**d, "state": "unknown", "error": "The server stopped while sending."}
+    return d
+
+
+def _sent(t: dict, d: dict, how: str) -> str:
+    d.update(state="sent", error=None, sent_at=now().isoformat())
+    if d["kind"] == "invoice":
+        t["status"] = "invoice_sent" if t["status"] in rules.OPEN else t["status"]
+    elif d["kind"] == "payment_link" and t["status"] == "new":
+        t["status"] = "link_sent"
+    return f"{drafts.KINDS[d['kind']]} email {how} to {d['to']}"
+
+
+def _fill(t: dict, did: str, to: str, cc: str, body: str) -> dict:
+    d = _draft(t, did)
+    if d["state"] != "draft" and d["state"] != "failed":
+        raise Refused("This email was already sent, or is being sent now.")
+    _check_can_send(t, d["kind"])
+    if d["kind"] == "payment_link" and t["link"] not in body:
+        raise Refused("The email no longer contains the payment link.")
+    if d["kind"] == "invoice" and (t["invoice"]["number"] not in body or t["invoice"]["url"] not in body):
+        raise Refused("The email no longer contains the invoice number and link.")
+    d.update(to=to, cc=cc, body=body)
+    return d
+
+
+def mailbox_for(t: dict) -> Optional[tuple[dict, str]]:
+    """The connected mailbox that received this request, and the conversation to answer in."""
+    boxes = {m["email"]: m for m in state()["mailboxes"]}
+    return next(((boxes[s["mailbox"]], s["thread_id"]) for s in t["sources"] if s["mailbox"] in boxes), None)
+
+
+def send(tid: str, did: str, to: str, cc: str, body: str, by: str) -> dict:
+    where = {}
+
+    def start(t):
+        d = _fill(t, did, to, cc, body)
+        found = mailbox_for(t)
+        if not found:
+            raise Refused("No connected mailbox received this request. Send the email yourself, then click 'I sent it myself'.")
+        where["box"], where["thread"] = found
+        d.update(state="sending", sent_at=now().isoformat(), sent_by=by, error=None)
+
+    change(tid, start, by)
+    state_, error = "sent", None
+    try:
+        mail.reply(where["box"]["script_id"], where["thread"], to, cc, body)
+    except mail.NotSent as exc:
+        state_, error = "failed", str(exc)
+    except Exception as exc:                        # anything unclear counts as "may have been sent"
+        state_, error = "unknown", str(exc)
+
+    def finish(t):
+        d = _draft(t, did)
+        if state_ == "sent":
+            return _sent(t, d, f"sent from {where['box']['email']}")
+        d.update(state=state_, error=error[:300])
+        return f"{drafts.KINDS[d['kind']]} email " + ("was not sent" if state_ == "failed" else "may not have been sent")
+    return change(tid, finish, by)
+
+
+def mark_sent(tid: str, did: str, to: str, cc: str, body: str, by: str) -> dict:
+    """The person sent it from their own mail."""
+    def fn(t):
+        _fill(t, did, to, cc, body)
+        d = _draft(t, did)
+        d["sent_by"] = by
+        return _sent(t, d, "sent by hand")
+    return change(tid, fn, by)
+
+
+def resolve(tid: str, did: str, went_out: bool, by: str) -> dict:
+    """A person looked in Gmail's Sent folder and says what happened to an unclear email."""
+    def fn(t):
+        d = _draft(t, did)
+        if settle(d)["state"] != "unknown":
+            raise Refused("There is nothing to settle for this email.")
+        if went_out:
+            return _sent(t, d, "found in the Sent folder, sent")
+        d.update(state="failed", error="Not sent, checked by " + by)
+        return f"{drafts.KINDS[d['kind']]} email was not sent"
+    return change(tid, fn, by)
+
+
+# ------------------------------------------------------------------------ money and Giddh
+def set_payment(tid: str, amount: int, gateway: str, reference: str, received_on: str, confirm: bool, by: str) -> dict:
+    def fn(t):
+        _open(t)
+        if not (t.get("amount") and t.get("currency") and rules.entity_for(t.get("country"))):
+            raise Refused("Complete the country, currency and amount first.")
+        if amount != t["amount"] and not confirm:
+            raise Refused(f"The request is for {rules.show(t['amount'], t['currency'])}, but you entered {rules.show(amount, t['currency'])}. Tick the box to record it anyway.")
+        t["payment"] = {"amount": amount, "gateway": gateway, "reference": reference, "received_on": received_on, "by": by, "at": now().isoformat()}
+        t["status"] = "paid"
+        return f"Payment of {rules.show(amount, t['currency'])} received through {gateway}"
+    return change(tid, fn, by)
+
+
+def set_invoice(tid: str, number: str, url: str, recorded: bool, by: str) -> dict:
+    """The invoice made in Giddh. One number belongs to one ticket of a company; recorded: the receipt is in Giddh too."""
+    with _lock:
+        t0 = get(tid)
+        if t0 is None:
+            raise KeyError(tid)
+        ent = rules.entity_for(t0.get("country"))
+        if not ent:
+            raise Refused("Choose the customer's country first.")
+        if any(o["id"] != tid and rules.entity_for(o.get("country")) == ent and o["invoice"].get("number", "").lower() == number.lower() for o in all_tickets()):
+            raise Refused(f"Invoice {number} is already on another request.")
+
+        def fn(t):
+            if t["status"] in ("recorded", "closed"):
+                raise Refused("This request is already finished.")
+            if recorded and t["status"] != "paid":
+                raise Refused("Confirm the payment first.")
+            old = t["invoice"].get("number")
+            t["invoice"] = {"number": number, "url": url or t["invoice"].get("url") or ""}
+            t["drafts"] = [d for d in t["drafts"] if d["state"] != "draft" or d["kind"] not in ("invoice", "reminder")]
+            if recorded:
+                t["status"] = "recorded"
+                return f"Invoice {number} and its receipt recorded in Giddh"
+            return f"Invoice number changed from {old} to {number}" if old and old != number else f"Invoice {number} added"
+        return change(tid, fn, by)
+
+
+def close(tid: str, reason: str, by: str) -> dict:
+    def fn(t):
+        _open(t)
+        t["status"], t["new_reply"] = "closed", False
+        return "Closed: " + reason
+    return change(tid, fn, by)
+
+
+def undo(tid: str, by: str) -> dict:
+    """One step back: recorded -> paid -> what it was before the payment. closed -> open again."""
+    def fn(t):
+        was = t["status"]
+        if was == "recorded":
+            t["status"] = "paid"
+            return "Taken back: recorded in Giddh"
+        if was not in ("paid", "closed"):
+            raise Refused("There is nothing to undo.")
+        kinds = {d["kind"] for d in t["drafts"] if d["state"] == "sent"}
+        t["status"] = "invoice_sent" if "invoice" in kinds else "link_sent" if "payment_link" in kinds else "new"
+        t["payment"] = None
+        return "Taken back: payment" if was == "paid" else "Opened again"
+    return change(tid, fn, by)
+
+
+# ------------------------------------------------------------------------ what the page shows
+def public(t: dict, conf: dict, full: bool = False) -> dict:
+    ent = rules.entity_for(t.get("country"))
+    open_ = t["status"] in rules.OPEN
+    out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "new_reply", "payment", "invoice")}
+    out.update(entity=ent, billed_by=conf["entities"][ent]["name"] if ent else "", problems=rules.problems(t, conf["entities"]) if open_ else [],
+               kyc_needed=ent == "IN", reminder_due=rules.reminder_due(t, now()), subject=t["messages"][0].get("subject"), sender=t["messages"][0].get("from"),
+               amount_text=rules.show(t.get("amount"), t.get("currency") or ""), unclear=any(settle(d)["state"] in ("unknown", "failed") for d in t["drafts"]))
+    if full:
+        box = mailbox_for(t)
+        out.update(link=t["link"], messages=[{k: m.get(k) for k in ("from", "to", "cc", "subject", "date", "text", "url")} for m in t["messages"]],
+                   drafts=[settle(d) for d in t["drafts"]], history=t["history"], send_from=box[0]["email"] if box else "")
+    return out

@@ -1,0 +1,219 @@
+/* Billing dashboard: requests from the sales team's emails, up to the recorded payment. Loaded before app.js and uses its helpers. */
+"use strict";
+
+const BILL = { filter: "todo", q: "", options: null };
+const BILL_STATUS = { new: ["amber", "New"], link_sent: ["grey", "Link sent"], invoice_sent: ["amber", "Invoice sent, unpaid"], paid: ["green", "Paid"],
+                      recorded: ["green", "Recorded"], closed: ["grey", "Closed"] };
+const BILL_KINDS = { payment_link: "Payment link", kyc_request: "KYC request", invoice: "Invoice", reminder: "Payment reminder" };
+const BILL_FILTERS = {
+  todo: ["Needs action", t => t.status === "new" || t.status === "paid" || t.reminder_due || t.new_reply || t.unclear],
+  waiting: ["Waiting for payment", t => t.status === "link_sent" || t.status === "invoice_sent"],
+  done: ["Recorded", t => t.status === "recorded"],
+  all: ["All", () => true],
+};
+const billWhen = iso => iso ? new Date(iso + "Z").toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+const billOpen = t => ["new", "link_sent", "invoice_sent"].includes(t.status);
+const billError = (el, e) => { if (e.message !== "signin") el.innerHTML = `<div class="error" role="alert">${esc(e.message)}</div>`; };
+
+// What a person has to do next, in one line.
+function billNext(t) {
+  if (t.unclear) return "Check the last email";
+  if (t.new_reply) return "Read the new reply";
+  if (t.status === "new") return t.problems.length ? (t.problems[0].code === "kyc" ? "Ask for KYC" : "Complete the details") : "Send the payment link";
+  if (t.reminder_due) return "Send a reminder";
+  return { link_sent: "Wait for the payment", invoice_sent: "Wait for the payment", paid: "Record it in Giddh" }[t.status] || "";
+}
+function billBadges(t) {
+  const [c, l] = BILL_STATUS[t.status];
+  return `<span class="badge ${c}">${l}</span>${billOpen(t) && t.problems.some(p => p.code === "kyc") ? ' <span class="badge red">KYC needed</span>' : ""}${t.new_reply ? ' <span class="badge amber">New reply</span>' : ""}`;
+}
+
+function renderBilling() {
+  const h = location.hash;
+  if (!(ME.user.is_admin || ME.user.billing)) { $app.innerHTML = '<div class="error">You do not have access to billing. Ask an administrator to turn it on.</div>'; return; }
+  const m = h.match(/^#\/billing\/request\/([\w-]+)/);
+  return m ? renderBillTicket(m[1]) : h.startsWith("#/billing/settings") ? renderBillSettings() : renderBillHome();
+}
+
+// ------------------------------------------------------------------ list
+async function renderBillHome() {
+  if (!document.getElementById("blist")) $app.innerHTML = '<p class="muted">Loading…</p>';
+  let d;
+  try { d = await api("/api/billing"); } catch (e) { billError($app, e); return; }
+  if (!/^#\/billing\/?$/.test(location.hash)) return;
+  const boxes = d.mailboxes, bad = boxes.filter(b => b.error);
+  $app.innerHTML = `<div class="row"><div><h1>Billing</h1><p class="muted" style="margin:0">Payment link and invoice requests from the sales team.</p></div><div class="spacer"></div>
+      ${ME.user.is_admin ? '<a class="btn secondary" href="#/billing/settings">Settings</a>' : ""}
+      <button class="secondary" id="bpaste">Add a request</button>${boxes.length ? `<button id="bsync" ${d.checking ? "disabled" : ""}>${d.checking ? "Checking email…" : "Check email now"}</button>` : ""}</div>
+    <div id="bmsg" style="margin-top:12px"></div>
+    ${!boxes.length ? `<div class="info">No mailbox is connected yet, so requests are not picked up by themselves. ${ME.user.is_admin ? '<a href="#/billing/settings">Connect a mailbox</a>, or click' : "Click"} "Add a request" and paste an email.</div>` : ""}
+    ${bad.map(b => `<div class="error">${esc(b.email)} could not be read: ${esc(b.error)}</div>`).join("")}
+    <div id="bform"></div>
+    <div class="panel"><div class="tabs" role="tablist">${Object.entries(BILL_FILTERS).map(([k, [l, f]]) => `<button type="button" role="tab" class="tab btab ${BILL.filter === k ? "active" : ""}" aria-selected="${BILL.filter === k}" data-f="${k}">${l} (${d.tickets.filter(f).length})</button>`).join("")}</div>
+      <input type="text" id="bq" placeholder="Search customer, company, email or invoice number" aria-label="Search requests" value="${esc(BILL.q)}" style="margin-bottom:12px"><div id="blist"></div></div>
+    ${boxes.length ? `<p class="small muted">${boxes.map(b => `${esc(b.email)}: ${b.checked_to ? "checked " + esc(billWhen(b.checked_to)) : "not checked yet"}`).join(" · ")}</p>` : ""}
+    ${d.skipped.length ? `<details class="panel"><summary>Emails that did not look like a request (${d.skipped.length})</summary><p class="small muted">If one of these is a request, add it with "Add a request".</p>
+      <ul class="small">${d.skipped.map(s => `<li>${s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.subject || "(no subject)")}</a>` : esc(s.subject)} · ${esc(s.from)} · ${esc(billWhen(s.date))}${s.why ? ` · <span class="neg">${esc(s.why)}</span>` : ""}</li>`).join("")}</ul></details>` : ""}`;
+  const list = () => {
+    const q = BILL.q.trim().toLowerCase();
+    const rows = d.tickets.filter(BILL_FILTERS[BILL.filter][1]).filter(t => !q || [t.customer, t.company, t.email, t.subject, t.invoice.number].some(v => (v || "").toLowerCase().includes(q)));
+    document.getElementById("blist").innerHTML = rows.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Customer</th><th>Received</th><th class="num">Amount</th><th>Billed by</th><th>Status</th><th>Next step</th></tr></thead><tbody>
+      ${rows.map(t => `<tr><td class="wrap"><a href="#/billing/request/${esc(t.id)}">${esc(t.customer || t.company || t.subject || "Unnamed request")}</a><div class="small muted">${esc(t.customer && t.company ? t.company : t.email || "")}</div></td>
+        <td class="small">${esc(billWhen(t.received_at))}</td><td class="num">${esc(t.amount_text) || '<span class="muted">Not found</span>'}</td><td class="wrap">${esc(t.billed_by) || '<span class="muted">Choose country</span>'}</td>
+        <td>${billBadges(t)}</td><td class="wrap">${billNext(t)}</td></tr>`).join("")}</tbody></table></div>`
+      : `<p class="muted">${q ? "No request matches this search." : BILL.filter === "todo" ? "Nothing needs action." : "No requests here yet."}</p>`;
+  };
+  list();
+  document.querySelectorAll(".btab").forEach(b => b.onclick = () => { BILL.filter = b.dataset.f; document.querySelectorAll(".btab").forEach(x => { x.classList.toggle("active", x === b); x.setAttribute("aria-selected", x === b); }); list(); });
+  document.getElementById("bq").oninput = ev => { BILL.q = ev.target.value; list(); };
+  document.getElementById("bpaste").onclick = billPaste;
+  const go = document.getElementById("bsync");
+  if (go) go.onclick = async () => { go.disabled = true; try { await jpost("/api/billing/sync", {}); renderBillHome(); } catch (e) { billError(document.getElementById("bmsg"), e); go.disabled = false; } };
+  if (d.checking) pollTimer = setTimeout(() => { if (!document.getElementById("bpform") && document.activeElement.id !== "bq") renderBillHome(); }, 3000);
+}
+
+function billPaste() {
+  const box = document.getElementById("bform");
+  if (box.innerHTML) { box.innerHTML = ""; return; }
+  box.innerHTML = `<div class="panel"><h2>Add a request</h2><form id="bpform"><div class="grid2"><div><label for="bps">Sender's email address</label><input type="text" id="bps" placeholder="The salesperson who wrote"></div>
+      <div><label for="bpj">Subject</label><input type="text" id="bpj"></div></div>
+    <label for="bpt">Text of the email</label><textarea id="bpt" rows="9" required></textarea>
+    <div class="row" style="margin-top:12px"><button type="submit">Read and add</button><span id="bpmsg"></span></div></form></div>`;
+  document.getElementById("bpt").focus();
+  document.getElementById("bpform").onsubmit = async ev => {
+    ev.preventDefault();
+    const b = ev.target.querySelector("button"), msg = document.getElementById("bpmsg");
+    b.disabled = true; msg.innerHTML = '<span class="spinner"></span>Reading…';
+    try { location.hash = "#/billing/request/" + (await jpost("/api/billing/tickets", { sender: document.getElementById("bps").value, subject: document.getElementById("bpj").value, text: document.getElementById("bpt").value })).id; }
+    catch (e) { billError(msg, e); b.disabled = false; }
+  };
+}
+
+// ------------------------------------------------------------------ one request
+async function renderBillTicket(id, given) {
+  let t = given;
+  try {
+    BILL.options = BILL.options || await api("/api/billing/options");
+    t = t || await api(`/api/billing/tickets/${id}`);
+  } catch (e) { billError($app, e); return; }
+  if (!location.hash.startsWith(`#/billing/request/${id}`)) return;
+  const open = billOpen(t), O = BILL.options, sel = (list, v, none) => `<option value="">${none}</option>` + list.map(x => `<option ${x === v ? "selected" : ""}>${esc(x)}</option>`).join("");
+  const field = (k, l, extra = "") => `<div><label for="bf-${k}">${l}${t.unverified.includes(k) ? ' <span class="badge amber">Please check</span>' : ""}</label><input type="text" id="bf-${k}" data-k="${k}" value="${esc(t[k] || "")}" ${extra} ${open ? "" : "disabled"}></div>`;
+  const draft = t.drafts.find(d => d.state === "draft") || t.drafts.find(d => d.state === "failed"), unclear = t.drafts.filter(d => d.state === "unknown"), log = t.drafts.filter(d => d.state === "sent" || d.state === "sending");
+  $app.innerHTML = `<div class="row"><div><a href="#/billing">← Billing</a><h1>${esc(t.customer || t.company || "Billing request")}</h1><div class="muted small">${esc(t.subject || "")} · from ${esc(t.sender || "unknown sender")} · ${esc(billWhen(t.received_at))}</div></div>
+      <div class="spacer"></div>${billBadges(t)}</div>
+    <div class="tiles" style="margin-top:14px"><div class="tile"><div class="k">Amount</div><div class="v">${esc(t.amount_text) || "Not found"}</div></div>
+      <div class="tile"><div class="k">Billed by</div><div class="v">${esc(t.billed_by) || "Choose the country"}</div></div>
+      <div class="tile ${t.reminder_due || t.status === "new" || t.status === "paid" || t.unclear || t.new_reply ? "warn" : ""}"><div class="k">Next step</div><div class="v">${billNext(t) || "Nothing left to do"}</div></div></div>
+    <div id="bmsg"></div>
+    ${unclear.map(d => `<div class="error"><strong>The ${BILL_KINDS[d.kind].toLowerCase()} email to ${esc(d.to)} may have been sent.</strong> ${esc(d.error || "")} Look in the Sent folder of ${esc(t.send_from || "the mailbox")}, then tell us:
+      <div class="row" style="margin-top:8px"><button class="secondary" data-settle="${esc(d.id)}" data-out="1">It was sent</button><button class="secondary" data-settle="${esc(d.id)}" data-out="">It was not sent</button></div></div>`).join("")}
+    ${t.new_reply ? '<div class="info row"><span>A new email arrived in this conversation. Read it below.</span><div class="spacer"></div><button class="secondary" id="bseen">Mark as read</button></div>' : ""}
+    ${open ? `<div class="panel"><h2>Next</h2>
+      ${t.problems.length ? `<p style="margin-top:0">Before a payment link or invoice can go out:</p>${t.problems.map(p => `<div class="check no"><span class="mark">✗</span><div>${esc(p.text)}</div></div>`).join("")}` : '<div class="check ok"><span class="mark">✓</span><div>The details are complete.</div></div>'}
+      ${t.kyc_needed ? `<div class="row" style="margin-top:12px"><strong>KYC:</strong> ${{ received: '<span class="badge green">Received</span>', waived: `<span class="badge amber">Continued without it by ${esc(t.kyc.by)}</span>`, missing: '<span class="badge red">Not received</span>' }[t.kyc.status]}
+        ${t.kyc.status === "missing" ? '<button class="secondary" data-kyc="received">KYC received</button><button class="secondary" data-kyc="waived">Continue without KYC</button>' : '<button class="secondary" data-kyc="missing">Change</button>'}</div>` : ""}
+      <div class="row" style="margin-top:14px"><button data-draft="payment_link" ${t.problems.length ? "disabled" : ""}>Write payment link email</button>
+        ${t.kyc_needed && t.kyc.status === "missing" ? '<button class="secondary" data-draft="kyc_request">Write KYC email</button>' : ""}
+        <button class="secondary" data-draft="invoice" ${t.problems.length ? "disabled" : ""}>Write invoice email</button>
+        ${t.status !== "new" ? `<button class="${t.reminder_due ? "" : "secondary"}" data-draft="reminder">Write reminder</button>` : ""}</div>
+      ${t.invoice_first ? '<p class="small muted">The customer asked for the invoice before paying.</p>' : ""}</div>` : ""}
+    ${draft && open ? `<div class="panel" id="bdraft"><h2>${BILL_KINDS[draft.kind]} email</h2>${draft.state === "failed" ? `<div class="error">This email was not sent. ${esc(draft.error || "")}</div>` : ""}
+      <div class="grid2"><div><label for="bdto">To</label><input type="text" id="bdto" value="${esc(draft.to)}"></div><div><label for="bdcc">Cc</label><input type="text" id="bdcc" value="${esc(draft.cc)}"></div></div>
+      ${t.email && !draft.to.split(", ").includes(t.email.toLowerCase()) ? `<div class="row small" style="margin-top:8px"><span class="muted">This goes to the person who asked for it.</span><button class="secondary" data-draft="${draft.kind}" data-customer="1">Write to ${esc(t.email)} instead</button></div>` : ""}
+      <label for="bdbody">Message</label><textarea id="bdbody" rows="13">${esc(draft.body)}</textarea>
+      <div class="row" style="margin-top:12px">${t.send_from ? `<button data-send="send">Send from ${esc(t.send_from)}</button>` : ""}<button class="secondary" id="bcopy">Copy message</button><button class="secondary" data-send="sent-by-hand">I sent it myself</button><span id="bdmsg"></span></div>
+      ${t.send_from ? '<p class="small muted">It goes out as a reply in the same email conversation.</p>' : '<p class="small muted">This request did not come from a connected mailbox. Copy the message, send it from your email, then click "I sent it myself".</p>'}</div>` : ""}
+    <div class="grid2"><div class="panel"><h2>Details</h2><form id="bdetails">
+        <div class="grid2">${field("customer", "Customer")}${field("company", "Company")}${field("email", "Customer's email")}
+          <div><label for="bf-country">Country${t.unverified.includes("country") ? ' <span class="badge amber">Please check</span>' : ""}</label><select id="bf-country" data-k="country" ${open ? "" : "disabled"}>${sel(O.countries, t.country, "Choose")}</select></div>
+          <div><label for="bf-currency">Currency${t.unverified.includes("currency") ? ' <span class="badge amber">Please check</span>' : ""}</label><select id="bf-currency" data-k="currency" ${open ? "" : "disabled"}>${sel(O.currencies, t.currency, "Choose")}</select></div>
+          <div><label for="bf-amount">Amount to be paid</label><input type="text" inputmode="decimal" id="bf-amount" data-k="amount" value="${t.amount ? (t.amount / 100).toFixed(2) : ""}" ${open ? "" : "disabled"}></div>
+          ${field("description", "For")}${field("gstin", "GSTIN")}</div>
+        ${field("address", "Billing address")}${field("link", "Payment link", 'placeholder="https://"')}
+        <label style="font-weight:400"><input type="checkbox" id="bf-first" ${t.invoice_first ? "checked" : ""} ${open ? "" : "disabled"}> The customer needs the invoice before paying</label>
+        ${open ? `<div class="row" style="margin-top:12px"><button type="submit">${t.unverified.length ? "Confirm and save" : "Save details"}</button><span id="bfmsg"></span></div>` : ""}</form></div>
+      <div><div class="panel"><h2>Invoice in Giddh</h2>${t.status === "recorded" ? `<p style="margin:0">Invoice <strong>${esc(t.invoice.number)}</strong> and its receipt are recorded.${t.invoice.url ? ` <a href="${esc(t.invoice.url)}" target="_blank" rel="noopener">Open invoice</a>` : ""}</p>` : t.status === "closed" ? '<p class="muted" style="margin:0">This request is closed.</p>' :
+          `<p class="small muted" style="margin-top:0">Create the invoice${t.billed_by ? ` in ${esc(t.billed_by)}` : ""} in Giddh, then enter it here.</p><form id="binv"><label for="bin">Invoice number</label><input type="text" id="bin" value="${esc(t.invoice.number)}" required><label for="biu">Link to the invoice</label><input type="text" id="biu" value="${esc(t.invoice.url)}" placeholder="https://">
+          ${t.status === "paid" ? '<label style="font-weight:400"><input type="checkbox" id="bir" required> The invoice and the receipt entry are both in Giddh</label>' : ""}<div class="row" style="margin-top:12px"><button type="submit" class="${t.status === "paid" ? "" : "secondary"}">${t.status === "paid" ? "Mark as recorded" : "Save invoice"}</button><span id="bimsg"></span></div></form>`}</div>
+        <div class="panel"><h2>Payment</h2>${t.payment ? `<p style="margin:0">${esc((t.payment.amount / 100).toLocaleString("en-IN", { minimumFractionDigits: 2 }))} ${esc(t.currency)} through ${esc(t.payment.gateway)} on ${dmy(t.payment.received_on)}${t.payment.reference ? `, reference ${esc(t.payment.reference)}` : ""}.<br><span class="small muted">Confirmed by ${esc(t.payment.by)}</span></p>` : open ? `<form id="bpay"><div class="grid2">
+            <div><label for="bpa">Amount received</label><input type="text" inputmode="decimal" id="bpa" value="${t.amount ? (t.amount / 100).toFixed(2) : ""}" required></div><div><label for="bpg">Received through</label><select id="bpg" required>${sel(O.gateways, "", "Choose")}</select></div>
+            <div><label for="bpd">Date received</label><input type="date" id="bpd" required></div><div><label for="bpr">Payment reference</label><input type="text" id="bpr"></div></div>
+            <label style="font-weight:400"><input type="checkbox" id="bpc"> Record it even if the amount is different</label><div class="row" style="margin-top:12px"><button type="submit" class="secondary">Confirm payment received</button><span id="bpmsg2"></span></div></form>` : '<p class="muted" style="margin:0">No payment.</p>'}</div></div></div>
+    ${log.length ? `<div class="panel"><h2>Emails sent</h2>${log.map(d => `<details><summary>${BILL_KINDS[d.kind]} to ${esc(d.to)} · ${d.state === "sending" ? "sending now" : esc(billWhen(d.sent_at))} · ${esc(d.sent_by || "")}</summary><pre class="bmail">${esc(d.body)}</pre></details>`).join("")}</div>` : ""}
+    <div class="panel"><h2>Email conversation</h2>${t.messages.map((m, i) => `<details ${i === t.messages.length - 1 ? "open" : ""}><summary>${esc(m.from || "Pasted request")} · ${esc(billWhen(m.date))}</summary>${m.url ? `<p class="small"><a href="${esc(m.url)}" target="_blank" rel="noopener">Open in Gmail</a></p>` : ""}<pre class="bmail">${esc(m.text)}</pre></details>`).join("")}
+      <p class="small muted">Details ${t.read_by === "ai" ? "read by AI and checked against this text" : "read from labelled lines, without AI"}.</p></div>
+    <details class="panel"><summary>History (${t.history.length})</summary><ul class="small">${t.history.slice().reverse().map(h => `<li>${esc(billWhen(h.at))} · ${esc(h.by)}: ${esc(h.what)}</li>`).join("")}</ul></details>
+    <div class="row">${open ? '<button class="secondary" id="bclose">Close without billing</button>' : `<button class="secondary" id="bundo">${{ recorded: "Undo: not recorded yet", paid: "Undo the payment", closed: "Open again" }[t.status]}</button>`}</div>`;
+  bindBillTicket(t);
+}
+
+function bindBillTicket(t) {
+  const $ = id => document.getElementById(id), base = `/api/billing/tickets/${t.id}`;
+  const act = async (path, body, msg, btn, method = "POST") => {       // every answer is the whole request again
+    if (btn) btn.disabled = true;
+    try { await renderBillTicket(t.id, await api(base + path, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) })); return true; }
+    catch (e) { billError(msg || $("bmsg"), e); if (btn) btn.disabled = false; return false; }
+  };
+  const on = (sel, fn) => document.querySelectorAll(sel).forEach(b => b.onclick = () => fn(b));
+  on("[data-kyc]", b => act("/kyc", { status: b.dataset.kyc }, null, b));
+  on("[data-settle]", b => act(`/settle/${b.dataset.settle}`, { went_out: !!b.dataset.out }, null, b));
+  on("[data-draft]", async b => { if (await act("/drafts", { kind: b.dataset.draft, to_customer: !!b.dataset.customer }, null, b)) { const d = $("bdraft"); if (d) { d.scrollIntoView({ block: "start" }); $("bdbody").focus({ preventScroll: true }); } } });
+  const d = t.drafts.find(x => x.state === "draft") || t.drafts.find(x => x.state === "failed");
+  on("[data-send]", async b => {
+    const all = document.querySelectorAll("[data-send]");
+    all.forEach(x => x.disabled = true);
+    if (b.dataset.send === "send") $("bdmsg").innerHTML = '<span class="spinner"></span>Sending…';
+    if (!await act(`/drafts/${d.id}/${b.dataset.send}`, { to: $("bdto").value, cc: $("bdcc").value, body: $("bdbody").value }, $("bdmsg"))) all.forEach(x => x.disabled = false);
+  });
+  if ($("bcopy")) $("bcopy").onclick = async () => { try { await navigator.clipboard.writeText($("bdbody").value); $("bdmsg").textContent = "Copied"; } catch (e) { $("bdbody").select(); $("bdmsg").textContent = "Press Ctrl+C to copy"; } };
+  if ($("bseen")) $("bseen").onclick = () => act("/seen");
+  if ($("bundo")) $("bundo").onclick = () => { if (confirm("Take the last step back?")) act("/undo"); };
+  if ($("bclose")) $("bclose").onclick = () => { const reason = prompt("Why is this request not billed?"); if (reason && reason.trim()) act("/close", { reason }); };
+  $("bdetails").onsubmit = ev => {
+    ev.preventDefault();
+    const f = { invoice_first: $("bf-first").checked };
+    document.querySelectorAll("#bdetails [data-k]").forEach(x => f[x.dataset.k] = x.value);
+    act("", f, $("bfmsg"), ev.submitter, "PUT");
+  };
+  if ($("binv")) $("binv").onsubmit = ev => { ev.preventDefault(); act("/invoice", { number: $("bin").value, url: $("biu").value, recorded: !!$("bir") && $("bir").checked }, $("bimsg"), ev.submitter); };
+  if ($("bpay")) {
+    const n = new Date();
+    $("bpd").value = `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, "0")}-${String(n.getDate()).padStart(2, "0")}`;
+    $("bpay").onsubmit = ev => { ev.preventDefault(); act("/payment", { amount: $("bpa").value, gateway: $("bpg").value, reference: $("bpr").value, received_on: $("bpd").value, confirm: $("bpc").checked }, $("bpmsg2"), ev.submitter); };
+  }
+}
+
+// ------------------------------------------------------------------ settings (administrators)
+async function renderBillSettings() {
+  let s, d, O;
+  try { [s, d, O] = await Promise.all([api("/api/billing/settings"), api("/api/billing"), api("/api/billing/options")]); BILL.options = O; } catch (e) { billError($app, e); return; }
+  const said = { connected: '<div class="info">The mailbox is connected.</div>', failed: '<div class="error">The mailbox was not connected. Try again.</div>', cancelled: '<div class="info">Connecting was cancelled.</div>' }[location.hash.split("/")[3]] || "";
+  const where = { IN: "India", UK: "United Kingdom", UAE: "United Arab Emirates", INTL: "All other countries" }, cur = (v, none) => (none ? `<option value="">${none}</option>` : "") + O.currencies.map(c => `<option ${c === v ? "selected" : ""}>${c}</option>`).join("");
+  const linkRow = x => `<tr class="blink"><td><select data-l="entity" aria-label="Company">${Object.keys(where).map(k => `<option value="${k}" ${x.entity === k ? "selected" : ""}>${esc(s.entities[k].name)}</option>`).join("")}</select></td><td><select data-l="currency" aria-label="Currency">${cur(x.currency)}</select></td>
+    <td><input type="text" inputmode="decimal" data-l="amount" aria-label="Amount" value="${esc(x.amount)}"></td><td style="width:50%"><input type="text" data-l="url" aria-label="Payment link" placeholder="https://" value="${esc(x.url)}"></td><td><button type="button" class="secondary" data-dropl>Remove</button></td></tr>`;
+  $app.innerHTML = `<a href="#/billing">← Billing</a><h1>Billing settings</h1>${said}<div id="bsmsg"></div>
+    <div class="panel"><h2>Mailboxes</h2>${d.mailboxes.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Address</th><th>Last checked</th><th></th></tr></thead><tbody>${d.mailboxes.map(b => `<tr><td>${esc(b.email)}</td><td class="wrap">${b.error ? `<span class="neg">${esc(b.error)}</span>` : esc(billWhen(b.checked_to)) || "Not yet"}</td><td><button class="secondary" data-drop="${esc(b.email)}">Stop reading</button></td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">None connected.</p>'}
+      ${d.can_connect ? '<div class="row" style="margin-top:12px"><button id="bconn">Connect a mailbox</button><span class="small muted">You sign in on Google\'s page. This app can then read the mail and reply, nothing else.</span></div>' : '<p class="small muted">To connect a mailbox, set the VIASOCKET_* values on the server.</p>'}
+      ${d.mailboxes.length ? '<div class="row" style="margin-top:14px"><label for="bold" style="margin:0">Also read older mail, from</label><input type="date" id="bold" style="width:auto"><button class="secondary" id="boldgo">Read older mail</button></div>' : ""}</div>
+    <form id="bset"><div class="panel"><h2>Companies</h2><div style="overflow-x:auto"><table><thead><tr><th>Customer's country</th><th>Billed by</th><th>Currency</th></tr></thead><tbody>${Object.keys(where).map(k => `<tr data-ent="${k}"><td>${where[k]}</td><td><input type="text" data-e="name" aria-label="Company for ${where[k]}" value="${esc(s.entities[k].name)}" required></td><td><select data-e="currency" aria-label="Currency for ${where[k]}">${cur(s.entities[k].currency, "Any")}</select></td></tr>`).join("")}</tbody></table></div></div>
+      <div class="panel"><h2>Sales team</h2><label for="bsend">Email addresses, one per line</label><textarea id="bsend" rows="5" placeholder="name@company.com, or @company.com for everyone">${esc(s.senders.join("\n"))}</textarea><p class="small muted">Only emails from these addresses become requests. When this is empty, any email that asks for a payment link or an invoice does.</p>
+        <label for="bstart">Read a new mailbox from</label><input type="date" id="bstart" value="${esc(s.start_from)}" style="width:auto"><p class="small muted">Without a date, a new mailbox is read from two days back.</p></div>
+      <div class="panel"><h2>Saved payment links</h2><p class="small muted" style="margin-top:0">A link is filled in when the company, currency and amount all match.</p><div style="overflow-x:auto"><table class="blinks"><thead><tr><th>Company</th><th>Currency</th><th>Amount</th><th>Link</th><th></th></tr></thead><tbody id="blinks">${s.links.map(linkRow).join("")}</tbody></table></div><div style="margin-top:10px"><button type="button" class="secondary" id="baddl">Add a link</button></div></div>
+      <div class="row"><button type="submit">Save settings</button><span id="bssaved"></span></div></form>`;
+  const $ = id => document.getElementById(id), msg = $("bsmsg");
+  const drops = () => document.querySelectorAll("[data-dropl]").forEach(b => b.onclick = () => b.closest("tr").remove());
+  drops();
+  $("baddl").onclick = () => { $("blinks").insertAdjacentHTML("beforeend", linkRow({ entity: "INTL", currency: "USD", amount: "", url: "" })); drops(); };
+  document.querySelectorAll("[data-drop]").forEach(b => b.onclick = async () => { if (!confirm(`Stop reading ${b.dataset.drop}? Its requests stay here.`)) return; try { await api("/api/billing/mailboxes/" + encodeURIComponent(b.dataset.drop), { method: "DELETE" }); renderBillSettings(); } catch (e) { billError(msg, e); } });
+  if ($("bconn")) $("bconn").onclick = async () => { $("bconn").disabled = true; try { location.href = (await jpost("/api/billing/mailboxes")).url; } catch (e) { billError(msg, e); $("bconn").disabled = false; } };
+  if ($("boldgo")) $("boldgo").onclick = async () => { if (!$("bold").value) { $("bold").focus(); return; } try { await jpost("/api/billing/sync", { since: $("bold").value }); location.hash = "#/billing"; } catch (e) { billError(msg, e); } };
+  $("bset").onsubmit = async ev => {
+    ev.preventDefault();
+    const pick = (row, a) => Object.fromEntries([...row.querySelectorAll(`[data-${a}]`)].map(x => [x.dataset[a], x.value]));
+    const body = { entities: Object.fromEntries([...document.querySelectorAll("[data-ent]")].map(r => [r.dataset.ent, pick(r, "e")])), senders: $("bsend").value.split(/[\n,;]/), links: [...document.querySelectorAll(".blink")].map(r => pick(r, "l")), start_from: $("bstart").value || null };
+    $("bssaved").textContent = "";
+    try { await api("/api/billing/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); msg.innerHTML = ""; $("bssaved").textContent = "Saved"; }
+    catch (e) { billError($("bssaved"), e); }
+  };
+}

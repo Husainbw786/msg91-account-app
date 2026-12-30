@@ -20,7 +20,7 @@ from typing import Optional
 
 import httpx
 
-COLLECTIONS = ("users", "runs", "profiles", "checks")
+COLLECTIONS = ("users", "runs", "profiles", "checks", "billing")
 CHUNK = int(os.environ.get("STORE_CHUNK_CHARS", "500000"))     # DB Dash long text held 1,000,000 chars in a test
 
 
@@ -81,7 +81,7 @@ class DbDashStore:
       update PATCH {"records": [{"where": "rowid='...'", "fields": {...}}]}
 
     Settings: DBDASH_DB_ID, DBDASH_AUTH_KEY, DBDASH_TABLE_USERS, DBDASH_TABLE_RUNS, DBDASH_TABLE_FILES,
-    DBDASH_TABLE_PROFILES, DBDASH_TABLE_CHECKS (table ids such as tbl15z5cg). Each table has the fields `name` and `data`."""
+    DBDASH_TABLE_PROFILES, DBDASH_TABLE_CHECKS, DBDASH_TABLE_BILLING (table ids such as tbl15z5cg). Each table has the fields `name` and `data`."""
 
     BASE = os.environ.get("DBDASH_API", "https://table-api.viasocket.com")
 
@@ -91,6 +91,8 @@ class DbDashStore:
         self.tables = {c: os.environ[f"DBDASH_TABLE_{c.upper()}"] for c in ("users", "runs", "files", "profiles")}
         # payment checks have their own table; until it is set they live in the runs table (kind "paycheck")
         self.tables["checks"] = os.environ.get("DBDASH_TABLE_CHECKS") or self.tables["runs"]
+        # billing tickets, settings and mailboxes: the same, with kinds that start with "billing_"
+        self.tables["billing"] = os.environ.get("DBDASH_TABLE_BILLING") or self.tables["runs"]
         self._rowids: dict[tuple[str, str], str] = {}
         self._lock = threading.Lock()
 

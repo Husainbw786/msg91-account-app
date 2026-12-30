@@ -1,6 +1,6 @@
 # Ledger Reconciliation (Walkover finance team)
 
-A web app for Walkover's accounts team. It answers three questions (the left sidebar has one entry for each):
+A web app for Walkover's accounts team. It answers three questions and handles billing requests (the left sidebar has one entry for each):
 
 - **Two-party reconciliation.** Do Walkover's books agree with a customer's (or vendor's) books? Upload Walkover's
   ledger and the counterparty's ledger (Excel, CSV, PDF or a Google Sheets link). The app shows, in plain words:
@@ -17,6 +17,7 @@ A web app for Walkover's accounts team. It answers three questions (the left sid
 - **TDS Reconciliation.** Upload two files (Government Form 26AS and the Giddh TDS working sheet) and click Reconcile; there is
   nothing else to fill in. The two are compared deductor by deductor, never added, and the download is a TDS receivable ledger in the
   layout of a Giddh ledger export. Records saved earlier with a ledger as a third file still open.
+- **Billing.** Payment link and invoice requests that the sales team sends by email. See [Billing](#billing).
 
 **How it works, in one line.** The file is read by rules first (AI only when the reading is in doubt). Every amount
 is copied from the cells by code; AI never types a number. The reconciliation itself is pure maths.
@@ -38,11 +39,12 @@ There is **no branch named `staging`**: staging is deployed from a local checkou
 `feature/ai-reading-when-needed`.
 
 **How to check which code an app is running.** The home page names its script as `app.js?v=<12 characters>`, a
-fingerprint of `app/static/app.js` + `app/static/styles.css`. Compare it with a commit:
+fingerprint of `app/static/app.js` + `app/static/billing.js` + `app/static/styles.css`. Compare it with a commit:
 
 ```bash
 curl -s https://ledger-recon-staging.embarko.app/ | grep -o 'app.js?v=[0-9a-f]*'
-(git show 4c7e1d0:app/static/app.js; git show 4c7e1d0:app/static/styles.css) | shasum -a 256 | cut -c1-12
+# commits before the billing dashboard have no billing.js: leave it out for those
+(git show main:app/static/app.js; git show main:app/static/billing.js; git show main:app/static/styles.css) | shasum -a 256 | cut -c1-12
 ```
 
 Same 12 characters = that commit's frontend is live.
@@ -109,9 +111,29 @@ view"; the whole workbook is fetched, so tab selection works).
 | `RECON_AI_MODEL` | Model for the Anthropic backend, default `claude-opus-5-5` |
 | `RECON_AI=off` | Switch AI off even when keys are set |
 | `STORAGE`, `DBDASH_DB_ID`, `DBDASH_AUTH_KEY`, `DBDASH_TABLE_USERS/RUNS/FILES/PROFILES/CHECKS`, `DBDASH_TABLE_RECONCILIATIONS`, `DBDASH_TABLE_PAYMENT_CHECKS` | `dbdash` keeps users, runs, files and learned formats in viaSocket Table (DB Dash) database Reconcile_app; `sqlite` keeps them in a local file. Staging and production do not share their run history |
+| `DBDASH_TABLE_BILLING` | Billing tickets, settings and mailboxes (fields `name` and `data`). Until it is set they live in the runs table |
+| `CRON_SECRET` | Made by Embarko for an app with timers. Without it the billing email check on the timer is refused |
 | `DATA_DIR` / `RECON_DATA_DIR` | Where the SQLite database, uploads, reports and learned profiles live |
 | `APP_URL` | The app's public https address (links in the readable tables; page images for the PDF vision reader) |
 | `HTTPS_ONLY=0` | Allow the session cookie over plain HTTP (local testing only) |
+
+### Billing
+
+`app/billing/` (one module per job, listed in its `__init__.py`), page in `app/static/billing.js`, tests in `tests/test_billing.py`.
+
+1. **Email to request.** Every 15 minutes (`embarko.json`), or on "Check email now", the connected Gmail mailboxes are read through viaSocket. An
+   email from the sales team that asks for a payment link or an invoice becomes a request; replies join it. The same email in two mailboxes is one request.
+   A request can also be pasted in.
+2. **Reading.** AI when it is configured, labelled lines ("Country: Germany") otherwise. An amount, name or address that is not in the email's own text
+   is dropped; a country worked out from an address has to be confirmed.
+3. **Company.** By rule, never by AI: India, UK and UAE have their own company, every other known country is billed in USD, an unknown country stops the
+   request. Indian customers need KYC, or a person's decision to continue without it.
+4. **Emails.** Drafted, then checked and sent by a person. Nothing goes out by itself, reminders included (due 5 days after an unpaid invoice, then every 3).
+   An email whose sending got no clear answer is never sent again until a person has looked in the Sent folder.
+5. **Payment and Giddh.** A person confirms the payment, makes the invoice and receipt in Giddh, and enters the invoice number. The app does not write to Giddh yet.
+
+**Setting up:** set `VIASOCKET_*` and `APP_URL`; sign in as an administrator; Billing → Settings: connect each mailbox, then add the sales team's addresses, the
+companies and the reusable payment links. Users → "Allow billing" gives a person access; administrators always have it.
 
 ### Deploying to Embarko
 
@@ -125,7 +147,7 @@ Embarko runs `python main.py` (binds `0.0.0.0:$PORT`) with dependencies from `re
    redeploy.
 3. Check out the branch you mean to deploy, then: `APP_NAME=ledger-recon-staging DEPLOY_TOKEN=... deploy/embarko_deploy.sh`
    (`APP_NAME` defaults to `ledger-recon`, which is **production**). The script uploads the working copy as it is
-   (`main.py`, `requirements.txt`, `app/`, `recon/`; about 60 KB), so commit first and deploy a clean checkout.
+   (`main.py`, `requirements.txt`, `app/`, `recon/`, and the timers of `embarko.json`; about 300 KB), so commit first and deploy a clean checkout.
 
 ## Reading, then reconciling
 
