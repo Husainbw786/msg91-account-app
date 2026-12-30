@@ -143,7 +143,8 @@ REMIND_FIRST, REMIND_EVERY, REMIND_MAX = 5, 3, 5  # days, days, automatic remind
 
 
 def kyc_ok(t: dict) -> bool:
-    return entity_for(t.get("country")) != "IN" or (t.get("kyc") or {}).get("status") in ("received", "waived")
+    """Every client needs KYC, in every country: received once for the client, or a person's decision for this request."""
+    return (t.get("kyc") or {}).get("status") in ("received", "waived")
 
 
 def problems(t: dict, entities: dict) -> list[dict]:
@@ -168,8 +169,8 @@ def problems(t: dict, entities: dict) -> list[dict]:
     want = (entities.get(ent) or {}).get("currency") if ent else ""
     if want and t.get("currency") and t["currency"] != want:
         add("currency_mismatch", f"{entities[ent]['name']} bills in {want}, but this request is in {t['currency']}.")
-    if ent and not kyc_ok(t):
-        add("kyc", "KYC has not been received. Ask for it, or continue without it.")
+    if not kyc_ok(t):
+        add("kyc", "Documents have arrived. Check them, then mark KYC as received." if t.get("kyc_docs") else "KYC has not been received. Ask for it, or continue without it.")
     return out
 
 

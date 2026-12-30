@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from recon.ai import default_backend
 
 from .. import auth
-from . import books, extract, giddh, mail, rules, sync, tickets
+from . import books, clients, extract, giddh, mail, rules, sync, tickets
 
 log = logging.getLogger("app.billing")
 router = APIRouter()
@@ -64,16 +64,16 @@ def _addresses(value: str, required: bool) -> str:
 # ------------------------------------------------------------------------ list, one, new
 @router.get("/api/billing")
 def overview(user: dict = Depends(user_)):
-    conf, st = tickets.settings(), tickets.state()
-    return {"tickets": [tickets.public(t, conf) for t in tickets.all_tickets()[:1000]], "skipped": st["skipped"],
+    conf, st, every = tickets.settings(), tickets.state(), tickets.all_tickets()
+    return {"tickets": [tickets.public(t, conf) for t in every[:1000]], "skipped": st["skipped"],
             "mailboxes": [{k: b.get(k) for k in ("email", "checked_to", "error")} for b in st["mailboxes"]], "checking": sync.running(),
-            "totals": _totals(conf), "auto_reminders": conf["auto_reminders"], "ai": default_backend() is not None, "can_connect": mail.configured()}
+            "totals": _totals(conf, every), "auto_reminders": conf["auto_reminders"], "ai": default_backend() is not None, "can_connect": mail.configured()}
 
 
-def _totals(conf: dict) -> list[dict]:
+def _totals(conf: dict, every: list[dict]) -> list[dict]:
     """Per company and currency: money still to come, and money received this month (India time)."""
     month, rows = books.today()[:7], {}
-    for t in tickets.all_tickets():
+    for t in every:
         ent = rules.entity_for(t.get("country"))
         if not ent or not t.get("amount") or not t.get("currency"):
             continue
@@ -266,6 +266,39 @@ def undo(tid: str, user: dict = Depends(user_)):
     return _do(tickets.undo, tid, user["username"])
 
 
+# ------------------------------------------------------------------------ clients
+def _own(every: list[dict], cid: str) -> list[dict]:
+    return [t for t in every if t.get("client_id") == cid]
+
+
+@router.get("/api/billing/clients")
+def list_clients(user: dict = Depends(user_)):
+    every = tickets.all_tickets()
+    return [clients.public(c, _own(every, c["id"])) for c in clients.all_clients()]
+
+
+@router.get("/api/billing/clients/{cid}")
+def one_client(cid: str, user: dict = Depends(user_)):
+    c, conf = clients.get(cid), tickets.settings()
+    if not c:
+        raise HTTPException(404, "Client not found")
+    own = _own(tickets.all_tickets(), cid)
+    return {**clients.public(c, own), "tickets": [tickets.public(t, conf) for t in own]}
+
+
+class ClientKyc(BaseModel):
+    status: Literal["received", "missing"]
+
+
+@router.post("/api/billing/clients/{cid}/kyc")
+def set_client_kyc(cid: str, body: ClientKyc, user: dict = Depends(user_)):
+    try:
+        tickets.client_kyc(cid, body.status, user["username"])
+    except KeyError:
+        raise HTTPException(404, "Client not found")
+    return one_client(cid, user)
+
+
 # ------------------------------------------------------------------------ settings (administrators)
 class LinkIn(BaseModel):
     entity: Literal["IN", "UK", "UAE", "INTL"]
@@ -300,7 +333,7 @@ class SettingsIn(BaseModel):
 @router.get("/api/billing/settings")
 def get_settings(admin: dict = Depends(admin_)):
     s = tickets.settings()
-    return {**{k: s[k] for k in ("entities", "senders", "start_from", "auto_reminders")}, "giddh_keys": {e: giddh.configured(e) for e in rules.ENTITIES}, "links": [{**x, "amount": f"{x['amount'] / 100:.2f}"} for x in s["links"]]}
+    return {**{k: s[k] for k in ("entities", "senders", "start_from", "auto_reminders")}, "giddh_keys": {e: giddh.configured(e) for e in rules.ENTITIES}, "links": [{**x, "amount": f"{x['amount'] / 100:.2f}"} for x in tickets.links()]}
 
 
 @router.put("/api/billing/settings")

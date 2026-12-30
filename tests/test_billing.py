@@ -177,10 +177,11 @@ def again(c, forget=False):
     return c.sync.run()
 
 
-def first(c, gmail, text=MAIL):
+def first(c, gmail, text=MAIL, kyc=True):
     gmail.add("accounts", "m1", text)
     c.sync.run()
-    return c.get(f"/api/billing/tickets/{tickets(c)[0]['id']}").json()
+    t = c.get(f"/api/billing/tickets/{tickets(c)[0]['id']}").json()
+    return do(c, t, "/kyc", status="received") if kyc else t
 
 
 def test_from_email_to_recorded(client, gmail):
@@ -280,8 +281,16 @@ def test_a_long_import_goes_on_where_it_stopped(client, gmail, monkeypatch):
     assert sum(seen) == 5 and r["complete"]
 
 
+@pytest.mark.parametrize("country", ["India", "UK", "Dubai", "Germany"])
+def test_kyc_is_needed_in_every_country(client, gmail, country):
+    t = first(client, gmail, MAIL.replace("Germany", country).replace("$150.00", {"India": "INR 150.00"}.get(country, "$150.00")), kyc=False)
+    assert [p["code"] for p in t["problems"]] == ["kyc"]
+    do(client, t, "/drafts", 409, kind="payment_link")
+    do(client, t, "/drafts", 409, kind="invoice")
+
+
 def test_india_needs_kyc_or_a_decision(client, gmail):
-    t = first(client, gmail, INDIA)
+    t = first(client, gmail, INDIA, kyc=False)
     assert t["entity"] == "IN" and [p["code"] for p in t["problems"]] == ["kyc"]
     t = do(client, t, "", method="put", **details(t, link="https://rzp.example/x"))
     do(client, t, "/drafts", 409, kind="payment_link")
@@ -398,7 +407,7 @@ def test_an_invoice_number_belongs_to_one_request_of_a_company(client, gmail):
 def test_a_pasted_request_is_sent_by_hand(client, gmail):
     r = client.post("/api/billing/tickets", json={"text": MAIL, "sender": "sam@sales.example", "subject": "Link"})
     assert client.post("/api/billing/tickets", json={"text": MAIL, "sender": "sam@sales.example", "subject": "Link"}).status_code == 409
-    t = client.get(f"/api/billing/tickets/{r.json()['id']}").json()
+    t = do(client, r.json(), "/kyc", status="received")
     assert t["send_from"] == ""
     send(client, t, "payment_link", 409)
     t = send(client, t, "payment_link", how="sent-by-hand")

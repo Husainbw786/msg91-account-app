@@ -12,10 +12,10 @@ import uuid
 from typing import Callable, Optional
 
 from ..store import get_store
-from . import drafts, mail, rules
+from . import clients, drafts, mail, rules
 
-COLL = "billing"
-TICKET, SETTINGS, STATE = "billing_ticket", "billing_settings", "billing_state"
+COLL, LINKS = "billing", "billing_links"
+TICKET, SETTINGS, STATE, LINK = "billing_ticket", "billing_settings", "billing_state", "billing_link"
 DETAILS = ("customer", "company", "email", "country", "state", "address", "gstin", "currency", "amount", "description", "invoice_first")
 SENDING_LIMIT = 600                                 # seconds after which "sending" means the server stopped midway
 _lock = threading.RLock()
@@ -33,12 +33,34 @@ def now() -> dt.datetime:
 def settings() -> dict:
     s = get_store().get(COLL, "billing-settings") or {}
     ents = {k: {**v, **((s.get("entities") or {}).get(k) or {})} for k, v in rules.DEFAULT_ENTITIES.items()}
-    return {"kind": SETTINGS, "entities": ents, "senders": s.get("senders") or [], "auto_reminders": bool(s.get("auto_reminders")), "links": s.get("links") or [], "start_from": s.get("start_from") or ""}
+    return {"kind": SETTINGS, "entities": ents, "senders": s.get("senders") or [], "auto_reminders": bool(s.get("auto_reminders")), "start_from": s.get("start_from") or ""}
 
 
 def save_settings(s: dict) -> None:
+    """links, when given, are the whole list and go to their own table."""
     with _lock:
+        s = dict(s)
+        if "links" in s:
+            _save_links(s.pop("links"))
         get_store().put(COLL, "billing-settings", {**settings(), **s, "kind": SETTINGS})
+
+
+def links() -> list[dict]:
+    out = [x for x in get_store().list(LINKS) if x.get("kind") == LINK and not x.get("removed")]
+    return sorted(({k: x[k] for k in ("entity", "currency", "amount", "url")} for x in out), key=lambda x: (rules.ENTITIES.index(x["entity"]), x["currency"], x["amount"]))
+
+
+def _save_links(new: list[dict]) -> None:
+    """One row per company, currency and amount. A removed link stays in the table, marked as removed."""
+    key, have = (lambda x: f"link-{x['entity']}-{x['currency']}-{x['amount']}"), {}
+    for x in get_store().list(LINKS):
+        if x.get("kind") == LINK:
+            have[key(x)] = x
+    want = {key(x): {**x, "kind": LINK, "removed": False} for x in new}
+    for k in {**have, **want}:
+        row = want.get(k) or {**have[k], "removed": True}
+        if row != have.get(k):
+            get_store().put(LINKS, k, row)
 
 
 def state() -> dict:
@@ -82,8 +104,9 @@ def create(tid: str, message: dict, source: Optional[dict], fields: dict, by: st
             return have
         t = {"id": tid, "kind": TICKET, "created_at": now().isoformat(), "received_at": message.get("date"), "status": "new",
              **{k: fields.get(k) for k in DETAILS}, "unverified": fields.get("unverified") or [], "read_by": fields.get("read_by"),
-             "kyc": {"status": "missing"}, "link": "", "messages": [message], "sources": [source] if source else [], "new_reply": False,
+             "client_id": None, "kyc": None, "kyc_docs": False, "link": "", "messages": [message], "sources": [source] if source else [], "new_reply": False,
              "drafts": [], "payment": None, "invoice": {"number": "", "url": ""}, "giddh": None, "no_reminders": False, "history": []}
+        clients.link(t)
         t["link"] = suggest_link(t)
         _note(t, by, "Ticket created from an email" if source else "Ticket created from pasted text")
         _save(t)
@@ -111,7 +134,7 @@ def _open(t: dict) -> None:
 def suggest_link(t: dict) -> str:
     """A saved link for exactly this company, currency and amount."""
     ent = rules.entity_for(t.get("country"))
-    return next((x["url"] for x in settings()["links"] if (x["entity"], x["currency"], x["amount"]) == (ent, t.get("currency"), t.get("amount"))), "")
+    return next((x["url"] for x in links() if (x["entity"], x["currency"], x["amount"]) == (ent, t.get("currency"), t.get("amount"))), "")
 
 
 def set_details(tid: str, fields: dict, by: str) -> dict:
@@ -129,6 +152,7 @@ def set_details(tid: str, fields: dict, by: str) -> dict:
         if money and (g.get("uid") or g.get("state") in ("working", "unclear")):
             raise Refused("The invoice is already in Giddh, so its country, currency and amount cannot change here.")
         t.update({k: fields[k] for k in changed})
+        clients.link(t)
         link = fields.get("link", old_link)
         t["link"] = ("" if money and link == old_link else link) or suggest_link(t)
         if changed or t["link"] != old_link:        # unsent emails quote the old details
@@ -143,12 +167,30 @@ def set_details(tid: str, fields: dict, by: str) -> dict:
 
 
 def set_kyc(tid: str, status: str, by: str) -> dict:
+    """received and missing are about the client, so they count for all its open requests. waived is for this request only."""
     said = {"received": "KYC received", "waived": "Continued without KYC", "missing": "KYC marked as missing"}
 
     def fn(t):
-        t["kyc"] = {"status": status, "by": by, "at": now().isoformat()}
+        t["kyc"], t["kyc_docs"] = {"status": status, "by": by, "at": now().isoformat()}, False
         return said[status]
-    return change(tid, fn, by)
+    with _lock:
+        t = change(tid, fn, by)
+        if status != "waived" and t.get("client_id"):
+            client_kyc(t["client_id"], status, by, skip=tid)
+        return t
+
+
+def client_kyc(cid: str, status: str, by: str, skip: str = "") -> dict:
+    with _lock:
+        c = clients.get(cid)
+        if c is None:
+            raise KeyError(cid)
+        c["kyc"] = {"status": status, "by": by, "at": now().isoformat()}
+        clients.save(c)
+        for t in all_tickets():
+            if t.get("client_id") == cid and t["id"] != skip and t["status"] in rules.OPEN and t["kyc"]["status"] not in ("waived", status):
+                change(t["id"], lambda x: x.update(kyc=dict(c["kyc"]), kyc_docs=False) or f"KYC of this client: {status}", by)
+        return c
 
 
 # ------------------------------------------------------------------------ emails
@@ -168,7 +210,7 @@ def _check_can_send(t: dict, kind: str) -> None:
     if kind == "invoice" and not (t["invoice"].get("number") and rules.is_link(t["invoice"].get("url") or "")):
         raise Refused("Add the invoice number and the link to the invoice first.")
     if kind == "kyc_request" and rules.kyc_ok(t):
-        raise Refused("KYC is not needed for this request, or is already settled.")
+        raise Refused("KYC is already settled for this request.")
     if kind == "reminder" and t["status"] == "new":
         raise Refused("Nothing has been sent to this customer yet, so there is nothing to remind them of.")
     if any(d["kind"] == kind and settle(d)["state"] in ("sending", "unknown") for d in t["drafts"]):
@@ -380,9 +422,9 @@ def undo(tid: str, by: str) -> dict:
 def public(t: dict, conf: dict, full: bool = False) -> dict:
     ent = rules.entity_for(t.get("country"))
     open_ = t["status"] in rules.OPEN
-    out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "new_reply", "payment", "invoice", "no_reminders")}
+    out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "kyc_docs", "client_id", "new_reply", "payment", "invoice", "no_reminders")}
     out.update(entity=ent, billed_by=conf["entities"][ent]["name"] if ent else "", problems=rules.problems(t, conf["entities"]) if open_ else [],
-               kyc_needed=ent == "IN", reminder_due=rules.reminder_due(t, now()), subject=t["messages"][0].get("subject"), sender=t["messages"][0].get("from"),
+               reminder_due=rules.reminder_due(t, now()), subject=t["messages"][0].get("subject"), sender=t["messages"][0].get("from"),
                amount_text=rules.show(t.get("amount"), t.get("currency") or ""), unclear=any(settle(d)["state"] in ("unknown", "failed") for d in t["drafts"]))
     from . import books                             # books builds on this module
     g = books.view(t)

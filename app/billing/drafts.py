@@ -18,8 +18,11 @@ def body(kind: str, t: dict, company: str, to_customer: bool) -> str:
     if kind == "payment_link":
         mid = f"Please use the link below to pay {amount}{for_what}:\n{link}\n\nWe will share the invoice once the payment is received."
     elif kind == "kyc_request":
-        mid = ("Before we can share the payment link, we need your KYC documents for our records:\n"
-               "- GST registration certificate (if registered)\n- PAN card of the business\n- Registered business address\n\nPlease reply to this email with them attached.")
+        papers = ["GST registration certificate (if registered)", "PAN card of the business"] if t.get("country") == rules.IN else [
+            "Company registration certificate (or a government photo ID, if you are not a company)", "VAT or tax registration number (if you have one)"]
+        of = f" of {t['company']}" if t.get("company") and to_customer else ""
+        mid = (f"Before we can share the payment link{for_what}, we need the KYC documents{of} for our records:\n" + "".join(f"- {p}\n" for p in [*papers, "Registered address"])
+               + "\nPlease reply to this email with them attached. We only need them once.")
     elif kind == "invoice" and t.get("payment"):
         mid = f"Thank you, we have received the payment. Here is invoice {inv.get('number') or ''} of {amount}{for_what}:\n{inv.get('url') or ''}"
     elif kind == "invoice":

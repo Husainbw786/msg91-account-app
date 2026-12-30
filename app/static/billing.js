@@ -23,6 +23,7 @@ const billError = (el, e) => { if (e.message !== "signin") el.innerHTML = `<div 
 // What a person has to do next, in one line.
 function billNext(t) {
   if (t.unclear) return "Check the last email";
+  if (t.kyc_docs) return "Check the KYC documents";
   if (t.new_reply) return "Read the new reply";
   if (billGiddhStuck(t)) return "Check Giddh";
   if (t.giddh.paid && billOpen(t)) return "Giddh shows it paid: confirm it";
@@ -32,13 +33,16 @@ function billNext(t) {
 }
 function billBadges(t) {
   const [c, l] = BILL_STATUS[t.status];
-  return `<span class="badge ${c}">${l}</span>${billOpen(t) && t.problems.some(p => p.code === "kyc") ? ' <span class="badge red">KYC needed</span>' : ""}${t.new_reply ? ' <span class="badge amber">New reply</span>' : ""}`;
+  return `<span class="badge ${c}">${l}</span>${billOpen(t) && t.problems.some(p => p.code === "kyc") ? (t.kyc_docs ? ' <span class="badge amber">KYC documents received</span>' : ' <span class="badge red">KYC needed</span>') : ""}${t.new_reply ? ' <span class="badge amber">New reply</span>' : ""}`;
 }
 
 function renderBilling() {
   const h = location.hash;
   if (!(ME.user.is_admin || ME.user.billing)) { $app.innerHTML = '<div class="error">You do not have access to billing. Ask an administrator to turn it on.</div>'; return; }
   const m = h.match(/^#\/billing\/request\/([\w-]+)/);
+  const c = h.match(/^#\/billing\/client\/([\w-]+)/);
+  if (c) return renderBillClient(c[1]);
+  if (h.startsWith("#/billing/clients")) return renderBillClients();
   return m ? renderBillTicket(m[1]) : h.startsWith("#/billing/settings") ? renderBillSettings() : renderBillHome();
 }
 
@@ -50,7 +54,7 @@ async function renderBillHome() {
   if (!/^#\/billing\/?$/.test(location.hash)) return;
   const boxes = d.mailboxes, bad = boxes.filter(b => b.error);
   $app.innerHTML = `<div class="row"><div><h1>Billing</h1><p class="muted" style="margin:0">Payment link and invoice requests from the sales team.</p></div><div class="spacer"></div>
-      ${ME.user.is_admin ? '<a class="btn secondary" href="#/billing/settings">Settings</a>' : ""}
+      <a class="btn secondary" href="#/billing/clients">Clients</a>${ME.user.is_admin ? '<a class="btn secondary" href="#/billing/settings">Settings</a>' : ""}
       <button class="secondary" id="bpaste">Add a request</button>${boxes.length ? `<button id="bsync" ${d.checking ? "disabled" : ""}>${d.checking ? "Checking email…" : "Check email now"}</button>` : ""}</div>
     <div id="bmsg" style="margin-top:12px"></div>
     ${!boxes.length ? `<div class="info">No mailbox is connected yet, so requests are not picked up by themselves. ${ME.user.is_admin ? '<a href="#/billing/settings">Connect a mailbox</a>, or click' : "Click"} "Add a request" and paste an email.</div>` : ""}
@@ -99,6 +103,37 @@ function billPaste() {
   };
 }
 
+// ------------------------------------------------------------------ clients
+const billKyc = k => k.status === "received" ? '<span class="badge green">KYC done</span>' : '<span class="badge red">KYC needed</span>';
+const billName = c => c.company || c.customer || c.email || "Unnamed client";
+async function renderBillClients() {
+  let all;
+  try { all = await api("/api/billing/clients"); } catch (e) { billError($app, e); return; }
+  if (!location.hash.startsWith("#/billing/clients")) return;
+  $app.innerHTML = `<a href="#/billing">← Billing</a><h1>Clients</h1><p class="muted">Everyone who has been billed or asked for a payment link. KYC is needed once for each client.</p>
+    <div class="panel"><input type="text" id="bcq" placeholder="Search name, company, email or GSTIN" aria-label="Search clients"><div class="row" style="margin:8px 0 12px"><label style="font-weight:400;margin:0"><input type="checkbox" id="bck"> Only clients whose KYC is needed</label></div><div id="bcl"></div></div>`;
+  const list = () => {
+    const q = document.getElementById("bcq").value.trim().toLowerCase(), only = document.getElementById("bck").checked;
+    const rows = all.filter(c => (!only || c.kyc.status !== "received") && (!q || [c.customer, c.company, c.email, c.gstin].some(v => (v || "").toLowerCase().includes(q))));
+    document.getElementById("bcl").innerHTML = rows.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Client</th><th>Country</th><th>KYC</th><th class="num">Requests</th><th class="num">Received</th><th>Last request</th></tr></thead><tbody>
+      ${rows.map(c => `<tr><td class="wrap"><a href="#/billing/client/${esc(c.id)}">${esc(billName(c))}</a><div class="small muted">${esc([c.company ? c.customer : "", c.email].filter(Boolean).join(" · "))}</div></td><td>${esc(c.country || "")}</td><td>${billKyc(c.kyc)}</td>
+        <td class="num">${c.requests}${c.open ? ` <span class="muted small">(${c.open} open)</span>` : ""}</td><td class="num">${c.received.map(esc).join("<br>") || "–"}</td><td class="small">${esc(billWhen(c.last))}</td></tr>`).join("")}</tbody></table></div>`
+      : `<p class="muted">${all.length ? "No client matches." : "No clients yet. They are added from the requests."}</p>`;
+  };
+  document.getElementById("bcq").oninput = list; document.getElementById("bck").onchange = list; list();
+}
+async function renderBillClient(id, given) {
+  let c = given;
+  try { c = c || await api(`/api/billing/clients/${id}`); } catch (e) { billError($app, e); return; }
+  if (!location.hash.startsWith(`#/billing/client/${id}`)) return;
+  const line = (l, v) => v ? `<tr><th>${l}</th><td class="wrap">${esc(v)}</td></tr>` : "", done = c.kyc.status === "received";
+  $app.innerHTML = `<div class="row"><div><a href="#/billing/clients">← Clients</a><h1>${esc(billName(c))}</h1></div><div class="spacer"></div>${billKyc(c.kyc)}</div><div id="bmsg"></div>
+    <div class="grid2" style="margin-top:12px"><div class="panel"><h2>Details</h2><table>${line("Contact", c.customer)}${line("Company", c.company)}${line("Email", c.email)}${line("Country", c.country)}${line("State", c.state)}${line("Address", c.address)}${line("GSTIN", c.gstin)}</table><p class="small muted">Taken from this client's latest request.</p></div>
+      <div class="panel"><h2>KYC</h2><p style="margin-top:0">${done ? `Received ${esc(billWhen(c.kyc.at))}, marked by ${esc(c.kyc.by)}.` : "Not received yet. Open a request to ask for it by email."}</p><button class="secondary" id="bckyc">${done ? "Mark as missing" : "Mark KYC as received"}</button></div></div>
+    <div class="panel"><h2>Requests</h2><div style="overflow-x:auto"><table><thead><tr><th>Received</th><th>For</th><th class="num">Amount</th><th>Billed by</th><th>Status</th><th>Invoice</th></tr></thead><tbody>${c.tickets.map(t => `<tr><td><a href="#/billing/request/${esc(t.id)}">${esc(billWhen(t.received_at))}</a></td><td class="wrap">${esc(t.description || t.subject || "")}</td><td class="num">${esc(t.amount_text)}</td><td class="wrap">${esc(t.billed_by)}</td><td>${billBadges(t)}</td><td>${esc(t.invoice.number)}</td></tr>`).join("")}</tbody></table></div></div>`;
+  document.getElementById("bckyc").onclick = async ev => { ev.target.disabled = true; try { renderBillClient(id, await jpost(`/api/billing/clients/${id}/kyc`, { status: done ? "missing" : "received" })); } catch (e) { billError(document.getElementById("bmsg"), e); ev.target.disabled = false; } };
+}
+
 // ------------------------------------------------------------------ one request
 async function renderBillTicket(id, given) {
   let t = given;
@@ -111,7 +146,7 @@ async function renderBillTicket(id, given) {
   const field = (k, l, extra = "") => `<div><label for="bf-${k}">${l}${t.unverified.includes(k) ? ' <span class="badge amber">Please check</span>' : ""}</label><input type="text" id="bf-${k}" data-k="${k}" value="${esc(t[k] || "")}" ${extra} ${open ? "" : "disabled"}></div>`;
   const G = t.giddh, late = t.status === "paid" || t.status === "recorded";      // late: the money is in, only the invoice still goes out
   const draft = t.drafts.find(d => d.state === "draft") || t.drafts.find(d => d.state === "failed"), unclear = t.drafts.filter(d => d.state === "unknown"), log = t.drafts.filter(d => d.state === "sent" || d.state === "sending");
-  $app.innerHTML = `<div class="row"><div><a href="#/billing">← Billing</a><h1>${esc(t.customer || t.company || "Billing request")}</h1><div class="muted small">${esc(t.subject || "")} · from ${esc(t.sender || "unknown sender")} · ${esc(billWhen(t.received_at))}</div></div>
+  $app.innerHTML = `<div class="row"><div><a href="#/billing">← Billing</a><h1>${esc(t.customer || t.company || "Billing request")}</h1><div class="muted small">${t.client_id ? `<a href="#/billing/client/${esc(t.client_id)}">Client's page</a> · ` : ""}${esc(t.subject || "")} · from ${esc(t.sender || "unknown sender")} · ${esc(billWhen(t.received_at))}</div></div>
       <div class="spacer"></div>${billBadges(t)}</div>
     <div class="tiles" style="margin-top:14px"><div class="tile"><div class="k">Amount</div><div class="v">${esc(t.amount_text) || "Not found"}</div></div>
       <div class="tile"><div class="k">Billed by</div><div class="v">${esc(t.billed_by) || "Choose the country"}</div></div>
@@ -122,10 +157,11 @@ async function renderBillTicket(id, given) {
     ${t.new_reply ? '<div class="info row"><span>A new email arrived in this conversation. Read it below.</span><div class="spacer"></div><button class="secondary" id="bseen">Mark as read</button></div>' : ""}
     ${open ? `<div class="panel"><h2>Next</h2>
       ${t.problems.length ? `<p style="margin-top:0">Before a payment link or invoice can go out:</p>${t.problems.map(p => `<div class="check no"><span class="mark">✗</span><div>${esc(p.text)}</div></div>`).join("")}` : '<div class="check ok"><span class="mark">✓</span><div>The details are complete.</div></div>'}
-      ${t.kyc_needed ? `<div class="row" style="margin-top:12px"><strong>KYC:</strong> ${{ received: '<span class="badge green">Received</span>', waived: `<span class="badge amber">Continued without it by ${esc(t.kyc.by)}</span>`, missing: '<span class="badge red">Not received</span>' }[t.kyc.status]}
-        ${t.kyc.status === "missing" ? '<button class="secondary" data-kyc="received">KYC received</button><button class="secondary" data-kyc="waived">Continue without KYC</button>' : '<button class="secondary" data-kyc="missing">Change</button>'}</div>` : ""}
+      ${t.kyc_docs ? '<div class="info">An email with attachments came in after you asked for KYC. Open it in Gmail and check the documents. If they are right, click "KYC received".</div>' : ""}
+      ${`<div class="row" style="margin-top:12px"><strong>KYC:</strong> ${{ received: `<span class="badge green">Received</span> <span class="small muted">${esc(billWhen(t.kyc.at))}, ${esc(t.kyc.by)}. Counts for every request of this client.</span>`, waived: `<span class="badge amber">Continued without it by ${esc(t.kyc.by)}</span>`, missing: '<span class="badge red">Not received</span>' }[t.kyc.status]}
+        ${t.kyc.status === "missing" ? '<button class="secondary" data-kyc="received">KYC received</button><button class="secondary" data-kyc="waived">Continue without KYC</button>' : '<button class="secondary" data-kyc="missing">Change</button>'}</div>`}
       <div class="row" style="margin-top:14px"><button data-draft="payment_link" ${t.problems.length ? "disabled" : ""}>Write payment link email</button>
-        ${t.kyc_needed && t.kyc.status === "missing" ? '<button class="secondary" data-draft="kyc_request">Write KYC email</button>' : ""}
+        ${t.kyc.status === "missing" ? `<button class="secondary" data-draft="kyc_request" ${t.email ? 'data-customer="1"' : ""}>${t.drafts.some(d => d.kind === "kyc_request" && d.state === "sent") ? "Ask for KYC again" : "Write KYC email"}</button>` : ""}
         <button class="secondary" data-draft="invoice" ${t.problems.length ? "disabled" : ""}>Write invoice email</button>
         ${t.status !== "new" ? `<button class="${t.reminder_due ? "" : "secondary"}" data-draft="reminder" ${t.email ? 'data-customer="1"' : ""}>Write reminder</button>` : ""}</div>
       ${t.status === "invoice_sent" ? `<label style="font-weight:400"><input type="checkbox" id="brem" ${t.no_reminders ? "" : "checked"}> Remind about this invoice until it is paid</label>` : ""}

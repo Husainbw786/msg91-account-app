@@ -18,7 +18,7 @@ import httpx
 from recon.ai import default_backend
 
 from ..store import StoreError
-from . import extract, mail, reminders, tickets
+from . import extract, mail, reminders, rules, tickets
 
 log = logging.getLogger("app.billing")
 BUDGET = 200                                        # seconds one check may take (the timer allows 5 minutes)
@@ -57,6 +57,11 @@ def _allowed(sender: str, senders: list[str]) -> bool:
     return not senders or any(addr == s or (s.startswith("@") and addr.endswith(s)) for s in senders)
 
 
+def asked_for_kyc(t: dict) -> bool:
+    """KYC was asked for by email and is still open."""
+    return t["status"] in rules.OPEN and not rules.kyc_ok(t) and any(d["kind"] == "kyc_request" and d["state"] == "sent" for d in t["drafts"])
+
+
 class Check:
     """One pass over the mailboxes."""
 
@@ -64,7 +69,7 @@ class Check:
         self.began, self.since = began, since
         self.conf, self.ai = tickets.settings(), default_backend()
         self.count = {"emails": 0, "tickets": 0, "replies": 0, "skipped": 0}
-        self.by_thread, self.by_fp = {}, {}
+        self.by_thread, self.by_fp, self.by_client = {}, {}, {}
         self.ours = {b["email"] for b in tickets.state()["mailboxes"]}
         for t in tickets.all_tickets():
             self._index(t)
@@ -74,6 +79,8 @@ class Check:
             self.by_thread[(s["mailbox"], s["thread_id"])] = t["id"]
         for m in t["messages"]:
             self.by_fp[m["fp"]] = t["id"]
+        if t.get("email") and asked_for_kyc(t):
+            self.by_client.setdefault(t["email"].lower(), t["id"])
 
     def late(self) -> bool:
         return time.monotonic() - self.began > BUDGET
@@ -148,6 +155,10 @@ class Check:
                 self._index(tickets.change(tid, lambda t: t["sources"].append(source), "system"))
             return
         tid = self.by_thread.get((me, e["threadId"]))
+        if not tid and msg["files"]:                # documents sent in a new email instead of a reply
+            tid = self.by_client.get(_address(sender))
+            if tid:
+                tickets.change(tid, lambda t: t["sources"].append(source), "system")
         if tid:
             self._index(tickets.change(tid, lambda t: self._reply(t, msg), "system"))
             self.count["replies"] += 1
@@ -173,6 +184,8 @@ class Check:
         t["messages"] = [t["messages"][0], *t["messages"][1:][-30:]]
         if _address(msg["from"]) not in self.ours:   # our own answer, seen by another mailbox in copy, is not news
             t["new_reply"] = True
+            if msg["files"] and asked_for_kyc(t):
+                t["kyc_docs"] = True
         return f"New email from {msg['from']}"
 
 

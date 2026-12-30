@@ -112,6 +112,7 @@ view"; the whole workbook is fetched, so tab selection works).
 | `RECON_AI=off` | Switch AI off even when keys are set |
 | `STORAGE`, `DBDASH_DB_ID`, `DBDASH_AUTH_KEY`, `DBDASH_TABLE_USERS/RUNS/FILES/PROFILES/CHECKS`, `DBDASH_TABLE_RECONCILIATIONS`, `DBDASH_TABLE_PAYMENT_CHECKS` | `dbdash` keeps users, runs, files and learned formats in viaSocket Table (DB Dash) database Reconcile_app; `sqlite` keeps them in a local file. Staging and production do not share their run history |
 | `DBDASH_TABLE_BILLING` | Billing tickets, settings and mailboxes (fields `name` and `data`). Until it is set they live in the runs table |
+| `DBDASH_TABLE_BILLING_CLIENTS`, `DBDASH_TABLE_BILLING_LINKS` | Clients with their KYC; payment links. Until they are set these live in the billing table |
 | `GIDDH_AUTH_KEY` | Giddh's API key for billing. `GIDDH_AUTH_KEY_IN`, `_UK`, `_UAE`, `_INTL` set another key for one company |
 | `CRON_SECRET` | Made by Embarko for an app with timers. Without it the billing email check on the timer is refused |
 | `DATA_DIR` / `RECON_DATA_DIR` | Where the SQLite database, uploads, reports and learned profiles live |
@@ -128,7 +129,8 @@ view"; the whole workbook is fetched, so tab selection works).
 2. **Reading.** AI when it is configured, labelled lines ("Country: Germany") otherwise. An amount, name or address that is not in the email's own text
    is dropped; a country worked out from an address has to be confirmed.
 3. **Company.** By rule, never by AI: India, UK and UAE have their own company, every other known country is billed in USD, an unknown country stops the
-   request. Indian customers need KYC, or a person's decision to continue without it.
+   request. Every client needs KYC, in every country: once for the client (a person marks the documents as
+   received; attachments that arrive after asking are pointed out), or a person's decision to continue without it for one request.
 4. **Emails.** Drafted, then checked and sent by a person. Only reminders can go out by themselves, once an administrator turns that on (5 days after an unpaid
    invoice, then every 3, at most 5, in office hours, to the customer with the salesperson in copy). When it is off they are only suggested.
    An email whose sending got no clear answer is never sent again until a person has looked in the Sent folder.

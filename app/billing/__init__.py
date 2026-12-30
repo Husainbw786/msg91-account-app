@@ -4,6 +4,7 @@
   extract.py  reads one email into fields (AI when available, labelled lines otherwise; code checks every AI answer)
   mail.py     the mailboxes, through viaSocket's Gmail app
   tickets.py  tickets, settings and every change to them
+  clients.py  who was billed before, and their KYC
   sync.py     turns new emails into tickets
   giddh.py    Giddh's API: companies, customers, invoices, payments
   books.py    a ticket's invoice and receipt in Giddh, one step at a time

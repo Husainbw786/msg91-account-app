@@ -110,8 +110,8 @@ def find_customers(entity: str, unique: str, q: str) -> list[dict]:
 
 
 def customer_id(t: dict) -> str:
-    """The same customer always gets the same account: by GSTIN, else email, else name."""
-    who = (t.get("gstin") or t.get("email") or t.get("company") or t.get("customer") or "").strip().lower()
+    """The same client always gets the same account."""
+    who = (t.get("client_id") or t.get("gstin") or t.get("email") or t.get("company") or t.get("customer") or "").strip().lower()
     slug = re.sub(r"[^a-z0-9]+", "", (t.get("company") or t.get("customer") or "").lower())[:20]
     return f"{slug or 'customer'}{hashlib.sha256(who.encode()).hexdigest()[:8]}"
 
