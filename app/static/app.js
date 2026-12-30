@@ -377,13 +377,14 @@ function simpleView(run) {
        <div style="margin-top:4px">${R.mismatch ? "These two ledgers have almost nothing in common (see the warning above)." : `Unexplained difference: <strong>${plain(S.unexplained)}</strong>. Check how the ledgers were read (step 1).`}</div></div>`;
   const left = S.left_out && S.left_out.length
     ? ` Left out because dated after that day: ${S.left_out.slice(0, 4).map(x => `${esc(x.side)} ${esc(x.ref || x.narration)} ${plain(x.amount)}`).join("; ")}.` : "";
-  const invRow = i => `<tr class="${i.status === "Paid" ? "" : "due"}"><td>${dmy(i.date)}</td><td>${esc(i.invoice)}</td><td class="num">${plain(i.amount)}</td>
+  const adv = !!(S.advance && S.advance.used);          // the column "From advance" only when an advance was used
+  const invRow = i => `<tr class="${i.status === "Paid" || i.status === "Adjusted against advance" ? "" : "due"}"><td>${dmy(i.date)}</td><td>${esc(i.invoice)}</td><td class="num">${plain(i.amount)}</td>
     <td class="num">${i.tds_pct}%</td><td class="num">${plain(i.tds)}</td><td class="num">${plain(i.after_tds)}</td><td>${dmy(i.received_on)}</td>
-    <td class="num">${plain(i.received)}</td><td class="num"><strong>${plain(i.remaining)}</strong></td><td>${esc(i.status)}</td></tr>`;
+    <td class="num">${plain(i.received)}</td>${adv ? `<td class="num">${plain(i.from_advance)}</td>` : ""}<td class="num"><strong>${plain(i.remaining)}</strong></td><td>${esc(i.status)}</td></tr>`;
   const invHead = `<tr><th>Invoice date</th><th>Invoice no.</th><th class="num">Invoice amount</th><th class="num">TDS %</th><th class="num">TDS cut</th>
-    <th class="num">Amount after TDS</th><th>Received on</th><th class="num">Received</th><th class="num">Remaining</th><th>Status</th></tr>`;
+    <th class="num">Amount after TDS</th><th>Received on</th><th class="num">Received</th>${adv ? `<th class="num">From advance</th>` : ""}<th class="num">Remaining</th><th>Status</th></tr>`;
   const totRow = t => `<tr class="total"><td>Total</td><td></td><td class="num">${plain(t.amount)}</td><td></td><td class="num">${plain(t.tds)}</td>
-    <td class="num">${plain(t.after_tds)}</td><td></td><td class="num">${plain(t.received)}</td><td class="num">${plain(t.remaining)}</td><td></td></tr>`;
+    <td class="num">${plain(t.after_tds)}</td><td></td><td class="num">${plain(t.received)}</td>${adv ? `<td class="num">${plain(t.from_advance)}</td>` : ""}<td class="num">${plain(t.remaining)}</td><td></td></tr>`;
   return `${warningsBox(R)}${swapBox(R)}${head}
   <div class="row" style="margin-bottom:16px"><a class="btn" href="/api/runs/${esc(run.id)}/report.xlsx">Download Excel (2 sheets)</a>
     <a class="small" href="/api/runs/${esc(run.id)}/report-detailed.xlsx">Detailed workbook, for checking</a></div>
@@ -403,7 +404,8 @@ function simpleView(run) {
   <div class="panel"><h2>3. Still to be received from ${cp}</h2>
     <p class="muted small">Invoice by invoice, after the TDS ${cp} cut. Only invoices with something left.</p>
     ${due ? `<div class="scroll"><table><thead>${invHead}</thead><tbody>${S.pending.map(invRow).join("")}${totRow(S.totals)}</tbody></table></div>`
-          : `<p>Nothing: every invoice is paid.</p>`}
+          : `<p>Nothing: every invoice is settled.</p>`}
+    ${S.advance_note ? `<div class="info" style="margin-top:12px">${esc(S.advance_note)}</div>` : ""}
     <details style="margin-top:10px"><summary>All invoices (${S.invoices.length})</summary>
       <div class="scroll" style="margin-top:8px"><table><thead>${invHead}</thead><tbody>${S.invoices.map(invRow).join("")}${totRow(S.all_totals)}</tbody></table></div></details>
   </div>`;

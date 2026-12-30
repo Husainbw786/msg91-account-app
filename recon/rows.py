@@ -342,6 +342,8 @@ def _new_entry(sheet: Sheet, r: int, t: Table, side: str, idx: int, date, dr: in
     e.ref = _txt(sheet, r, t, "ref")
     e.ref2 = _txt(sheet, r, t, "ref2")
     e.narration = _txt(sheet, r, t, "narration")
+    if t.meta.get("invoice_no_column") is not None:            # our invoice number, beside two other numbers
+        e.narration = " ".join(x for x in (e.narration, sheet.cell(r, t.meta["invoice_no_column"]).text) if x)
     e.account = _txt(sheet, r, t, "account")
     e.status = _txt(sheet, r, t, "status")
     tds = _paise(sheet, r, t, "tds")
