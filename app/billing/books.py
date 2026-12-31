@@ -110,12 +110,16 @@ def _invoice(t: dict, by: str, date: str, site: str) -> dict:
     return _keep(t, v, by, site)
 
 
+def _link(site: str, tid: str, key: str, what: str, number: str) -> str:
+    return f"{site}{PDF_PATH}{tid}/{key}/{what}-{re.sub(r'[^A-Za-z0-9.-]+', '-', number)}.pdf"
+
+
 def _keep(t: dict, v: dict, by: str, site: str) -> dict:
     key = (tickets.get(t["id"]).get("giddh") or {}).get("key") or secrets.token_urlsafe(24)
-    ours = f"{site}{PDF_PATH}{t['id']}/{key}/Invoice-{re.sub(r'[^A-Za-z0-9.-]+', '-', v['number'])}.pdf"
+    ours = _link(site, t["id"], key, "Invoice", v["number"])
     off = abs(v["total"] - t["amount"]) > 2         # a paisa or two is rounding of the tax
     text = f"Giddh's invoice is {rules.show(v['total'], t['currency'])}, but this request is {rules.show(t['amount'], t['currency'])}. Correct it in Giddh, then click 'Check in Giddh'." if off else None
-    return _set(t["id"], by, f"Invoice {v['number']} made in Giddh", {"invoice": {"number": v["number"], "url": ours if rules.is_link(ours) else v["url"] or t["invoice"].get("url") or ""}},
+    return _set(t["id"], by, f"Invoice {v['number']} made in Giddh", {"invoice": {"number": v["number"], "url": ours if rules.opens(ours) else v["url"] or t["invoice"].get("url") or ""}},
                 key=key, uid=v["uid"], total=v["total"], state="wrong" if off else "invoiced", step="invoice", error=text)
 
 
@@ -155,25 +159,35 @@ def record(tid: str, by: str, site: str = "") -> dict:
             if g.get("receipt"):
                 raise Refused(f"Receipt {g['receipt']} was already made, but Giddh does not count it for invoice {t['invoice']['number']}. Link the two in Giddh, then click 'Record the receipt in Giddh' again.")
             _set(tid, by, state="working", step="receipt", error=None)
-            number = giddh.pay(ent, conf, g["account"], t, g["uid"], t["invoice"]["number"], g["total"], p["received_on"], into, " ".join(filter(None, [p["gateway"], p["reference"], f"(request {tid[:8]})"])))
-            t = _set(tid, by, receipt=number)
-        return _finish(t, ent, conf, by)
+            made = giddh.pay(ent, conf, g["account"], t, g["uid"], t["invoice"]["number"], g["total"], p["received_on"], into, " ".join(filter(None, [p["gateway"], p["reference"], f"(request {tid[:8]})"])))
+            t = _set(tid, by, receipt=made["number"], receipt_uid=made["uid"])
+        return _finish(t, ent, conf, by, site)
     return _run(tid, by, steps)
 
 
-def _finish(t: dict, ent: str, conf: dict, by: str) -> dict:
+def _finish(t: dict, ent: str, conf: dict, by: str, site: str) -> dict:
     """Done only when Giddh itself shows nothing left to pay."""
     g = t["giddh"]
     left = giddh.get_invoice(ent, conf["company"], g["account"], g["uid"])["due"]
     if left > 0:
         return _set(t["id"], by, "Giddh still shows the invoice as unpaid", state="unclear", step="receipt", error=f"Giddh still shows {rules.show(left, t['currency'])} to be paid.")
-    t = _set(t["id"], by, f"Receipt {g['receipt'] + ' ' if g.get('receipt') else ''}for invoice {t['invoice']['number']} recorded in Giddh", {"status": "recorded"}, state="done", step="receipt", error=None)
-    if not tickets.invoice_emailed(t) and rules.is_link(t["invoice"].get("url") or ""):
+    t = _set(t["id"], by, f"Receipt {g['receipt'] + ' ' if g.get('receipt') else ''}for invoice {t['invoice']['number']} recorded in Giddh", {"status": "recorded", "receipt": _receipt(t, site)}, state="done", step="receipt", error=None)
+    kind = "invoice" if not tickets.invoice_emailed(t) and rules.opens(t["invoice"].get("url") or "") else "receipt" if tickets.receipt_due(t) else None
+    if kind:
         try:
-            return tickets.new_draft(t["id"], "invoice", False, by)
+            return tickets.new_draft(t["id"], kind, False, by)
         except Refused:
             pass
     return t
+
+
+def _receipt(t: dict, site: str) -> dict | None:
+    """Its number and the client's link. Without Giddh's own id (a receipt made by hand, or before this was kept) there is no link."""
+    g = t["giddh"]
+    if not g.get("receipt"):
+        return None
+    ours = _link(site, t["id"], g["key"], "Receipt", g["receipt"]) if g.get("receipt_uid") and g.get("key") else ""
+    return {"number": g["receipt"], "url": ours if rules.opens(ours) else ""}
 
 
 def recheck(tid: str, by: str, site: str = "") -> dict:
@@ -204,7 +218,7 @@ def recheck(tid: str, by: str, site: str = "") -> dict:
         if abs(v["total"] - t["amount"]) > 2:
             return _keep(t, v, by, site)
         if v["due"] <= 0 and t["status"] == "paid":
-            return _finish(t, ent, conf, by)
+            return _finish(t, ent, conf, by, site)
         return _set(tid, by, "Checked in Giddh: the invoice is there, not paid yet", total=v["total"], state="invoiced", error=None)
     except (giddh.Refused, giddh.Unclear) as exc:
         raise Refused(f"Giddh could not be checked: {exc}")
@@ -219,11 +233,12 @@ def paid_in_giddh(t: dict) -> bool:
     return giddh.get_invoice(ent, conf["company"], g["account"], g["uid"])["due"] <= 0
 
 
-def pdf(tid: str, key: str) -> bytes | None:
-    """The invoice as Giddh prints it now, for whoever has its link. Giddh's own link asks the customer to sign in. None: no such link."""
+def pdf(tid: str, key: str, name: str) -> bytes | None:
+    """The invoice, or the receipt when the name starts with it, as Giddh prints it now, for whoever has its link. Giddh's own link asks the customer to sign in. None: no such link."""
     t = tickets.get(tid)
     g = (t or {}).get("giddh") or {}
     if not g.get("uid") or not g.get("key") or not hmac.compare_digest(g["key"].encode(), key.encode()):
         return None
     ent = rules.entity_of(t)
-    return giddh.invoice_pdf(ent, g["company"], g["uid"]) if ent and g.get("company") else None
+    uid, kind = (g.get("receipt_uid"), "receipt") if name.startswith("Receipt-") else (g["uid"], "sales")
+    return giddh.pdf(ent, g["company"], uid, kind) if ent and g.get("company") and uid else None

@@ -178,13 +178,18 @@ def seen(tid: str, user: dict = Depends(user_)):
 
 
 class NewDraft(BaseModel):
-    kind: Literal["payment_link", "kyc_request", "invoice", "reminder"]
+    kind: Literal["payment_link", "kyc_request", "invoice", "receipt", "reminder"]
     to_customer: bool = False                                   # to the customer, with the salesperson in copy
 
 
 @router.post("/api/billing/tickets/{tid}/drafts")
 def draft(tid: str, body: NewDraft, user: dict = Depends(user_)):
     return _do(tickets.new_draft, tid, body.kind, body.to_customer, user["username"])
+
+
+@router.delete("/api/billing/tickets/{tid}/drafts/{did}")
+def discard(tid: str, did: str, user: dict = Depends(user_)):
+    return _do(tickets.discard, tid, did, user["username"])
 
 
 class SendIn(BaseModel):
@@ -240,12 +245,12 @@ def in_giddh(tid: str, step: Literal["invoice", "record", "recheck"], request: R
 def invoice_pdf(tid: str, key: str, name: str):
     """The invoice for the customer, without a sign-in: the address has a long random key, like the link Giddh would send."""
     try:
-        pdf = books.pdf(tid, key)
+        pdf = books.pdf(tid, key, name)
     except (giddh.Refused, giddh.Unclear):
         log.exception("billing: invoice pdf")
-        return _say("Invoice", "The invoice cannot be opened right now. Please try again in a few minutes.", 503)
+        return _say("Document", "This document cannot be opened right now. Please try again in a few minutes.", 503)
     if pdf is None:
-        return _say("Invoice not found", "This link is not valid. Please ask the accounts team for a new one.", 404)
+        return _say("Document not found", "This link is not valid. Please ask the accounts team for a new one.", 404)
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": "inline", "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"})
 
 

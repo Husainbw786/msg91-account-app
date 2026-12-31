@@ -148,6 +148,11 @@ def is_link(url: str) -> bool:
     return u.scheme == "https" and "." in (u.hostname or "") and not re.search(r"\s", url.strip())
 
 
+def opens(url: str) -> bool:
+    """A link that can go into an email: https, or this app itself while it runs on someone's own computer."""
+    return is_link(url) or (url or "").startswith("http://localhost")
+
+
 # ------------------------------------------------------------------------ what a ticket still needs
 OPEN = ("new", "link_sent", "invoice_sent")
 STATUSES = (*OPEN, "paid", "recorded", "closed")

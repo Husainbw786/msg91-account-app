@@ -276,8 +276,14 @@ def invoice_emailed(t: dict) -> bool:
     return bool(t.get("before")) or any(d["kind"] == "invoice" and d["state"] == "sent" for d in t["drafts"])
 
 
+def receipt_due(t: dict) -> bool:
+    """There is a receipt the client has not been sent yet."""
+    url = (t.get("receipt") or {}).get("url")
+    return bool(url) and t["status"] == "recorded" and not any(d["state"] == "sent" and url in d["body"] for d in t["drafts"])
+
+
 def _check_can_send(t: dict, kind: str) -> None:
-    if kind != "invoice" or t["status"] == "closed":    # the invoice also goes out after the payment
+    if kind not in ("invoice", "receipt") or t["status"] == "closed":    # these also go out after the payment
         _open(t)
     if kind in ("payment_link", "invoice") and t["status"] in rules.OPEN:
         found = rules.problems(t, settings()["entities"])
@@ -287,7 +293,9 @@ def _check_can_send(t: dict, kind: str) -> None:
         raise Refused("This customer needs the invoice before paying. Create the invoice first, then send the invoice email: it has the payment link in it too.")
     if kind == "payment_link" and not rules.is_link(t.get("link") or ""):
         raise Refused("Add the payment link first. It must start with https://")
-    if kind == "invoice" and not (t["invoice"].get("number") and rules.is_link(t["invoice"].get("url") or "")):
+    if kind == "receipt" and not (t["status"] == "recorded" and (t.get("receipt") or {}).get("url")):
+        raise Refused("There is no receipt from Giddh to send yet.")
+    if kind == "invoice" and not (t["invoice"].get("number") and rules.opens(t["invoice"].get("url") or "")):
         raise Refused("Add the invoice number and the link to the invoice first.")
     if kind == "kyc_request" and rules.kyc_ok(t):
         raise Refused("KYC is already settled for this request.")
@@ -339,6 +347,16 @@ def settle(d: dict) -> dict:
     return d
 
 
+def discard(tid: str, did: str, by: str) -> dict:
+    """An email that was written but not sent, taken away again."""
+    def fn(t):
+        d = _draft(t, did)
+        if d["state"] not in ("draft", "failed"):
+            raise Refused("This email was already sent, or is being sent now.")
+        t["drafts"] = [x for x in t["drafts"] if x["id"] != did]
+    return change(tid, fn, by)
+
+
 def _sent(t: dict, d: dict, how: str) -> str:
     d.update(state="sent", error=None, sent_at=now().isoformat())
     if d["kind"] == "invoice":
@@ -357,6 +375,8 @@ def _fill(t: dict, did: str, to: str, cc: str, body: str) -> dict:
         raise Refused("The email no longer contains the payment link.")
     if d["kind"] == "invoice" and (t["invoice"]["number"] not in body or t["invoice"]["url"] not in body):
         raise Refused("The email no longer contains the invoice number and link.")
+    if d["kind"] in ("invoice", "receipt") and t["status"] == "recorded" and (t.get("receipt") or {}).get("url") and t["receipt"]["url"] not in body:
+        raise Refused("The email no longer contains the link to the receipt.")
     d.update(to=to, cc=cc, body=body)
     return d
 
@@ -376,8 +396,10 @@ def send(tid: str, did: str, to: str, cc: str, body: str, by: str) -> dict:
         if not found:
             raise Refused("No connected mailbox received this request. Send the email yourself, then click 'I sent it myself'.")
         where["box"], where["thread"] = found
-        key, url = (t.get("giddh") or {}).get("key"), t["invoice"].get("url") or ""
-        where["attach"] = url if d["kind"] == "invoice" and key and key in url else ""
+        key = (t.get("giddh") or {}).get("key")
+        files = {"invoice": ("invoice", "receipt"), "receipt": ("receipt",)}.get(d["kind"], ())
+        urls = [(t.get(f) or {}).get("url") or "" for f in files]
+        where["attach"] = ", ".join(u for u in urls if key and key in u and u in body)
         d.update(state="sending", sent_at=now().isoformat(), sent_by=by, error=None)
 
     change(tid, start, by)
@@ -509,14 +531,14 @@ def undo(tid: str, by: str) -> dict:
 def public(t: dict, conf: dict, full: bool = False) -> dict:
     ent = rules.entity_of(t)
     open_ = t["status"] in rules.OPEN
-    out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "kyc_docs", "client_id", "new_reply", "payment", "invoice", "no_reminders", "old", "before", "billed_hint", "billed_as", "rate")}
+    out = {k: t.get(k) for k in ("id", "status", "received_at", "created_at", "updated_at", *DETAILS, "unverified", "read_by", "kyc", "kyc_docs", "client_id", "new_reply", "payment", "invoice", "receipt", "no_reminders", "old", "before", "billed_hint", "billed_as", "rate")}
     out["kyc_asked"] = not rules.kyc_ok(t) and any(d["kind"] == "kyc_request" and d["state"] == "sent" for d in t["drafts"])
     out.update(entity=ent, billed_by=conf["entities"][ent]["name"] if ent else "", problems=rules.problems(t, conf["entities"]) if open_ else [],
                reminder_due=rules.reminder_due(t, now()), subject=t["messages"][0].get("subject"), sender=t["messages"][0].get("from"),
                amount_text=rules.show(t.get("amount"), t.get("currency") or ""), unclear=any(settle(d)["state"] in ("unknown", "failed") for d in t["drafts"]))
     from . import books                             # books builds on this module
     g = books.view(t)
-    out.update(giddh={k: g.get(k) for k in ("state", "step", "error", "uid", "account", "paid")}, giddh_ready=books.linked(ent, conf), invoice_emailed=invoice_emailed(t))
+    out.update(giddh={k: g.get(k) for k in ("state", "step", "error", "uid", "account", "paid")}, giddh_ready=books.linked(ent, conf), invoice_emailed=invoice_emailed(t), receipt_due=receipt_due(t))
     out["kyc_missing"] = not rules.kyc_ok(t)
     if full:
         base, cur = conf["entities"].get(ent) or {}, t.get("currency")

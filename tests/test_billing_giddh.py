@@ -5,6 +5,7 @@ import sys
 import httpx
 import pytest
 
+from tests.fake_giddh import pdf
 from tests.test_billing import D, INDIA, MAIL, details, do, first, fresh, gmail, paid, send, tickets  # noqa: F401
 
 
@@ -295,12 +296,14 @@ def test_the_customer_opens_the_invoice_without_a_sign_in_and_gets_it_attached(c
     d = next(d for d in t["drafts"] if d["state"] == "draft")
     assert url in d["body"]
     do(client, t, f"/drafts/{d['id']}/send", **{k: d[k] for k in ("to", "cc", "body")})
-    assert gmail.sent[-1][1]["attachments"] == url
+    receipt = t["receipt"]["url"]
+    assert receipt.endswith("/Receipt-RCPT-1.pdf") and receipt in d["body"] and gmail.sent[-1][1]["attachments"] == f"{url}, {receipt}"
     monkeypatch.setattr(sys.modules["app.auth"], "AUTH_DISABLED", False)                     # nobody is signed in
     client.cookies.clear()
     path = url.removeprefix("https://billing.example")
     r = client.get(path)
-    assert (r.status_code, r.headers["content-type"], r.content) == (200, "application/pdf", b"%PDF-1.4 USD-1")
+    assert (r.status_code, r.headers["content-type"], r.content) == (200, "application/pdf", pdf("USD-1"))
+    assert client.get(receipt.removeprefix("https://billing.example")).content == pdf("RCPT-1")
     assert client.get("/api/billing").status_code == 401
     key = path.split("/")[4]
     assert client.get(path.replace(key, "x" * len(key))).status_code == 404 and client.get(path.replace(t["id"], "nope")).status_code == 404
@@ -325,3 +328,35 @@ def test_a_customer_who_needs_the_invoice_first_gets_it_with_the_payment_link(cl
     t = send(client, t, "invoice")
     text = gmail.sent[-1][1]["messageBody"]
     assert t["status"] == "invoice_sent" and "invoice USD-1" in text and "https://pay.example/150" in text and "once the payment" not in text
+
+
+# ------------------------------------------------------------------------ the receipt goes to the client too
+def test_the_receipt_goes_out_with_the_invoice(client, gmail, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("APP_URL", "https://billing.example")
+    t = paid(client, first(client, gmail), giddh=True)
+    d = next(d for d in t["drafts"] if d["state"] == "draft")
+    assert d["kind"] == "invoice" and "Invoice USD-1:" in d["body"] and "Receipt RCPT-1:" in d["body"] and t["receipt_due"] and t["receipt"]["number"] == "RCPT-1"
+    r = client.post(f"/api/billing/tickets/{t['id']}/drafts/{d['id']}/send", json={"to": d["to"], "cc": "", "body": d["body"].replace(t["receipt"]["url"], "")})
+    assert r.status_code == 409 and "receipt" in r.json()["detail"]
+    t = do(client, t, f"/drafts/{d['id']}/send", **{k: d[k] for k in ("to", "cc", "body")})
+    assert t["invoice_emailed"] and not t["receipt_due"]
+
+
+def test_invoice_first_then_the_receipt_follows_in_its_own_email(client, gmail, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("APP_URL", "https://billing.example")
+    t = send(client, do(client, first(client, gmail), "/giddh/invoice"), "invoice")
+    do(client, t, "/drafts", 409, kind="receipt")                                             # no receipt yet
+    t = paid(client, t, giddh=True)
+    d = next(d for d in t["drafts"] if d["state"] == "draft")
+    assert d["kind"] == "receipt" and "RCPT-1 for invoice USD-1" in d["body"] and t["receipt_due"]
+    t = do(client, t, f"/drafts/{d['id']}/send", **{k: d[k] for k in ("to", "cc", "body")})
+    assert gmail.sent[-1][1]["attachments"] == t["receipt"]["url"] and not t["receipt_due"]
+
+
+def test_an_email_that_was_only_written_can_be_thrown_away(client, gmail):  # noqa: F811
+    t = do(client, first(client, gmail, kyc=False), "/drafts", kind="kyc_request")
+    did = t["drafts"][0]["id"]
+    t = client.delete(f"/api/billing/tickets/{t['id']}/drafts/{did}").json()
+    assert t["drafts"] == [] and not t["kyc_asked"]
+    t = send(client, t, "kyc_request")
+    assert client.delete(f"/api/billing/tickets/{t['id']}/drafts/{t['drafts'][0]['id']}").status_code == 409

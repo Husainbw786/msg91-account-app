@@ -10,6 +10,18 @@ LINKS = {e: {"company": c, "income": "blog-inclusion", "income_name": "Blog Incl
          for e, c in zip(("IN", "UK", "UAE", "INTL"), COMPANIES)}
 
 
+def pdf(text: str) -> bytes:
+    """A small real PDF, so that a browser can show it."""
+    page = f"BT /F1 22 Tf 60 760 Td ({text}) Tj ET".encode()
+    parts = [b"<</Type/Catalog/Pages 2 0 R>>", b"<</Type/Pages/Kids[3 0 R]/Count 1>>", b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+             b"<</Length %d>>stream\n%s\nendstream" % (len(page), page), b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>"]
+    out, at = b"%PDF-1.4\n", []
+    for i, x in enumerate(parts, 1):
+        at.append(len(out))
+        out += b"%d 0 obj%s endobj\n" % (i, x)
+    return out + b"xref\n0 6\n0000000000 65535 f \n" + b"".join(b"%010d 00000 n \n" % a for a in at) + b"trailer<</Size 6/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF" % len(out)
+
+
 class FakeGiddh:
     def __init__(self):
         self.customers, self.vouchers, self.calls, self.added, self.receipts = {}, {}, [], [], []
@@ -62,7 +74,8 @@ class FakeGiddh:
         if rest[-2:] == ["vouchers", "generate"] and body["type"] == "receipt":
             return self._step("pay", lambda: self._pay(co, rest[1], body))
         if rest == ["download-file"]:
-            return {"data": base64.b64encode(f"%PDF-1.4 {self.vouchers[(co, body['uniqueName'])]['number']}".encode()).decode(), "attachments": []}
+            what = body["uniqueName"].replace("r", "RCPT-") if body["voucherType"] == "receipt" else self.vouchers[(co, body["uniqueName"])]["number"]
+            return {"data": base64.b64encode(pdf(what)).decode(), "attachments": []}
         if rest[-2:] == ["vouchers", "generate"]:
             return self._step("invoice", lambda: self._invoice(co, rest[1], body))
         if rest[0] == "accounts" and rest[-1] == "vouchers":
