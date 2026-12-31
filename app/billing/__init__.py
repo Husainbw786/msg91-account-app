@@ -10,5 +10,6 @@
   giddh_mcp.py  the way to Giddh: its MCP server, with a sign-in on Giddh's page
   books.py    a ticket's invoice and receipt in Giddh, one step at a time
   reminders.py  automatic reminders for unpaid invoices
+  table.py    the columns people read in the DB Dash table
   routes.py   the web API
 """

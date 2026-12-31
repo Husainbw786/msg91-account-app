@@ -113,6 +113,7 @@ view"; the whole workbook is fetched, so tab selection works).
 | `RECON_AI_MODEL` | Model for the Anthropic backend, default `claude-opus-5-5` |
 | `RECON_AI=off` | Switch AI off even when keys are set |
 | `STORAGE`, `DBDASH_DB_ID`, `DBDASH_AUTH_KEY`, `DBDASH_TABLE_USERS/RUNS/FILES/PROFILES/CHECKS`, `DBDASH_TABLE_RECONCILIATIONS`, `DBDASH_TABLE_PAYMENT_CHECKS` | `dbdash` keeps users, runs, files and learned formats in viaSocket Table (DB Dash) database Reconcile_app; `sqlite` keeps them in a local file. Staging and production do not share their run history |
+| `BILLING_STORAGE=dbdash` | With `STORAGE=sqlite`: only the billing data goes to DB Dash (`DBDASH_DB_ID`, `DBDASH_AUTH_KEY`, `DBDASH_TABLE_BILLING`). Existing billing data is copied once |
 | `DBDASH_TABLE_BILLING` | Billing tickets, settings and mailboxes (fields `name` and `data`). Until it is set they live in the runs table |
 | `DBDASH_TABLE_BILLING_CLIENTS`, `DBDASH_TABLE_BILLING_LINKS` | Clients with their KYC; payment links. Until they are set these live in the billing table |
 | `GIDDH_MCP_URL` | Giddh's MCP server, default `https://mcp.giddh.com/mcp` |
