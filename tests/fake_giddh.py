@@ -11,7 +11,7 @@ LINKS = {e: {"company": c, "income": "blog-inclusion", "income_name": "Blog Incl
 
 class FakeGiddh:
     def __init__(self):
-        self.customers, self.vouchers, self.calls = {}, {}, []
+        self.customers, self.vouchers, self.calls, self.added = {}, {}, [], []
         self.fail = {}                              # "invoice" / "pay" -> exception to raise; ("invoice", "after") does the work first
         self.ignore_tax = False
 
@@ -30,6 +30,8 @@ class FakeGiddh:
     def request(self, entity, method, path, params=None, body=None):
         p = [unquote(x) for x in path.strip("/").split("/")]
         p = p[1:] if p[0] in ("v2", "v4") else p
+        if p[0] == "users":
+            return [{"uniqueName": c, "name": n, "branchCount": 1} for c, (n, _) in COMPANIES.items()] if p[1] == "owner@demo.example" else []
         assert p[0] == "company"
         if p[1] not in COMPANIES:
             raise giddh.Refused("Please make sure company exist and you have appropriate permissions.", 404)
@@ -41,13 +43,17 @@ class FakeGiddh:
             row = lambda u, n, *g: {"uniqueName": u, "name": n, "parentGroups": [{"uniqueName": x} for x in g]}
             return {"totalPages": 1, "results": [row("blog-inclusion", "Blog Inclusion", "revenuefromoperations"), row("stripe", "Stripe", "currentassets", "bankaccounts"),
                                                  row("razorpay", "Razorpay", "currentassets", "bankaccounts"), row("paypal", "PayPal", "currentassets"), row("bank", "Bank", "bankaccounts"),
-                                                 row("someone", "Some Customer", "currentassets", "sundrydebtors"), row("rent", "Rent", "indirectexpenses")]}
+                                                 row("someone", "Some Customer", "currentassets", "sundrydebtors"), row("rent", "Rent", "indirectexpenses"),
+                                                 row("taxonexport", "Tax On Export", "currentassets", "taxonexport"), *(row(u, n, "currentassets", "bankaccounts") for c, u, n in self.added if c == co)]}
         if rest == ["tax"]:
             return [{"uniqueName": "gst18", "name": "GST 18", "taxDetail": [{"date": "01-04-2026", "taxValue": 18}]}] if cur == "INR" else []
         if rest[:1] == ["accounts"] and len(rest) == 2:
             if (co, rest[1]) not in self.customers:
                 raise giddh.Refused("Please make sure account exist", 404)
             return self.customers[(co, rest[1])]
+        if rest[:2] == ["groups", "bankaccounts"]:
+            self.added.append((co, body["uniqueName"], body["name"]))
+            return {"uniqueName": body["uniqueName"]}
         if rest[0] == "groups":
             return self._step("customer", lambda: self.customers.setdefault((co, body["uniqueName"]), body))
         if rest[-2:] == ["vouchers", "generate"]:

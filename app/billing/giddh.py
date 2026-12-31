@@ -17,6 +17,7 @@ from . import giddh_mcp, rules
 
 DEBTORS = "sundrydebtors"
 V2 = {"voucherVersion": 2}
+NOT_MONEY = {"taxonexport", "taxonadvance", "reversecharge"}       # current assets of every Giddh company that no payment arrives in
 
 
 class Refused(RuntimeError):
@@ -96,6 +97,18 @@ def company(entity: str, unique: str) -> dict:
             "invoices_left": (b.get("subscription") or {}).get("invoicesRemaining")}
 
 
+def companies(entity: str, login: str) -> list[dict]:
+    """The companies a Giddh login can open. login: its email address, which is how Giddh names a user."""
+    b = request(entity, "GET", f"/users/{quote(login, safe='')}/v2/companies") or []
+    return [{"unique": c.get("uniqueName"), "name": c.get("name")} for c in b if isinstance(c, dict) and c.get("uniqueName")]
+
+
+def add_money_account(entity: str, unique: str, name: str, currency: str) -> None:
+    """A bank account in the company's books, for the money that comes through one gateway."""
+    request(entity, "POST", f"/v2{_co(unique)}/groups/bankaccounts/accounts", body={
+        "name": name, "uniqueName": re.sub(r"[^a-z0-9]+", "", name.lower()), "openingBalanceType": "DEBIT", "openingBalance": 0, "currency": currency})
+
+
 def choices(entity: str, unique: str) -> dict:
     """What can be picked in the settings: income accounts, accounts money arrives in, and taxes. Customers are left out."""
     income, money = [], []
@@ -105,6 +118,8 @@ def choices(entity: str, unique: str) -> dict:
             groups, row = {g.get("uniqueName") for g in a.get("parentGroups") or []}, {"unique": a.get("uniqueName"), "name": a.get("name")}
             if groups & {"revenuefromoperations", "otherincome"}:
                 income.append(row)
+            elif a.get("uniqueName") in NOT_MONEY:
+                continue
             elif groups & {"bankaccounts", "cash"} or ("currentassets" in groups and DEBTORS not in groups):
                 money.append(row)
         if page >= (b.get("totalPages") or 1):
