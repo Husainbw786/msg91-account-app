@@ -368,7 +368,8 @@ function plain(v) {                                          // a number with a 
 function simpleView(run) {
   const R = run.result, S = R.simple, cp = esc(run.counterparty), b = S.balances;
   const ok = Math.abs(S.unexplained) < 0.005 && !R.mismatch;
-  const due = S.pending.length;
+  const count = S.counts || { all: S.invoices.length, pending: S.pending.length };   // invoices; the tables list each entry
+  const due = count.pending;
   const head = ok
     ? `<div class="tile ok" style="padding:18px 20px;margin-bottom:16px"><div style="font-size:20px;font-weight:700">✓ Reconciled</div>
        <div style="margin-top:4px">The two books differ by <strong>${plain(b.difference)}</strong>, and every rupee of it is explained in part 2.
@@ -378,12 +379,13 @@ function simpleView(run) {
   const left = S.left_out && S.left_out.length
     ? ` Left out because dated after that day: ${S.left_out.slice(0, 4).map(x => `${esc(x.side)} ${esc(x.ref || x.narration)} ${plain(x.amount)}`).join("; ")}.` : "";
   const adv = !!(S.advance && S.advance.used);          // the column "From advance" only when an advance was used
-  const invRow = i => `<tr class="${i.status === "Paid" || i.status === "Adjusted against advance" ? "" : "due"}"><td>${dmy(i.date)}</td><td>${esc(i.invoice)}</td><td class="num">${plain(i.amount)}</td>
+  const ent = S.invoices.some(i => i.entry_no);         // Walkover's entry number tells rows with one invoice number apart
+  const invRow = i => `<tr class="${i.status === "Paid" || i.status === "Adjusted against advance" ? "" : "due"}"><td>${dmy(i.date)}</td><td>${esc(i.invoice)}</td>${ent ? `<td>${esc(i.entry_no)}</td>` : ""}<td class="num">${plain(i.amount)}</td>
     <td class="num">${i.tds_pct}%</td><td class="num">${plain(i.tds)}</td><td class="num">${plain(i.after_tds)}</td><td>${dmy(i.received_on)}</td>
-    <td class="num">${plain(i.received)}</td>${adv ? `<td class="num">${plain(i.from_advance)}</td>` : ""}<td class="num"><strong>${plain(i.remaining)}</strong></td><td>${esc(i.status)}</td></tr>`;
-  const invHead = `<tr><th>Invoice date</th><th>Invoice no.</th><th class="num">Invoice amount</th><th class="num">TDS %</th><th class="num">TDS cut</th>
+    <td class="num">${plain(i.received)}${i.of_payment && i.received ? `<div class="muted small">part of ${plain(i.of_payment)}</div>` : ""}</td>${adv ? `<td class="num">${plain(i.from_advance)}</td>` : ""}<td class="num"><strong>${plain(i.remaining)}</strong></td><td>${esc(i.status)}</td></tr>`;
+  const invHead = `<tr><th>Invoice date</th><th>Invoice no.</th>${ent ? `<th>Entry no.</th>` : ""}<th class="num">Invoice amount</th><th class="num">TDS %</th><th class="num">TDS cut</th>
     <th class="num">Amount after TDS</th><th>Received on</th><th class="num">Received</th>${adv ? `<th class="num">From advance</th>` : ""}<th class="num">Remaining</th><th>Status</th></tr>`;
-  const totRow = t => `<tr class="total"><td>Total</td><td></td><td class="num">${plain(t.amount)}</td><td></td><td class="num">${plain(t.tds)}</td>
+  const totRow = t => `<tr class="total"><td>Total</td><td></td>${ent ? `<td></td>` : ""}<td class="num">${plain(t.amount)}</td><td></td><td class="num">${plain(t.tds)}</td>
     <td class="num">${plain(t.after_tds)}</td><td></td><td class="num">${plain(t.received)}</td>${adv ? `<td class="num">${plain(t.from_advance)}</td>` : ""}<td class="num">${plain(t.remaining)}</td><td></td></tr>`;
   return `${warningsBox(R)}${swapBox(R)}${head}
   <div class="row" style="margin-bottom:16px"><a class="btn" href="/api/runs/${esc(run.id)}/report.xlsx">Download Excel (2 sheets)</a>
@@ -406,7 +408,7 @@ function simpleView(run) {
     ${due ? `<div class="scroll"><table><thead>${invHead}</thead><tbody>${S.pending.map(invRow).join("")}${totRow(S.totals)}</tbody></table></div>`
           : `<p>Nothing: every invoice is settled.</p>`}
     ${S.advance_note ? `<div class="info" style="margin-top:12px">${esc(S.advance_note)}</div>` : ""}
-    <details style="margin-top:10px"><summary>All invoices (${S.invoices.length})</summary>
+    <details style="margin-top:10px"><summary>All invoices (${count.all}${S.invoices.length > count.all ? ` invoices, ${S.invoices.length} entries` : ""})</summary>
       <div class="scroll" style="margin-top:8px"><table><thead>${invHead}</thead><tbody>${S.invoices.map(invRow).join("")}${totRow(S.all_totals)}</tbody></table></div></details>
   </div>`;
 }
@@ -656,7 +658,7 @@ function checkBadge(c) {
   return `<span class="badge amber">${c.summary ? c.summary.open : "?"} remaining</span>`;
 }
 
-const PAY_STATUS = { matched: "Matched", paid_full: "Paid in full", unpaid: "Not paid", short: "Short paid", excess: "Excess paid" };
+const PAY_STATUS = { matched: "Matched", paid_full: "Paid in full", unpaid: "Not paid", short: "Short paid", excess: "Excess paid", advance: "Adjusted against advance" };
 
 async function renderCheck(id) {
   let c;
@@ -678,15 +680,15 @@ async function renderCheck(id) {
     html += `<div class="tile ok" style="padding:28px;text-align:center">
       <div style="font-size:40px;line-height:1">✓</div>
       <div style="font-size:22px;font-weight:700;margin-top:8px">All payments reconciled</div>
-      <div class="small" style="margin-top:6px">${S.invoices} invoices · every payment matches its invoice less TDS. Remaining: ${money(0)}</div>
+      <div class="small" style="margin-top:6px">${S.invoices} invoices · ${S.advance ? `${S.advance} paid short and settled from the opening advance (${plain(S.advance_used / 100)}); the others match` : "every payment matches its invoice"} less TDS. Remaining: ${money(0)}</div>
       ${noTdsNote(R)}
-      <div style="margin-top:18px">${dl}</div></div>${ledgerNotes(R)}`;
+      <div style="margin-top:18px">${dl}</div></div>${allInvoices(R)}${ledgerNotes(R)}`;
     $app.innerHTML = html; bindCheck(c); return;
   }
   const open = R.rows.filter(x => x.remaining !== 0);
   html += `<div class="tiles">
       <div class="tile"><div class="k">Invoices</div><div class="v">${S.invoices}</div></div>
-      <div class="tile"><div class="k">Matched (2%: ${S.matched_2} · 10%: ${S.matched_10}${S.paid_full ? ` · no TDS: ${S.paid_full}` : ""})</div><div class="v">${S.invoices - S.open}</div></div>
+      <div class="tile"><div class="k">Matched (2%: ${S.matched_2} · 10%: ${S.matched_10}${S.paid_full ? ` · no TDS: ${S.paid_full}` : ""}${S.advance ? ` · from advance: ${S.advance}` : ""})</div><div class="v">${S.invoices - S.open}</div></div>
       <div class="tile ${S.open ? "bad" : "ok"}"><div class="k">Remaining (${S.open} invoice${S.open === 1 ? "" : "s"})</div><div class="v">${money(S.remaining_total / 100)}</div></div>
     </div>`;
   html += ledgerNotes(R);
@@ -694,14 +696,34 @@ async function renderCheck(id) {
   if (S.paid_full) html += `<div class="panel">${noTdsNote(R)}</div>`;
   if (open.length) html += `<div class="panel"><div class="row"><h2 style="margin:0">Invoices with an amount remaining</h2><div class="spacer"></div>${dl}</div>
     <div class="scroll" style="margin-top:12px"><table><thead><tr><th>Row</th><th>Invoice</th><th>Date</th><th class="num">Invoice amount</th><th class="num">Expected (less TDS)</th><th class="num">Payment</th><th>Paid on</th><th class="num">Remaining</th><th>Result</th></tr></thead><tbody>
-    ${open.map(x => `<tr><td>${x.row}</td><td>${esc(x.invoice_no)}</td><td>${dmy(x.invoice_date)}</td><td class="num">${money(x.invoice / 100)}</td>
+    ${open.map(x => `<tr><td>${x.row}</td><td>${esc(x.invoice_no)}${x.entry_no ? `<div class="muted small">entry ${esc(x.entry_no)}</div>` : ""}</td><td>${dmy(x.invoice_date)}</td><td class="num">${money(x.invoice / 100)}</td>
       <td class="num">${money(x.expected / 100)} <span class="muted small">(${esc(x.rate)})</span></td><td class="num">${x.payment ? money(x.payment / 100) : ""}</td>
       <td>${dmy(x.received_date)}</td><td class="num"><strong>${money(x.remaining / 100)}</strong></td>
       <td class="small"><span class="badge ${x.status === "unpaid" ? "grey" : "amber"}">${esc(PAY_STATUS[x.status])}</span> ${esc(x.note)}</td></tr>`).join("")}
     </tbody></table></div></div>`;
   else html += `<div class="panel row">${dl}</div>`;
+  if (R.confidence !== "red") html += allInvoices(R);
   $app.innerHTML = html;
   bindCheck(c);
+}
+
+// Every invoice, the paid ones too, in the same columns as the two-party page. Amounts in the result are paise;
+// the TDS is what the payment implies (invoice less the amount expected), since only Walkover's ledger is read.
+const PAID_STATUS = { ...PAY_STATUS, matched: "Paid", paid_full: "Paid, no TDS cut" };
+function allInvoices(R) {
+  if (!R.rows.length) return "";
+  const sum = f => R.rows.reduce((t, x) => t + f(x), 0) / 100;
+  const n = (R.summary || {}).invoices || R.rows.length, ent = R.rows.some(x => x.entry_no);
+  const adv = R.rows.some(x => x.from_advance);         // the column only when an advance was used, as on the two-party page
+  const row = x => `<tr class="${x.remaining ? "due" : ""}"><td>${dmy(x.invoice_date)}</td><td>${esc(x.invoice_no)}</td>${ent ? `<td>${esc(x.entry_no)}</td>` : ""}<td class="num">${plain(x.invoice / 100)}</td>
+    <td class="num">${esc(x.rate)}</td><td class="num">${plain((x.invoice - x.expected) / 100)}</td><td class="num">${plain(x.expected / 100)}</td><td>${dmy(x.received_date)}</td>
+    <td class="num">${plain((x.payment || 0) / 100)}${x.of_payment && x.payment ? `<div class="muted small">part of ${plain(x.of_payment / 100)}</div>` : ""}</td>${adv ? `<td class="num">${plain((x.from_advance || 0) / 100)}</td>` : ""}<td class="num"><strong>${plain(x.remaining / 100)}</strong></td><td>${esc(PAID_STATUS[x.status])}</td></tr>`;
+  return `<div class="panel" style="margin-top:16px"><details open><summary><strong>All invoices (${n}${R.rows.length > n ? ` invoices, ${R.rows.length} entries` : ""})</strong></summary>
+    <div class="scroll" style="margin-top:8px"><table><thead><tr><th>Invoice date</th><th>Invoice no.</th>${ent ? `<th>Entry no.</th>` : ""}<th class="num">Invoice amount</th><th class="num">TDS %</th><th class="num">TDS cut</th>
+      <th class="num">Amount after TDS</th><th>Received on</th><th class="num">Received</th>${adv ? `<th class="num">From advance</th>` : ""}<th class="num">Remaining</th><th>Status</th></tr></thead><tbody>${R.rows.map(row).join("")}
+      <tr class="total"><td>Total</td><td></td>${ent ? `<td></td>` : ""}<td class="num">${plain(sum(x => x.invoice))}</td><td></td><td class="num">${plain(sum(x => x.invoice - x.expected))}</td>
+        <td class="num">${plain(sum(x => x.expected))}</td><td></td><td class="num">${plain(sum(x => x.payment || 0))}</td>${adv ? `<td class="num">${plain(sum(x => x.from_advance || 0))}</td>` : ""}<td class="num">${plain(sum(x => x.remaining))}</td><td></td></tr></tbody></table></div>
+    <p class="muted small" style="margin:8px 0 0">TDS is worked out from the payments: only Walkover's ledger was read, so the customer has not confirmed it. Differences of ₹2 or less count as paid.</p></details></div>`;
 }
 
 // A ledger file (receipts on their own rows): say how the receipts were applied, and what was left aside.

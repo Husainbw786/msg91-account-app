@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Optional
 
 from .grid import AMOUNT, DATE, EMPTY, Cell, Sheet, load
@@ -126,13 +126,17 @@ class Row:
     payment: Optional[int] = None
     remaining_sheet: Optional[int] = None
     # results
-    status: str = ""                          # matched | paid_full | unpaid | short | excess
+    status: str = ""                          # matched | paid_full | advance | unpaid | short | excess
     rate: str = ""                            # 2% / 10% / 0%
     expected: Optional[int] = None
     remaining: int = 0
     note: str = ""
     # ledger files only
     is_opening: bool = False
+    entry_no: str = ""                        # the voucher's own entry number, when the ledger has one
+    parts: list = field(default_factory=list) # vouchers joined under this number: [row, entry no., amount] each
+    of_payment: int = 0                       # split rows: what was received on the whole invoice
+    from_advance: int = 0                     # taken from the advance the customer had when the ledger opens
     applied: list = field(default_factory=list)   # receipts / credit notes applied to this invoice
 
 
@@ -303,6 +307,8 @@ class Check:
     confidence: str
     mapped_by: str                            # rules | ai | you
     notes: list = field(default_factory=list)
+    advance: Optional[dict] = None            # ledger files: opening / paid_back / used / left, in paise
+    summary: Optional[dict] = None            # counts per invoice, taken before the rows are split per entry
 
 
 def _evaluate(sheet: Sheet, header: int, cols: dict):
@@ -318,7 +324,7 @@ def analyse(path: str, sheet_name: Optional[str] = None, override: Optional[dict
         raise ValueError("the file has no sheets")
     names = [s.name for s in sheets]
     candidates = [s for s in sheets if s.name == sheet_name] or sheets
-    notes = []
+    notes, opened, back = [], 0, 0
     if override:                               # columns chosen by the user
         sheet = candidates[0]
         header = int(override.get("header_row", 1)) - 1
@@ -349,6 +355,7 @@ def analyse(path: str, sheet_name: Optional[str] = None, override: Optional[dict
                 header, cols, rows, total, checks = (lg.header_row or 1) - 1, {}, lg.rows, None, []
                 conf, mapped = lg.confidence, "ledger"
                 notes += lg.notes
+                opened, back = lg.advance, lg.paid_back
                 checks = [{"name": "Ledger proven by its own balances and totals", "ok": conf == "green",
                            "detail": "running balance / column totals / closing balance, as in the reconciliation"}]
         if conf != "green" and ai is not None and mapped != "ledger":  # one AI call, only when rules cannot prove
@@ -366,6 +373,11 @@ def analyse(path: str, sheet_name: Optional[str] = None, override: Optional[dict
         check_row(x)
         if x.applied:
             x.note += " · " + "; ".join(x.applied)
+    advance = use_advance(rows, opened, back) if opened else None
+    if advance:
+        notes.append(advance_note(advance))
+    counts = summary(rows)
+    rows = [y for x in rows for y in split_row(x)]
     columns = []
     if header is not None and header < sheet.nrows:
         for c in range(sheet.ncols):
@@ -377,7 +389,7 @@ def analyse(path: str, sheet_name: Optional[str] = None, override: Optional[dict
             columns.append({"col": c, "letter": col_letter(c), "label": h.text, "samples": samples})
     return Check(sheet=sheet.name, sheets=names, header_row=header + 1 if header is not None else None, cols=cols,
                  columns=columns, rows=rows, total_row=(total + 1) if total is not None else None, checks=checks,
-                 confidence=conf, mapped_by=mapped, notes=notes)
+                 confidence=conf, mapped_by=mapped, notes=notes, advance=advance, summary=counts)
 
 
 # ----------------------------------------------------------------------------------------------- ledger files
@@ -429,6 +441,102 @@ class _Ledgerish:
     header_row: Optional[int]
     sheet: str
     confidence: str
+    advance: int = 0                          # the customer's advance when the ledger opens (paise)
+    paid_back: int = 0                        # what Walkover paid back to the customer
+
+
+def paid_back(led, sign: int = 1) -> int:
+    """Money that went back to the customer (Walkover's books: a payment on the debit side; sign -1 mirrors it)."""
+    from .classify import PAYMENT, REFUND
+    return sum(max(sign * (e.dr - e.cr), 0) for e in led.entries if e.kind in (PAYMENT, REFUND))
+
+
+def spread_advance(available: int, shorts: list[int]) -> list[int]:
+    """How much of the advance each short payment takes, first come first served (the caller sorts oldest first).
+    The one rule for the two-party page (recon/simple.py) and the payment check."""
+    takes = []
+    for s in shorts:
+        takes.append(max(min(available, s), 0))
+        available -= takes[-1]
+    return takes
+
+
+def use_advance(rows: list[Row], opened: int, back: int) -> dict:
+    """Settle short-paid invoices, oldest first, from the advance the customer had when the ledger opens, less what
+    was paid back. An invoice with no payment at all is left alone, as on the two-party page. Only Walkover's books
+    are read here, so the customer has not confirmed the advance (the two-party page uses the smaller of the two)."""
+    todo = sorted((x for x in rows if x.status == "short"), key=lambda x: x.invoice_date or "")
+    available = max(opened - back, 0)
+    for x, take in zip(todo, spread_advance(available, [x.remaining for x in todo])):
+        if not take:
+            continue
+        x.from_advance, x.remaining = take, x.remaining - take
+        if x.remaining <= TOL:
+            x.status, x.remaining = "advance", 0
+            x.note += f" · settled from the opening advance: {take / 100:,.2f}"
+        else:
+            x.note += f" · {take / 100:,.2f} taken from the opening advance, {x.remaining / 100:,.2f} still due"
+    used = sum(x.from_advance for x in rows)
+    return {"opening": opened, "paid_back": back, "used": used, "left": available - used}
+
+
+def advance_note(a: dict) -> str:
+    start = f"Opening balance is a credit of {a['opening'] / 100:,.2f} (the customer's advance or excess)"
+    if a["paid_back"]:
+        start += f", less {a['paid_back'] / 100:,.2f} paid back"
+    if not a["used"]:
+        return start + "; not used, because no invoice was paid short or nothing of it is left."
+    return (start + f". {a['used'] / 100:,.2f} of it is used on invoices paid short, oldest first; {a['left'] / 100:,.2f} "
+            f"is left. Only Walkover's ledger was read, so confirm the advance with the customer.")
+
+
+# Vouchers with the same number and date are one invoice to the customer, who pays them together: they are matched as
+# one, then shown as one row each. The payment (then the advance) fills them in ledger order, so a shortage lands on
+# the last ones; the ledger does not say which was left unpaid.
+def split_invoice(parts: list, invoice: int, after: int, paid: int, advance: int, remaining: int) -> list[dict]:
+    """One dict per voucher (row, entry_no, amount, after, received, from_advance, remaining), in paise, adding up to
+    the invoice's own figures. remaining 0 means the invoice is settled, whatever paise are left by rounding."""
+    amounts = [p[2] for p in parts]
+    cut = sum(amounts) - invoice                          # a credit note: off the voucher of that amount, else the largest
+    for i in sorted(range(len(amounts)), key=lambda i: (amounts[i] != cut, -amounts[i])):
+        take = min(cut, amounts[i])
+        amounts[i], cut = amounts[i] - take, cut - take
+    tds = [round((invoice - after) * a / invoice) if invoice else 0 for a in amounts]
+    tds[amounts.index(max(amounts))] += invoice - after - sum(tds)
+    out = []
+    for i, (p, a, t) in enumerate(zip(parts, amounts, tds)):
+        due, last = a - t, i == len(parts) - 1
+        got = paid if last and paid > due else min(due, paid)     # anything paid in excess stays on the last one
+        adv = min(max(due - got, 0), advance)
+        paid, advance = paid - got, advance - adv
+        out.append({"row": p[0], "entry_no": p[1], "amount": a, "after": due, "received": got, "from_advance": adv,
+                    "remaining": due - got - adv if remaining else 0})
+    return out
+
+
+def split_row(x: Row) -> list[Row]:
+    """The payment check's row for an invoice, one per voucher."""
+    if len(x.parts) < 2 or x.invoice <= 0:
+        return [x]
+    out = []
+    pieces = split_invoice(x.parts, x.invoice, x.expected, x.payment or 0, x.from_advance, x.remaining)
+    for i, p in enumerate(pieces, 1):
+        rem = p["remaining"]
+        status = (("advance" if p["from_advance"] else x.status if x.status in ("matched", "paid_full") else "matched")
+                  if rem == 0 else "excess" if rem < 0 else "short" if p["received"] or p["from_advance"] else "unpaid")
+        out.append(replace(x, row=p["row"], entry_no=p["entry_no"], invoice=p["amount"], expected=p["after"],
+                           payment=p["received"] or None, from_advance=p["from_advance"], remaining=rem, status=status,
+                           received_date=x.received_date if p["received"] else None, of_payment=x.payment or 0, parts=[],
+                           note=f"Entry {i} of {len(pieces)} with this invoice number. Together: {x.note}"))
+    return out
+
+
+def _parts(e, numbered: bool) -> list:
+    """The vouchers inside a ledger entry; the entry itself when it is a single one."""
+    net = e.dr - e.cr
+    if len(e.parts) > 1 and sum(p[2] for p in e.parts) == net:
+        return [[p[0], p[1] if numbered else "", p[2]] for p in e.parts]
+    return [[e.rows[0], e.ref2 if numbered else "", net]]
 
 
 def ledger_rows(led) -> tuple[list[Row], list[str]]:
@@ -437,10 +545,15 @@ def ledger_rows(led) -> tuple[list[Row], list[str]]:
     from .classify import CN, INVOICE, PAYMENT, REFUND, TDS
     invoices = [e for e in led.entries if e.kind == INVOICE and e.dr > e.cr]
     receipts = [e for e in led.entries if e.kind in (PAYMENT, REFUND) and e.cr > e.dr]
-    notes = [f"Read as a ledger: invoices and receipts are separate rows ({len(invoices)} invoice lines, "
+    t0 = led.tables[0] if led.tables else None
+    label = t0.labels.get(t0.roles.get("ref2"), "") if t0 else ""
+    numbered = bool(re.search(r"entry|vch|voucher|doc", str(label), re.I))   # else ref2 is some other reference
+    lines = sum(len(_parts(e, numbered)) for e in invoices)
+    notes = [f"Read as a ledger: invoices and receipts are separate rows ({lines} invoice lines, "
              f"{len(receipts)} receipts). Each receipt is applied to the invoice(s) it pays."]
 
-    # one row per invoice: lines with the same number on the same day are one invoice (an add-on raised with it)
+    # one row per invoice: lines with the same number on the same day are one invoice (an add-on raised with it);
+    # Row.parts keeps each of them, to list them separately once the payments are matched (split_invoice)
     groups: dict = {}
     for e in invoices:
         # without a number (an export with no voucher-number column), the lines of one day are one invoice: a sale and
@@ -451,7 +564,9 @@ def ledger_rows(led) -> tuple[list[Row], list[str]]:
         rows.append(Row(row=(led.tables[0].header_row + 2) if led.tables else 1, invoice_no="Opening balance",
                         invoice=led.opening, is_opening=True))
     for (ref, d), es in sorted(groups.items(), key=lambda kv: (kv[0][1] or dt.date.min, kv[1][0].idx)):
-        rows.append(Row(row=es[0].rows[0], invoice_no=ref if not ref.startswith("#") else "",
+        parts = [p for e in es for p in _parts(e, numbered)]
+        rows.append(Row(row=es[0].rows[0], invoice_no=ref if not ref.startswith("#") else "", parts=parts,
+                        entry_no=parts[0][1],
                         invoice_date=d.isoformat() if d else None, invoice=sum(e.dr - e.cr for e in es)))
     # credit notes against an invoice reduce that invoice
     by_no = {x.invoice_no: x for x in rows if x.invoice_no}
@@ -557,9 +672,6 @@ def ledger_rows(led) -> tuple[list[Row], list[str]]:
     if tds_booked:
         notes.append(f"TDS booked in the ledger (e.g. from 26AS): {tds_booked / 100:,.2f}. The check expects TDS per "
                      f"invoice instead, so this is not applied to any invoice.")
-    if led.opening and led.opening < 0:
-        notes.append(f"Opening balance is a credit of {-led.opening / 100:,.2f} (customer's advance or excess); not "
-                     f"applied to invoices.")
     refunds = [e for e in led.entries if e.kind in (PAYMENT, REFUND) and e.dr > e.cr]
     if refunds:
         notes.append("Paid back to the customer: " + ", ".join(f"{e.ref or e.narration[:20]} "
@@ -582,7 +694,8 @@ def read_ledger(path: str, sheet_name: Optional[str] = None) -> Optional[_Ledger
         return None
     rows, notes = ledger_rows(led)
     t0 = led.tables[0] if led.tables else None
-    return _Ledgerish(True, rows, notes, (t0.header_row + 1) if t0 else None, led.sheet, led.confidence)
+    return _Ledgerish(True, rows, notes, (t0.header_row + 1) if t0 else None, led.sheet, led.confidence,
+                      max(-(led.opening or 0), 0), paid_back(led))
 
 
 def summary(rows: list[Row]) -> dict:
@@ -591,6 +704,7 @@ def summary(rows: list[Row]) -> dict:
     return {"invoices": len(rows), "matched_2": sum(1 for x in by("matched") if x.rate == "2%"),
             "matched_10": sum(1 for x in by("matched") if x.rate == "10%"), "paid_full": len(by("paid_full")),
             "unpaid": len(by("unpaid")), "short": len(by("short")), "excess": len(by("excess")),
+            "advance": len(by("advance")), "advance_used": sum(x.from_advance for x in rows),
             "open": len(open_rows), "remaining_total": sum(x.remaining for x in rows),
             "invoice_total": sum(x.invoice for x in rows), "payment_total": sum(x.payment or 0 for x in rows),
             "all_clear": bool(rows) and not open_rows}
@@ -598,7 +712,7 @@ def summary(rows: list[Row]) -> dict:
 
 # ----------------------------------------------------------------------------------------------- output file
 STATUS_TEXT = {"matched": "Matched", "paid_full": "Matched, full amount paid", "unpaid": "Not paid",
-               "short": "Short paid", "excess": "Excess paid"}
+               "short": "Short paid", "excess": "Excess paid", "advance": "Adjusted against advance"}
 
 
 def write_output(src: str, ext: str, chk: "Check | dict", out: str) -> None:
@@ -652,4 +766,4 @@ def write_output(src: str, ext: str, chk: "Check | dict", out: str) -> None:
 def as_dict(c: Check) -> dict:
     return {"sheet": c.sheet, "sheets": c.sheets, "header_row": c.header_row, "cols": c.cols, "columns": c.columns,
             "rows": [x.__dict__ for x in c.rows], "total_row": c.total_row, "checks": c.checks,
-            "confidence": c.confidence, "mapped_by": c.mapped_by, "notes": c.notes, "summary": summary(c.rows)}
+            "confidence": c.confidence, "mapped_by": c.mapped_by, "notes": c.notes, "advance": c.advance, "summary": c.summary or summary(c.rows)}

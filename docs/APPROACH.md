@@ -293,6 +293,11 @@ The page and the main Excel download are in the accounts team's own format, thre
    amount after TDS, received on, received, remaining, status. The TDS cut is what the customer actually deducted
    (booked net, or booked gross with its own TDS journal against the invoice); receipts are applied as in the
    payment check (exact receipts first). Every invoice is listed too, the paid ones included.
+   **Same invoice number**: vouchers with the same number and date are matched as one invoice (the customer books and
+   pays them together) and then listed one row each, with Walkover's entry number. The payment, then any advance,
+   fills them in ledger order, so a shortage lands on the last ones: that order is our rule, the ledgers do not say
+   which voucher was left unpaid. "Part of payment" is the real receipt. Counts are of invoices, not rows. The
+   payment check does the same (paycheck.split_invoice).
    **Opening advance**: if the customer had an advance when the ledgers open, invoices it later paid short are
    settled from it, oldest first ("Adjusted against advance", column "From advance"). The limit is the smaller of the
    advances in the two books, less anything paid back. An invoice with no payment at all stays "Not paid". The
@@ -357,7 +362,11 @@ skipped.
    cannot shift every later receipt. Then each remaining receipt, oldest first: exactly what is left on a part-paid
    invoice; else several invoices it pays together (up to 4); else one invoice it pays up to 10% short (a part
    payment); else the oldest open invoices, any excess staying on the last one it reached. Credit notes reduce the invoice they name. TDS booked from
-   26AS, an opening credit and refunds are listed in the notes, not applied.
+   26AS and refunds are listed in the notes, not applied. An opening credit (the customer's advance), less anything
+   paid back, settles invoices paid short, oldest first, by the same rule as the two-party page ("Adjusted against
+   advance"); an invoice with no payment stays "Not paid". Only Walkover's ledger is read here, so its full figure is
+   used and a note asks to confirm it; the two-party page is limited to the smaller of the two books' advances, so
+   the two pages can differ when the books disagree. The page lists every invoice, the paid ones too.
 
 ### 4.2 The check on each invoice (maths only)
 

@@ -92,3 +92,41 @@ def test_excel_shows_the_advance_only_when_it_was_used(tmp_path):
     assert any(r[0] == s["advance_note"] for r in main)
     s, _ = _run(tmp_path, {"250405-11": 116000}, 0, 0)
     assert "From advance" not in str(sheets(s))
+
+
+# ------------------------------------------------------------------------------------- the payment check, same rule
+def _both(tmp_path, paid, adv, **k):
+    """The same ledgers through both pages: {invoice: (from advance, remaining, settled by it)} must be equal."""
+    from recon import paycheck
+    _, two = _run(tmp_path, paid, adv, adv, **k)
+    chk = paycheck.analyse(str(tmp_path / "w.csv"))
+    assert chk.mapped_by == "ledger"
+    one = {x.invoice_no: (x.from_advance / 100, x.remaining / 100, x.status == "advance") for x in chk.rows}
+    assert one == {n: (a, r, st == ADJUSTED) for n, (a, r, st) in two.items() if n != "Opening balance"}
+    return chk
+
+
+@pytest.mark.parametrize("adv", [0, 6000, 18000, 30000])
+def test_payment_check_uses_the_advance_like_the_two_party_page(tmp_path, adv):
+    chk = _both(tmp_path, {"250405-11": 106000, "250505-12": 217000}, adv)
+    assert sum(x.from_advance for x in chk.rows) == min(adv, 25000) * 100
+    assert (chk.advance is None) == (adv == 0)
+    if adv:
+        assert any("confirm the advance" in n for n in chk.notes)
+
+
+def test_payment_check_does_not_use_an_advance_paid_back(tmp_path):
+    chk = _both(tmp_path, {"250405-11": 106000}, 30000,
+                w_extra=[("20-04-2025", "Refund of advance", "Payment", "PAY1", 30000, "")],
+                c_extra=[("20-04-2025", "Refund of advance", "Receipt", "RC1", "", 30000)])
+    assert chk.advance["used"] == 0 and any("30,000.00 paid back" in n for n in chk.notes)
+
+
+def test_payment_check_excel_says_the_advance_settled_it(tmp_path):
+    from recon import paycheck
+    chk = _both(tmp_path, {"250405-11": 106000, "250505-12": 217000, "250605-13": 348000}, 30000)
+    d = paycheck.as_dict(chk)
+    assert d["summary"]["all_clear"] and (d["summary"]["advance"], d["summary"]["advance_used"]) == (2, 2500000)
+    paycheck.write_output(str(tmp_path / "w.csv"), ".csv", d, str(tmp_path / "o.xlsx"))
+    cells = [str(c.value) for r in load_workbook(tmp_path / "o.xlsx").active.iter_rows() for c in r]
+    assert sum(c.startswith("Adjusted against advance") for c in cells) == 2
