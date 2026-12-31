@@ -165,3 +165,6 @@ button.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 @media (max-width: 700px) { .bbar { flex-wrap: wrap; } .bbar input { order: 3; flex-basis: 100%; } .bboard { grid-template-columns: repeat(6, 82vw); scroll-snap-type: x proximity; } .bcol { scroll-snap-align: start; } .bcards { max-height: none; } }
 @media (prefers-reduced-motion: reduce) { .btrack, .btrack::after { transition: none; } }
 .block { padding: 14px 18px; background: transparent; border-style: dashed; color: var(--muted); } .block strong { margin-right: 8px; font-weight: 600; }
+.bbox h2 { margin: 0; } .bbox > .row { min-height: 26px; } .bbox p { margin: 10px 0; } .bbox > .row + *, .bbox form { margin-top: 10px; } .bbox > .row:empty { display: none; } .bbox > p + .row, .bbox > input + p { margin-top: 8px; }
+.bbox.done { padding-top: 13px; padding-bottom: 13px; } .bnow { color: var(--accent); }
+#bqlink { margin-top: 10px; }
