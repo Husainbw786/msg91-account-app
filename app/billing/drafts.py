@@ -16,7 +16,8 @@ def body(kind: str, t: dict, company: str, to_customer: bool) -> str:
     link, inv = t.get("link") or "", t.get("invoice") or {}
     pay = f"\n\nYou can pay here:\n{link}" if link else ""
     if kind == "payment_link":
-        mid = f"Please use the link below to pay {amount}{for_what}:\n{link}\n\nWe will share the invoice once the payment is received."
+        after = f"Your invoice is {inv['number']}:\n{inv.get('url') or ''}".rstrip(":\n") if inv.get("number") else "We will share the invoice once the payment is received."
+        mid = f"Please use the link below to pay {amount}{for_what}:\n{link}\n\n{after}"
     elif kind == "kyc_request":
         papers = ["GST registration certificate (if registered)", "PAN card of the business"] if t.get("country") == rules.IN else [
             "Company registration certificate (or a government photo ID, if you are not a company)", "VAT or tax registration number (if you have one)"]

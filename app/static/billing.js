@@ -12,10 +12,12 @@ const BILL_FILTERS = {
   done: ["Recorded", t => t.status === "recorded"],
   all: ["All", () => true],
 };
+// The customer wants the invoice before paying, and it has not gone out yet.
+const billInvoiceFirst = t => t.invoice_first && ["new", "link_sent"].includes(t.status);
 const billGiddhStuck = t => ["unclear", "wrong", "failed"].includes(t.giddh.state) && t.status !== "recorded" && t.status !== "closed";
 function billTodo(t) {
   if (t.status === "closed" || t.old) return false;
-  return t.status === "new" || t.status === "paid" || t.reminder_due || t.new_reply || t.unclear || billGiddhStuck(t) || (t.giddh.paid && billOpen(t)) || (t.status === "recorded" && !t.invoice_emailed);
+  return t.status === "new" || t.status === "paid" || billInvoiceFirst(t) || t.reminder_due || t.new_reply || t.unclear || billGiddhStuck(t) || (t.giddh.paid && billOpen(t)) || (t.status === "recorded" && !t.invoice_emailed);
 }
 const billWhen = iso => iso ? new Date(iso + "Z").toLocaleString("en-IN", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
 const billOpen = t => ["new", "link_sent", "invoice_sent"].includes(t.status);
@@ -30,6 +32,7 @@ function billNext(t) {
   if (billGiddhStuck(t)) return "Check Giddh";
   if (t.giddh.paid && billOpen(t)) return "Giddh shows it paid: confirm it";
   if (t.status === "new" && t.problems.length && ["duplicate", "who_bills"].includes(t.problems[0].code)) return t.problems[0].code === "duplicate" ? "Same request twice?" : "Choose who bills";
+  if (billInvoiceFirst(t) && !t.problems.length) return t.invoice.number ? "Send the invoice" : "Create the invoice";
   if (t.status === "new") return t.problems.length ? (t.problems[0].code === "kyc" ? (t.kyc_asked ? "Wait for the KYC documents" : "Ask for KYC") : "Complete the details") : "Send the payment link";
   if (t.reminder_due) return "Send a reminder";
   return { link_sent: "Wait for the payment", invoice_sent: "Wait for the payment", paid: "Record it in Giddh", recorded: t.invoice_emailed ? "" : "Send the invoice" }[t.status] || "";
@@ -174,12 +177,12 @@ async function renderBillTicket(id, given) {
       ${t.kyc_docs ? '<div class="info">An email with attachments came in after you asked for KYC. Open it in Gmail and check the documents. If they are right, click "KYC received".</div>' : ""}
       ${`<div class="row" style="margin-top:12px"><strong>KYC:</strong> ${{ received: `<span class="badge green">Received</span> <span class="small muted">${esc(billWhen(t.kyc.at))}, ${esc(t.kyc.by)}. Counts for every request of this client.</span>`, waived: `<span class="badge amber">Continued without it by ${esc(t.kyc.by)}</span>`, missing: '<span class="badge red">Not received</span>' }[t.kyc.status]}
         ${t.kyc.status === "missing" ? '<button class="secondary" data-kyc="received">KYC received</button><button class="secondary" data-kyc="waived">Continue without KYC</button>' : '<button class="secondary" data-kyc="missing">Change</button>'}</div>`}
-      <div class="row" style="margin-top:14px"><button data-draft="payment_link" ${t.problems.length ? "disabled" : ""}>Write payment link email</button>
+      <div class="row" style="margin-top:14px">${billInvoiceFirst(t) ? (t.invoice.number || !t.giddh_ready ? "" : `<button data-giddh="invoice" ${t.problems.length ? "disabled" : ""}>Create invoice in Giddh</button>`) : `<button data-draft="payment_link" ${t.problems.length ? "disabled" : ""}>Write payment link email</button>`}
         ${t.kyc.status === "missing" ? `<button class="secondary" data-draft="kyc_request" ${t.email ? 'data-customer="1"' : ""}>${t.drafts.some(d => d.kind === "kyc_request" && d.state === "sent") ? "Ask for KYC again" : "Write KYC email"}</button>` : ""}
-        <button class="secondary" data-draft="invoice" ${t.problems.length ? "disabled" : ""}>Write invoice email</button>
+        <button class="${billInvoiceFirst(t) && t.invoice.number ? "" : "secondary"}" data-draft="invoice" ${t.problems.length || !t.invoice.number ? "disabled" : ""}>Write invoice email</button>
         ${t.status !== "new" ? `<button class="${t.reminder_due ? "" : "secondary"}" data-draft="reminder" ${t.email ? 'data-customer="1"' : ""}>Write reminder</button>` : ""}</div>
       ${t.status === "invoice_sent" ? `<label style="font-weight:400"><input type="checkbox" id="brem" ${t.no_reminders ? "" : "checked"}> Remind about this invoice until it is paid</label>` : ""}
-      ${t.invoice_first ? '<p class="small muted">The customer asked for the invoice before paying.</p>' : ""}</div>` : ""}
+      ${t.invoice_first ? '<p class="small muted">The customer needs the invoice before paying: create it, then send the invoice email. The payment link is in that email too.</p>' : ""}</div>` : ""}
     ${late && !draft ? `<div class="panel row"><span>${t.invoice_emailed ? "The invoice has been emailed." : "The invoice has not been emailed yet."}</span><div class="spacer"></div><button class="${t.invoice_emailed || !t.invoice.number ? "secondary" : ""}" data-draft="invoice" ${t.invoice.number ? "" : "disabled"}>${t.invoice_emailed ? "Email it again" : "Write invoice email"}</button></div>` : ""}
     ${draft && (open || late) ? `<div class="panel" id="bdraft"><h2>${BILL_KINDS[draft.kind]} email</h2>${draft.state === "failed" ? `<div class="error">This email was not sent. ${esc(draft.error || "")}</div>` : ""}
       <div class="grid2"><div><label for="bdto">To</label><input type="text" id="bdto" value="${esc(draft.to)}"></div><div><label for="bdcc">Cc</label><input type="text" id="bdcc" value="${esc(draft.cc)}"></div></div>
@@ -223,7 +226,7 @@ function billGiddh(t) {
   const failed = G.state === "failed" ? box("error", `Not recorded in Giddh. ${esc(G.error || "")}`) : "";
   if (!t.giddh_ready) return failed;
   if (t.status === "paid") return failed + `<div class="row" style="margin-bottom:8px"><button data-giddh="record">${G.uid ? "Record the receipt in Giddh" : "Record the invoice and receipt in Giddh"}</button></div>`;
-  return failed + (t.invoice.number ? "" : `<div class="row"><button class="${t.invoice_first ? "" : "secondary"}" data-giddh="invoice" ${t.problems.length ? "disabled" : ""}>Create invoice in Giddh</button></div><p class="small muted">Only needed when the customer wants the invoice before paying. Otherwise it is made when you confirm the payment.</p>`);
+  return failed + (t.invoice.number || billInvoiceFirst(t) ? "" : `<div class="row"><button class="secondary" data-giddh="invoice" ${t.problems.length ? "disabled" : ""}>Create invoice in Giddh</button></div><p class="small muted">Only needed when the customer wants the invoice before paying. Otherwise it is made when you confirm the payment.</p>`);
 }
 
 function bindBillTicket(t) {
