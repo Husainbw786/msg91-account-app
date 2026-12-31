@@ -296,16 +296,19 @@ async function billFindMailbox() {
   else box.innerHTML = "";
 }
 
+let billUnsaved = false;                                   // something typed in the settings is not saved yet
+window.addEventListener("beforeunload", ev => { if (billUnsaved && document.getElementById("bset")) ev.preventDefault(); });
+
 let billWait = null;                                       // the timer that watches for a Giddh sign-in made in another window
 
 async function renderBillSettings() {
   clearInterval(billWait);
   let s, d;
   try { [s, d, BILL.options] = await Promise.all([api("/api/billing/settings"), api("/api/billing"), api("/api/billing/options")]); } catch (e) { billError($app, e); return; }
-  const said = { connected: '<div class="info">The mailbox is connected.</div>', failed: '<div class="error">The mailbox was not connected. Try again.</div>', giddh: '<div class="info">The Giddh account is connected.</div>', "giddh-failed": '<div class="error">Giddh was not connected. Try again.</div>', cancelled: '<div class="info">Connecting was cancelled.</div>' }[location.hash.split("/")[3]] || "";
+  const note = { connected: '<div class="info">The mailbox is connected.</div>', failed: '<div class="error">The mailbox was not connected. Try again.</div>', giddh: '<div class="info">The Giddh account is connected.</div>', "giddh-failed": '<div class="error">Giddh was not connected. Try again.</div>', cancelled: '<div class="info">Connecting was cancelled.</div>' }[location.hash.split("/")[3]] || "";
   const linkRow = x => `<tr class="blink"><td><select data-l="entity" aria-label="Company">${Object.keys(BILL_WHERE).map(k => `<option value="${k}" ${x.entity === k ? "selected" : ""}>${esc(s.companies[k].name)}</option>`).join("")}</select></td><td><select data-l="currency" aria-label="Currency">${billCurrencies(x.currency)}</select></td>
     <td><input type="text" inputmode="decimal" data-l="amount" aria-label="Amount" value="${esc(x.amount)}"></td><td style="width:50%"><input type="text" data-l="url" aria-label="Payment link" placeholder="https://" value="${esc(x.url)}"></td><td><button type="button" class="secondary" data-dropl>Remove</button></td></tr>`;
-  $app.innerHTML = `<a href="#/billing">← Billing</a><h1>Billing settings</h1>${said}<div id="bsmsg"></div>
+  $app.innerHTML = `<a href="#/billing">← Billing</a><h1>Billing settings</h1>${note}<div id="bsmsg"></div>
     <h2 style="margin-top:20px">Companies</h2><p class="muted" style="margin-top:0">The client's country decides which company bills. Each company has its own Giddh, and is saved on its own.</p>
     ${Object.keys(BILL_WHERE).map(k => `<section class="panel bco" id="bco-${k}" data-co="${k}" aria-label="${esc(BILL_WHERE[k])}"></section>`).join("")}
     <h2 style="margin-top:28px">Email and payment links</h2>
@@ -313,25 +316,30 @@ async function renderBillSettings() {
       ${d.can_connect ? '<div class="row" style="margin-top:12px"><button id="bconn">Connect a mailbox</button><span class="small muted">You sign in on Google\'s page. This app can then read the mail and reply, nothing else.</span></div><div id="bboxmsg"></div>' : '<p class="small muted">To connect a mailbox, set the VIASOCKET_* values on the server.</p>'}
       ${d.mailboxes.length ? '<div class="row" style="margin-top:14px"><label for="bold" style="margin:0">Also read older mail, from</label><input type="date" id="bold" style="width:auto"><button class="secondary" id="boldgo">Read older mail</button></div>' : ""}</div>
     <form id="bset"><div class="panel"><h2>Sales team</h2><label for="bsend">Email addresses, one per line</label><textarea id="bsend" rows="5" placeholder="name@company.com, or @company.com for everyone">${esc(s.senders.join("\n"))}</textarea><p class="small muted">Only emails from these addresses become requests. When this is empty, any email that asks for a payment link or an invoice does.</p>
-        <label for="bstart">Read a new mailbox from</label><input type="date" id="bstart" value="${esc(s.start_from)}" style="width:auto"><p class="small muted">Without a date, a new mailbox is read from two days back.</p></div>
-      <div class="panel"><h2>Saved payment links</h2><p class="small muted" style="margin-top:0">A link is filled in when the company, currency and amount all match.</p><div style="overflow-x:auto"><table class="blinks"><thead><tr><th>Company</th><th>Currency</th><th>Amount</th><th>Link</th><th></th></tr></thead><tbody id="blinks">${s.links.map(linkRow).join("")}</tbody></table></div><div style="margin-top:10px"><button type="button" class="secondary" id="baddl">Add a link</button></div></div>
-      <div class="panel"><h2>Reminders</h2><label style="font-weight:400"><input type="checkbox" id="bauto" ${s.auto_reminders ? "checked" : ""}> Send reminders by themselves</label><p class="small muted">For invoices sent before the payment: after 5 days, then every 3 days, at most 5 times, Monday to Saturday between 10 am and 6 pm. They go to the customer, with the salesperson in copy. When this is off, a reminder is only suggested and a person sends it.</p></div>
-      <div class="row"><button type="submit">Save email, links and reminders</button><span id="bssaved"></span></div></form>`;
+        <label for="bstart">Read a new mailbox from</label><input type="date" id="bstart" value="${esc(s.start_from)}" style="width:auto"><p class="small muted">Without a date, a new mailbox is read from two days back.</p><div class="row"><button type="submit">Save sales team</button><span data-bsaid></span></div></div>
+      <div class="panel"><h2>Saved payment links</h2><p class="small muted" style="margin-top:0">A link is filled in when the company, currency and amount all match.</p><div style="overflow-x:auto"><table class="blinks"><thead><tr><th>Company</th><th>Currency</th><th>Amount</th><th>Link</th><th></th></tr></thead><tbody id="blinks">${s.links.map(linkRow).join("")}</tbody></table></div><div class="row" style="margin-top:10px"><button type="button" class="secondary" id="baddl">Add a link</button><button type="submit">Save links</button><span data-bsaid></span></div></div>
+      <div class="panel"><h2>Reminders</h2><label style="font-weight:400"><input type="checkbox" id="bauto" ${s.auto_reminders ? "checked" : ""}> Send reminders by themselves</label><p class="small muted">For invoices sent before the payment: after 5 days, then every 3 days, at most 5 times, Monday to Saturday between 10 am and 6 pm. They go to the customer, with the salesperson in copy. When this is off, a reminder is only suggested and a person sends it.</p><div class="row"><button type="submit">Save reminders</button><span data-bsaid></span></div></div></form>`;
   Object.keys(BILL_WHERE).forEach(k => billCompany(k, s.companies));
   if (d.can_connect) billFindMailbox();
   const $ = id => document.getElementById(id), msg = $("bsmsg");
-  const drops = () => document.querySelectorAll("[data-dropl]").forEach(b => b.onclick = () => b.closest("tr").remove());
+  const drops = () => document.querySelectorAll("[data-dropl]").forEach(b => b.onclick = () => { b.closest("tr").remove(); changed(); });
+  // Every Save button of this form saves all of it; until then each one says so, and closing or reloading the page asks first.
+  const said = [...document.querySelectorAll("[data-bsaid]")], tell = text => said.forEach(x => { x.textContent = text; });
+  const changed = () => { billUnsaved = true; tell("Not saved yet"); };
+  billUnsaved = false;
+  $("bset").addEventListener("input", changed);
   drops();
-  $("baddl").onclick = () => { $("blinks").insertAdjacentHTML("beforeend", linkRow({ entity: "INTL", currency: "USD", amount: "", url: "" })); drops(); };
+  $("baddl").onclick = () => { $("blinks").insertAdjacentHTML("beforeend", linkRow({ entity: "INTL", currency: "USD", amount: "", url: "" })); drops(); changed(); };
   document.querySelectorAll("[data-drop]").forEach(b => b.onclick = async () => { if (!confirm(`Stop reading ${b.dataset.drop}? Its requests stay here.`)) return; try { await api("/api/billing/mailboxes/" + encodeURIComponent(b.dataset.drop), { method: "DELETE" }); renderBillSettings(); } catch (e) { billError($("bboxmsg") || msg, e); } });
   if ($("bconn")) $("bconn").onclick = async () => { $("bconn").disabled = true; try { const { url } = await jpost("/api/billing/mailboxes"); localStorage.setItem("billConnect", Date.now()); location.href = url; } catch (e) { billError($("bboxmsg"), e); $("bconn").disabled = false; } };
   if ($("boldgo")) $("boldgo").onclick = async () => { if (!$("bold").value) { $("bold").focus(); return; } try { await jpost("/api/billing/sync", { since: $("bold").value }); location.hash = "#/billing"; } catch (e) { billError($("bboxmsg") || msg, e); } };
   $("bset").onsubmit = async ev => {
     ev.preventDefault();
     const body = { senders: $("bsend").value.split(/[\n,;]/), links: [...document.querySelectorAll(".blink")].map(r => Object.fromEntries([...r.querySelectorAll("[data-l]")].map(x => [x.dataset.l, x.value]))), auto_reminders: $("bauto").checked, start_from: $("bstart").value || null };
-    $("bssaved").textContent = "";
-    try { await api("/api/billing/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); $("bssaved").textContent = "Saved"; }
-    catch (e) { billError($("bssaved"), e); }
+    const here = ev.submitter && ev.submitter.parentElement.querySelector("[data-bsaid]") || said[0];
+    tell("");
+    try { await api("/api/billing/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); billUnsaved = false; here.textContent = "Saved"; }
+    catch (e) { billError(here, e); }
   };
 }
 
