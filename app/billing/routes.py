@@ -485,7 +485,7 @@ def giddh_login(body: GiddhLogin, request: Request, admin: dict = Depends(admin_
 
     Giddh's page ignores the request in a browser that is signed in to Giddh already, so a second account has to be connected
     from another window. A link works without a sign-in to this app: once, for half an hour, for the company it was made for."""
-    base = (os.environ.get("APP_URL") or str(request.base_url)).rstrip("/")
+    base = _site(request)
     try:
         url, pending = giddh_mcp.start(base + "/billing/giddh-connected", body.which)
     except Exception as exc:
@@ -573,7 +573,7 @@ def connect_mailbox(request: Request, admin: dict = Depends(admin_)):
     """The address of viaSocket's connect page. It sends the browser back to /billing/connected."""
     if not mail.configured():
         raise HTTPException(409, "Set the VIASOCKET_* values on the server first.")
-    base = (os.environ.get("APP_URL") or str(request.base_url)).rstrip("/")
+    base = _site(request)
     request.session["billing_connect"] = state = secrets.token_urlsafe(24)
     try:
         return {"url": mail.connect_url(base + "/billing/connected", state)}
