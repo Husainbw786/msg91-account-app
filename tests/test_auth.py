@@ -53,15 +53,18 @@ def test_wrong_passwords_never_lock_the_account(client):
 
 def test_admin_cannot_deactivate_self(client):
     login(client, "admin", "Bootstrap-Pass1")
+    assert client.get("/api/users").status_code == 403                 # the temporary password has to be replaced first
+    client.post("/api/me/password", json={"old_password": "Bootstrap-Pass1", "new_password": "My-New-Pass42"})
     me = [u for u in client.get("/api/users").json() if u["username"] == "admin"][0]
     assert client.patch(f"/api/users/{me['id']}", json={"active": False}).status_code == 400
 
 
-def test_old_numeric_session_id_is_signed_out():
+def test_old_numeric_session_id_is_signed_out(monkeypatch):
     """Cookies from the SQLite version held uid=1; they must read as signed out, not crash /api/me."""
     from starlette.requests import Request
     from fastapi import HTTPException
     from app import auth
+    monkeypatch.setattr(auth, "AUTH_DISABLED", False)          # another test may have loaded the app without sign-in
     req = Request({"type": "http", "session": {"uid": 1, "sv": 1}})
     try:
         auth.current_user(req)

@@ -13,3 +13,4 @@ itsdangerous>=2.1
 anthropic>=0.100
 PyJWT>=2.8
 pdfplumber>=0.11
+cryptography>=42

@@ -1,4 +1,12 @@
 {
   "appName": "ledger-recon",
-  "appId": "cmwte4cz702lhngffk3ms3guc"
+  "appId": "cmwte4cz702lhngffk3ms3guc",
+  "schedules": [
+    {
+      "cron": "*/15 * * * *",
+      "path": "/tasks/billing-sync",
+      "timezone": "Asia/Kolkata",
+      "name": "read billing emails"
+    }
+  ]
 }
