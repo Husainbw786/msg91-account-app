@@ -124,3 +124,28 @@ def test_the_page_says_when_the_database_is_away(dash, monkeypatch):
     dash.down = True
     r = c.get("/api/billing")
     assert r.status_code == 503 and "cannot be reached" in r.json()["detail"] and c.get("/api/me").status_code == 200
+
+
+def test_people_can_read_a_request_in_the_table(dash):
+    from app.billing.table import COLUMNS
+    for r in dash.rows:
+        r.update(dict.fromkeys(COLUMNS))
+    t = {"id": "t9", "kind": "billing_ticket", "status": "recorded", "customer": "Asha Test", "company": "Testcraft", "country": "India", "currency": "INR", "amount": 11800, "received_at": "2026-12-31T07:11:00.000Z",
+         "link": "https://pay.example/1", "messages": [{"from": "sam@sales.example"}], "kyc": {"status": "received"}, "invoice": {"number": "261231-3", "url": "https://app.example/i.pdf"},
+         "payment": {"amount": 11800, "gateway": "Razorpay", "reference": "pay_1", "received_on": "2026-12-31"}, "giddh": {"receipt": "RCPT-3"}, "history": [{"at": "2026-12-31T08:06:00", "by": "x", "what": "Receipt recorded"}],
+         "drafts": [{"kind": "payment_link", "state": "sent", "sent_at": "2026-12-31T07:30:00", "to": "a@b.example"}, {"kind": "invoice", "state": "draft", "to": "no"}]}
+    s = S.get_store()
+    s.put("billing", "t9", t)
+    row = lambda: next(r for r in dash.rows if r["name"] == "t9")
+    assert {k: row()[k] for k in ("record", "status", "customer", "amount", "billed_by", "kyc", "received_on", "payment_link", "payment_link_sent_on", "payment_link_sent_to", "invoice_number", "invoice_link", "invoice_sent_on", "paid_through", "receipt_number")} == {
+        "record": "Request", "status": "Recorded in Giddh", "customer": "Asha Test", "amount": "118.00", "billed_by": "Technology (India)", "kyc": "Received", "received_on": "2026-12-31 12:41", "payment_link": "https://pay.example/1",
+        "payment_link_sent_on": "2026-12-31 13:00", "payment_link_sent_to": "a@b.example", "invoice_number": "261231-3", "invoice_link": "https://app.example/i.pdf", "invoice_sent_on": "", "paid_through": "Razorpay", "receipt_number": "RCPT-3"}
+    s.put("billing", "t9", {**t, "payment": None, "status": "invoice_sent"})
+    assert row()["paid_through"] == "" and row()["status"].startswith("Invoice sent") and s.get("billing", "t9")["payment"] is None
+    assert next(r for r in dash.rows if r["name"] == "c1")["record"]                                   # copied rows have their columns too
+
+
+def test_a_column_taken_out_of_the_table_is_no_error(dash):
+    s = S.get_store()
+    s.put("billing", "t1", {"id": "t1", "kind": "billing_ticket", "status": "new"})
+    assert set(next(r for r in dash.rows if r["name"] == "t1")) == {"rowid", "name", "data"}

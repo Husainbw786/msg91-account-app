@@ -148,16 +148,17 @@ class DbDashStore:
         rows = [r for r in self._rows(table, self._filter(name)) if r.get("name") == name]
         return rows[0] if rows else None
 
-    def _upsert(self, table: str, name: str, data: str) -> None:
+    def _upsert(self, table: str, name: str, data: str, more: Optional[dict] = None) -> None:
+        """more: other columns of the row, which the table must have."""
         with self._lock:
             rowid = self._rowids.get((table, name))
         if rowid is None:
             row = self._find(table, name)
             rowid = row.get("rowid") if row else None
         if rowid:
-            self._req("PATCH", table, None, {"records": [{"where": f"rowid='{rowid}'", "fields": {"data": data}}]})
+            self._req("PATCH", table, None, {"records": [{"where": f"rowid='{rowid}'", "fields": {**(more or {}), "data": data}}]})
         else:
-            created = self._req("POST", table, None, {"records": [{"name": name, "data": data}]})
+            created = self._req("POST", table, None, {"records": [{**(more or {}), "name": name, "data": data}]})
             if isinstance(created, list):
                 created = created[0] if created else {}
             rowid = (created or {}).get("rowid")
@@ -222,11 +223,15 @@ class BillingInDbDash:
     def __init__(self):
         self.local, self.remote = SqliteStore(), DbDashStore(billing_only=True)
         self._rows: dict[str, tuple[float, dict[str, str]]] = {}           # table -> (read at, {name: JSON})
+        self._columns: dict[str, set] = {}                                 # table -> its columns, as its rows show them
         self._lock = threading.RLock()
 
     def _read(self, table: str) -> dict[str, str]:
         rows, ids = {}, {}
-        for r in self.remote._rows(table):
+        every = self.remote._rows(table)
+        if every:
+            self._columns[table] = set().union(*every)
+        for r in every:
             if r.get("name") and r.get("data") and r["name"] not in rows:
                 rows[r["name"]] = r["data"]
                 ids[(table, r["name"])] = r.get("rowid")
@@ -246,13 +251,20 @@ class BillingInDbDash:
                 self._rows[table] = (time.monotonic(), rows)
             return rows
 
+    def _write(self, table: str, name: str, data: str, settings: Optional[str]) -> None:
+        """The record, and the columns people read. A column that was taken out of the table is left out, not an error."""
+        from .billing.table import row
+        more = {k: v for k, v in row(json.loads(data), json.loads(settings) if settings else None).items() if k in self._columns.get(table, ())}
+        self.remote._upsert(table, name, data, more)
+
     def _move(self) -> None:
         there, copied = {t: self._read(t) for t in {self.remote.tables[c] for c in BILLING}}, 0
+        conf = dict(self.local.items("billing")).get("billing-settings")
         for coll in BILLING:
             table = self.remote.tables[coll]
             for name, data in self.local.items(coll):
                 if name not in there[table]:
-                    self.remote._upsert(table, name, data)
+                    self._write(table, name, data, conf)
                     there[table][name] = data
                     copied += 1
         for table, want in there.items():          # believed only when DB Dash gives it all back
@@ -276,7 +288,7 @@ class BillingInDbDash:
         with self._lock:
             rows, table = self._docs(coll), self.remote.tables[coll]
             try:
-                self.remote._upsert(table, key, data)
+                self._write(table, key, data, self._docs("billing").get("billing-settings"))
             except Exception:
                 self._rows.pop(table, None)        # it may have been written: read again before anything else
                 raise
