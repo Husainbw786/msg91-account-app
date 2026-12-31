@@ -4,6 +4,8 @@ It goes through Giddh's MCP server once an administrator has connected it (giddh
 environment works too: GIDDH_AUTH_KEY for all companies, or GIDDH_AUTH_KEY_IN, _UK, _UAE, _INTL for one. A change that gets no clear answer raises Unclear: it may have happened, so it is never repeated blindly."""
 from __future__ import annotations
 
+import base64
+import binascii
 import datetime as dt
 import hashlib
 import os
@@ -156,10 +158,16 @@ def ensure_customer(entity: str, unique: str, t: dict) -> str:
     except Refused as exc:
         if exc.status != 404:
             raise
-    made = request(entity, "POST", f"/v2{_co(unique)}/groups/{DEBTORS}/accounts", body={
-        "name": t.get("company") or t.get("customer"), "uniqueName": acc, "email": t.get("email") or "", "openingBalanceType": "DEBIT", "openingBalance": 0,
-        "currency": t["currency"], "country": {"countryCode": rules.CODES[t["country"]]}, "addresses": [_address(t)]}) or {}
-    return made.get("uniqueName") or acc
+    body = {"name": t.get("company") or t.get("customer"), "uniqueName": acc, "email": t.get("email") or "", "openingBalanceType": "DEBIT", "openingBalance": 0,
+            "currency": t["currency"], "country": {"countryCode": rules.CODES[t["country"]]}, "addresses": [_address(t)]}
+    path = f"/v2{_co(unique)}/groups/{DEBTORS}/accounts"
+    try:
+        made = request(entity, "POST", path, body=body)
+    except Refused as exc:                          # Giddh checks that the address can get mail; the account does not need one
+        if not (body["email"] and "email" in str(exc).lower() and "invalid" in str(exc).lower()):
+            raise
+        made = request(entity, "POST", path, body={**body, "email": ""})
+    return (made or {}).get("uniqueName") or acc
 
 
 # ------------------------------------------------------------------------ invoices and payments
@@ -169,9 +177,13 @@ def _voucher(b: dict) -> dict:
             "status": str(b.get("status") if b.get("balanceTotal") else b.get("balanceStatus") or b.get("status") or "").upper()}
 
 
+def _exchange(conf: dict, t: dict) -> float:
+    return float(t.get("rate") or 1) if conf.get("currency") not in (None, "", t["currency"]) else 1
+
+
 def create_invoice(entity: str, conf: dict, account: str, t: dict, date: str, due: str, note: str) -> dict:
     """A sales invoice whose total, tax included, is the ticket's amount. In another currency than the books, at the ticket's rate."""
-    exchange = float(t.get("rate") or 1) if conf.get("currency") not in (None, "", t["currency"]) else 1
+    exchange = _exchange(conf, t)
     rate = float(conf.get("tax_rate") or 0) if conf.get("tax") else 0
     net = round(t["amount"] / (1 + rate / 100)) / 100
     a = _address(t)
@@ -196,10 +208,31 @@ def get_invoice(entity: str, unique: str, account: str, uid: str) -> dict:
 
 def find_invoices(entity: str, unique: str, account: str, date: str) -> list[dict]:
     """The customer's invoices of one day, to see whether an unclear one was made."""
-    b = request(entity, "POST", _co(unique) + "/vouchers/get-all", {**V2, "type": "sales", "page": 1, "count": 200}, {"from": day(date), "to": day(date)}) or {}
+    b = request(entity, "POST", _co(unique) + "/vouchers/get-all", {**V2, "type": "sales", "page": 1, "count": 200, "from": day(date), "to": day(date)}, {"from": day(date), "to": day(date)}) or {}
     return [_voucher(i) for i in b.get("items") or [] if (i.get("account") or {}).get("uniqueName") == account]
 
 
-def pay(entity: str, unique: str, uid: str, amount: int, date: str, into: str, note: str) -> None:
-    request(entity, "POST", f"{_co(unique)}/invoices/{quote(uid, safe='')}/action", V2,
-            {"action": "paid", "amount": amount / 100, "paymentDate": day(date), "accountUniqueName": into, "description": note})
+def pay(entity: str, conf: dict, account: str, t: dict, uid: str, number: str, amount: int, date: str, into: str, note: str) -> str:
+    """A receipt for the whole invoice, linked to it in the same step. Returns the receipt's number.
+
+    Giddh's own "mark as paid" (/invoices/{id}/action) is not used: for these companies it answers "Voucher updated" and records nothing."""
+    exchange = _exchange(conf, t)
+    money = {"amountForAccount": amount / 100, "amountForCompany": round(amount / 100 * exchange, 2)}
+    b = request(entity, "POST", f"/v4{_co(conf['company'])}/accounts/{quote(account, safe='')}/vouchers/generate", V2, {
+        "type": "receipt", "date": day(date), "exchangeRate": exchange, "account": {"uniqueName": account, "currency": {"code": t["currency"]}},
+        "entries": [{"date": day(date), "description": note, "voucherType": "receipt", "transactions": [{"account": {"uniqueName": into}, "amount": money}], "taxes": [], "discounts": []}],
+        "adjustments": [{"uniqueName": uid, "voucherType": "sales", "voucherNumber": number, "amount": money}], "templateDetails": {"other": {}}}) or {}
+    if not b.get("number"):
+        raise Unclear("Giddh did not say which receipt it made.")
+    return str(b["number"])
+
+
+def invoice_pdf(entity: str, unique: str, uid: str) -> bytes:
+    b = request(entity, "POST", _co(unique) + "/download-file", {**V2, "fileType": "base64", "downloadOption": "VOUCHER"}, {"uniqueName": uid, "voucherType": "sales"})
+    try:
+        pdf = base64.b64decode((b or {}).get("data") or "")
+    except (binascii.Error, ValueError, AttributeError):
+        pdf = b""
+    if not pdf.startswith(b"%PDF"):
+        raise Refused("Giddh did not give the invoice as a PDF.")
+    return pdf

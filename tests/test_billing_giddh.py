@@ -251,7 +251,7 @@ def test_when_a_reminder_is_held_back(client, gmail):  # noqa: F811
     do(client, t, "/reminders", on=False)
     assert run() == 0
     do(client, t, "/reminders", on=True)
-    client.giddh.pay("INTL", "demo-usd", "v1", 15000, "2026-12-29", "stripe", "")        # booked in Giddh itself
+    client.fake.vouchers[("demo-usd", "v1")].update(balanceTotal={"amountForAccount": 0}, status="PAID")        # booked in Giddh itself
     assert run() == 0 and tickets(client)[0]["giddh"]["paid"]
 
 
@@ -261,3 +261,53 @@ def test_totals_by_company(client, gmail):  # noqa: F811
     paid(client, t, received_on=client.books.today())
     r = client.get("/api/billing").json()["totals"][0]
     assert (r["waiting_count"], r["received"], r["received_count"]) == (0, "USD 150.00", 1)
+
+
+# ------------------------------------------------------------------------ what the real Giddh showed on 31 December 2026
+def test_the_receipt_is_a_receipt_of_its_own_linked_to_the_invoice(client, gmail):  # noqa: F811
+    t = paid(client, first(client, gmail), giddh=True)
+    r = client.fake.receipts
+    assert len(r) == 1 and r[0]["entries"][0]["transactions"][0]["account"]["uniqueName"] == "stripe" and r[0]["adjustments"][0]["uniqueName"] == t["giddh"]["uid"]
+    assert any("Receipt RCPT-1 for invoice USD-1" in h["what"] for h in t["history"])
+    assert "request" not in voucher(client)["sent"]["entries"][0]["description"]          # the customer reads this line
+
+
+def test_a_receipt_giddh_did_not_link_is_never_made_twice(client, gmail):  # noqa: F811
+    client.fake.ignore_link = True
+    t = paid(client, first(client, gmail), giddh=True)
+    assert t["status"] == "paid" and t["giddh"]["state"] == "unclear"
+    do(client, t, "/giddh/recheck")
+    assert "RCPT-1" in client.post(f"/api/billing/tickets/{t['id']}/giddh/record").json()["detail"] and len(client.fake.receipts) == 1
+    voucher(client).update(balanceTotal={"amountForAccount": 0}, status="PAID")             # linked by hand in Giddh
+    assert do(client, t, "/giddh/record")["status"] == "recorded" and len(client.fake.receipts) == 1
+
+
+def test_an_address_giddh_does_not_accept_does_not_stop_the_invoice(client, gmail):  # noqa: F811
+    t = first(client, gmail, MAIL.replace("maya@nordlicht.example", "maya@no-mail.example"))
+    assert paid(client, t, giddh=True)["status"] == "recorded" and next(iter(client.fake.customers.values()))["email"] == ""
+
+
+def test_the_customer_opens_the_invoice_without_a_sign_in_and_gets_it_attached(client, gmail, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("APP_URL", "https://billing.example")
+    t = paid(client, first(client, gmail), giddh=True)
+    url = t["invoice"]["url"]
+    assert url.startswith(f"https://billing.example/billing/invoice/{t['id']}/") and url.endswith("/Invoice-USD-1.pdf")
+    d = next(d for d in t["drafts"] if d["state"] == "draft")
+    assert url in d["body"]
+    do(client, t, f"/drafts/{d['id']}/send", **{k: d[k] for k in ("to", "cc", "body")})
+    assert gmail.sent[-1][1]["attachments"] == url
+    monkeypatch.setattr(sys.modules["app.auth"], "AUTH_DISABLED", False)                     # nobody is signed in
+    client.cookies.clear()
+    path = url.removeprefix("https://billing.example")
+    r = client.get(path)
+    assert (r.status_code, r.headers["content-type"], r.content) == (200, "application/pdf", b"%PDF-1.4 USD-1")
+    assert client.get("/api/billing").status_code == 401
+    key = path.split("/")[4]
+    assert client.get(path.replace(key, "x" * len(key))).status_code == 404 and client.get(path.replace(t["id"], "nope")).status_code == 404
+    monkeypatch.setattr(client.giddh, "request", lambda *a, **k: (_ for _ in ()).throw(client.giddh.Refused("down")))
+    assert client.get(path).status_code == 503
+
+
+def test_only_the_invoice_email_has_an_attachment(client, gmail):  # noqa: F811
+    send(client, first(client, gmail), "payment_link")
+    assert "attachments" not in gmail.sent[-1][1]

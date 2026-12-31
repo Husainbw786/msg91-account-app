@@ -374,12 +374,14 @@ def send(tid: str, did: str, to: str, cc: str, body: str, by: str) -> dict:
         if not found:
             raise Refused("No connected mailbox received this request. Send the email yourself, then click 'I sent it myself'.")
         where["box"], where["thread"] = found
+        key, url = (t.get("giddh") or {}).get("key"), t["invoice"].get("url") or ""
+        where["attach"] = url if d["kind"] == "invoice" and key and key in url else ""
         d.update(state="sending", sent_at=now().isoformat(), sent_by=by, error=None)
 
     change(tid, start, by)
     state_, error = "sent", None
     try:
-        mail.reply(where["box"]["script_id"], where["thread"], to, cc, body)
+        mail.reply(where["box"]["script_id"], where["thread"], to, cc, body, where["attach"])
     except mail.NotSent as exc:
         state_, error = "failed", str(exc)
     except Exception as exc:                        # anything unclear counts as "may have been sent"
