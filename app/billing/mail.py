@@ -35,6 +35,24 @@ def open_mailbox(auth_id: str) -> dict:
     """{auth_id, script_id, email} for a connection just made; refuses one that is not ours."""
     if not any(c.get("id") == auth_id for c in viasocket.list_connections(USER)):
         raise viasocket.ViaSocketError("This mailbox connection was not found.")
+    return _open(auth_id)
+
+
+def finished(skip: set[str]) -> tuple[list[str], bool]:
+    """(the Gmail connections made here that are not in skip, whether one was left before its last step).
+    Asked of viaSocket itself, because its connect page does not always send the browser back to us."""
+    gmail, new, half = viasocket.service_id_for(USER, APP), [], False
+    for c in viasocket.list_connections(USER):
+        if c.get("service_id") != gmail or not c.get("id") or c["id"] in skip or c.get("isExpired"):
+            continue
+        if c.get("limit_pending"):
+            half = True
+        else:
+            new.append(c["id"])
+    return new, half
+
+
+def _open(auth_id: str) -> dict:
     script = viasocket.find_enabled_app(USER, APP, auth_id) or viasocket.enable_app(USER, APP, auth_id)
     who = viasocket.run_action(script, PROFILE[0], {}, PROFILE[1]) or {}
     if not who.get("emailAddress"):

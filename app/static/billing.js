@@ -275,6 +275,27 @@ const renderBillTicketButton = (b, was) => { b.textContent = { invoice: "Create 
 // ------------------------------------------------------------------ settings (administrators)
 const BILL_WHERE = { IN: "India", UK: "United Kingdom", UAE: "United Arab Emirates", INTL: "All other countries" };
 const billCurrencies = (v, none) => (none ? `<option value="">${none}</option>` : "") + BILL.options.currencies.map(c => `<option ${c === v ? "selected" : ""}>${c}</option>`).join("");
+// viaSocket's connect page may end anywhere, so the app asks viaSocket whether a mailbox was connected.
+const billConnecting = () => Date.now() - (+localStorage.getItem("billConnect") || 0) < 20 * 60000;
+async function billFindMailbox() {
+  const waited = billConnecting() && !location.hash.split("/")[3], box = document.getElementById("bboxmsg");
+  localStorage.removeItem("billConnect");
+  if (waited) box.innerHTML = '<p class="muted" style="margin:12px 0 0">Checking the mailbox connection…</p>';
+  let r = {};
+  for (let i = 0; i < (waited ? 4 : 1); i++) {
+    if (i) await new Promise(ok => setTimeout(ok, 3000));
+    if (!document.body.contains(box)) return;
+    try { r = await jpost("/api/billing/mailboxes/find"); } catch (e) { r = { found: [], error: e.message }; }
+    if (r.error || r.found.length) break;
+  }
+  if (!document.body.contains(box) || r.error === "signin") return;
+  if (r.found.length) { if (location.hash === "#/billing/settings/connected") renderBillSettings(); else location.hash = "#/billing/settings/connected"; }
+  else if (r.error) box.innerHTML = `<div class="error" role="alert" style="margin-top:12px">${esc(r.error)}</div>`;
+  else if (r.half) box.innerHTML = '<div class="error" role="alert" style="margin-top:12px">A mailbox sign-in was started but its last step was not finished. Click Connect a mailbox again and go through every step.</div>';
+  else if (waited && !document.querySelector("[data-drop]")) box.innerHTML = '<div class="error" role="alert" style="margin-top:12px">viaSocket has no finished mailbox connection. Click Connect a mailbox again and allow every permission on Google\'s page.</div>';
+  else box.innerHTML = "";
+}
+
 let billWait = null;                                       // the timer that watches for a Giddh sign-in made in another window
 
 async function renderBillSettings() {
@@ -297,12 +318,13 @@ async function renderBillSettings() {
       <div class="panel"><h2>Reminders</h2><label style="font-weight:400"><input type="checkbox" id="bauto" ${s.auto_reminders ? "checked" : ""}> Send reminders by themselves</label><p class="small muted">For invoices sent before the payment: after 5 days, then every 3 days, at most 5 times, Monday to Saturday between 10 am and 6 pm. They go to the customer, with the salesperson in copy. When this is off, a reminder is only suggested and a person sends it.</p></div>
       <div class="row"><button type="submit">Save email, links and reminders</button><span id="bssaved"></span></div></form>`;
   Object.keys(BILL_WHERE).forEach(k => billCompany(k, s.companies));
+  if (d.can_connect) billFindMailbox();
   const $ = id => document.getElementById(id), msg = $("bsmsg");
   const drops = () => document.querySelectorAll("[data-dropl]").forEach(b => b.onclick = () => b.closest("tr").remove());
   drops();
   $("baddl").onclick = () => { $("blinks").insertAdjacentHTML("beforeend", linkRow({ entity: "INTL", currency: "USD", amount: "", url: "" })); drops(); };
   document.querySelectorAll("[data-drop]").forEach(b => b.onclick = async () => { if (!confirm(`Stop reading ${b.dataset.drop}? Its requests stay here.`)) return; try { await api("/api/billing/mailboxes/" + encodeURIComponent(b.dataset.drop), { method: "DELETE" }); renderBillSettings(); } catch (e) { billError($("bboxmsg") || msg, e); } });
-  if ($("bconn")) $("bconn").onclick = async () => { $("bconn").disabled = true; try { location.href = (await jpost("/api/billing/mailboxes")).url; } catch (e) { billError($("bboxmsg"), e); $("bconn").disabled = false; } };
+  if ($("bconn")) $("bconn").onclick = async () => { $("bconn").disabled = true; try { const { url } = await jpost("/api/billing/mailboxes"); localStorage.setItem("billConnect", Date.now()); location.href = url; } catch (e) { billError($("bboxmsg"), e); $("bconn").disabled = false; } };
   if ($("boldgo")) $("boldgo").onclick = async () => { if (!$("bold").value) { $("bold").focus(); return; } try { await jpost("/api/billing/sync", { since: $("bold").value }); location.hash = "#/billing"; } catch (e) { billError($("bboxmsg") || msg, e); } };
   $("bset").onsubmit = async ev => {
     ev.preventDefault();

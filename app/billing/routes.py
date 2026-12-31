@@ -600,7 +600,28 @@ async def connected(request: Request, auth_id: str = "", state: str = "", error:
     return RedirectResponse("/#/billing/settings/" + ("cancelled" if status == "cancelled" else "failed"), status_code=303)
 
 
+@router.post("/api/billing/mailboxes/find")
+def find_mailboxes(admin: dict = Depends(admin_)):
+    """Takes over mailboxes that were connected on viaSocket's page although the browser never came back to /billing/connected."""
+    if not mail.configured():
+        return {"found": [], "half": False, "error": None}
+    st, found = tickets.state(), []
+    try:
+        new, half = mail.finished({b.get("auth_id") for b in st["mailboxes"]} | set(st["dropped"]))
+        log.warning("billing: %d new mailbox connection(s), one unfinished: %s", len(new), half)
+        for auth_id in new:
+            box = mail.open_mailbox(auth_id)
+            tickets.change_state(lambda s: _put_box(s, box))
+            found.append(box["email"])
+    except Exception as exc:
+        log.exception("billing: looking for connected mailboxes")
+        return {"found": found, "half": False, "error": f"viaSocket could not open the mailbox: {exc}"}
+    return {"found": found, "half": half, "error": None}
+
+
 def _put_box(s: dict, box: dict) -> None:
+    gone = {b.get("auth_id") for b in s["mailboxes"] if b["email"] == box["email"]}       # an older connection of the same mailbox
+    s["dropped"] = [a for a in dict.fromkeys([*s["dropped"], *gone]) if a and a != box["auth_id"]]
     old = next((b for b in s["mailboxes"] if b["email"] == box["email"]), {})
     s["mailboxes"] = [b for b in s["mailboxes"] if b["email"] != box["email"]] + [{**old, **box, "error": None}]
 
@@ -608,7 +629,10 @@ def _put_box(s: dict, box: dict) -> None:
 @router.delete("/api/billing/mailboxes/{email}")
 def drop_mailbox(email: str, admin: dict = Depends(admin_)):
     """Stop reading it here. The Google connection itself stays in viaSocket until it is removed there."""
-    tickets.change_state(lambda s: s.update(mailboxes=[b for b in s["mailboxes"] if b["email"] != email]))
+    def fn(s):
+        s["dropped"] = list(dict.fromkeys([*s["dropped"], *(b["auth_id"] for b in s["mailboxes"] if b["email"] == email and b.get("auth_id"))]))
+        s["mailboxes"] = [b for b in s["mailboxes"] if b["email"] != email]
+    tickets.change_state(fn)
     return {"ok": True}
 
 
