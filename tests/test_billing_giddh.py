@@ -311,3 +311,17 @@ def test_the_customer_opens_the_invoice_without_a_sign_in_and_gets_it_attached(c
 def test_only_the_invoice_email_has_an_attachment(client, gmail):  # noqa: F811
     send(client, first(client, gmail), "payment_link")
     assert "attachments" not in gmail.sent[-1][1]
+
+
+def test_a_customer_who_needs_the_invoice_first_gets_it_with_the_payment_link(client, gmail):  # noqa: F811
+    t = first(client, gmail)
+    assert "once the payment is received" in send(client, t, "payment_link")["drafts"][0]["body"]
+    t = do(client, t, "", method="put", **details(tickets(client)[0] | {"link": "https://pay.example/150"}, invoice_first=True))
+    assert "invoice before paying" in client.post(f"/api/billing/tickets/{t['id']}/drafts", json={"kind": "payment_link"}).json()["detail"]
+    t = do(client, t, "/giddh/invoice")
+    t = do(client, t, "/drafts", kind="payment_link")
+    body = next(d for d in t["drafts"] if d["state"] == "draft")["body"]
+    assert "once the payment is received" not in body and "Your invoice is USD-1:\nhttps://giddh.example" in body
+    t = send(client, t, "invoice")
+    text = gmail.sent[-1][1]["messageBody"]
+    assert t["status"] == "invoice_sent" and "invoice USD-1" in text and "https://pay.example/150" in text and "once the payment" not in text

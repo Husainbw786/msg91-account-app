@@ -283,6 +283,8 @@ def _check_can_send(t: dict, kind: str) -> None:
         found = rules.problems(t, settings()["entities"])
         if found:
             raise Refused(found[0]["text"])
+    if kind == "payment_link" and t.get("invoice_first") and not t["invoice"].get("number"):
+        raise Refused("This customer needs the invoice before paying. Create the invoice first, then send the invoice email: it has the payment link in it too.")
     if kind == "payment_link" and not rules.is_link(t.get("link") or ""):
         raise Refused("Add the payment link first. It must start with https://")
     if kind == "invoice" and not (t["invoice"].get("number") and rules.is_link(t["invoice"].get("url") or "")):
