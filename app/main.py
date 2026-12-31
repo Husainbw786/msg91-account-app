@@ -6,6 +6,7 @@ Run locally:  AUTH_DISABLED=1 .venv/bin/uvicorn app.main:app --reload --port 800
 from __future__ import annotations
 
 import datetime
+import logging
 import os
 import re
 import secrets
@@ -38,7 +39,7 @@ from . import auth, checks, gsheets, runs, tds
 from .billing.routes import router as billing_router
 from .jobs import build_report, parse_run, reconcile_run
 from .serialize import ROLE_CHOICES
-from .store import get_store
+from .store import StoreError, get_store
 
 MAX_UPLOAD = 25 * 1024 * 1024
 ALLOWED_EXT = {".xlsx", ".xlsm", ".xls", ".csv", ".pdf"}
@@ -49,6 +50,14 @@ app.add_middleware(SessionMiddleware, secret_key=os.environ.get("SECRET_KEY") or
                    same_site="lax", https_only=not auth.AUTH_DISABLED and os.environ.get("HTTPS_ONLY") != "0",
                    max_age=12 * 3600)
 auth.bootstrap_admin()
+
+
+@app.exception_handler(StoreError)
+def storage_down(request: Request, exc: StoreError):
+    logging.getLogger("app.store").error("%s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse({"detail": "The database cannot be reached right now. Nothing was saved. Try again in a minute."}, status_code=503)
+
+
 app.include_router(billing_router)
 
 
