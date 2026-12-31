@@ -527,3 +527,27 @@ def test_behind_the_hosts_proxy_the_connect_pages_come_back_over_https(tmp_path,
             assert c.post(f"{host}/api/billing/{path}", json={}).status_code == 200
     assert seen == ["https://staging.example.app/billing/connected", "https://staging.example.app/billing/giddh-connected",
                     "http://localhost:8000/billing/connected", "http://localhost:8000/billing/giddh-connected"]
+
+
+def test_a_mailbox_is_found_when_the_connect_page_does_not_come_back(tmp_path, monkeypatch, gmail):
+    """What happened on staging on 31 December 2026: the browser ended on the home page, never on /billing/connected."""
+    from recon import viasocket
+    c = fresh(tmp_path, monkeypatch)
+    for k in ("ORG_ID", "PROJECT_ID", "EMBED_SECRET"):
+        monkeypatch.setenv("VIASOCKET_" + k, "x")
+    there = [{"id": "half", "service_id": "g", "limit_pending": True}, {"id": "old", "service_id": "g", "isExpired": True}, {"id": "sheet", "service_id": "other"}]
+    monkeypatch.setattr(viasocket, "service_id_for", lambda *a: "g")
+    monkeypatch.setattr(viasocket, "list_connections", lambda u: there)
+    monkeypatch.setattr(viasocket, "find_enabled_app", lambda u, s, auth: "script-" + auth)
+    monkeypatch.setattr(viasocket, "run_action", lambda script, *a, **k: {"emailAddress": "accounts@co.example"})
+    find = lambda: c.post("/api/billing/mailboxes/find").json()
+    boxes = lambda: [(b["email"], b["auth_id"]) for b in c.tickets.state()["mailboxes"]]
+    assert find() == {"found": [], "half": True, "error": None} and boxes() == []
+    there[:] = [{"id": "a1", "service_id": "g"}, {"id": "a2", "service_id": "g"}]            # tried twice with the same mailbox
+    assert find()["found"] == ["accounts@co.example"] * 2 and boxes() == [("accounts@co.example", "a2")]
+    assert find()["found"] == [] and boxes() == [("accounts@co.example", "a2")]
+    c.delete("/api/billing/mailboxes/accounts@co.example")
+    assert find()["found"] == [] and boxes() == []                                           # a mailbox someone stopped reading stays away
+    there.append({"id": "a3", "service_id": "g"})
+    monkeypatch.setattr(viasocket, "run_action", lambda *a, **k: (_ for _ in ()).throw(viasocket.ViaSocketError("no permission", 403)))
+    assert "no permission" in find()["error"] and boxes() == []

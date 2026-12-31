@@ -72,6 +72,7 @@ async function route() {
   if (mt) return renderTds(mt[1]);
   if (location.hash.startsWith("#/tds")) return renderTdsHome();
   if (location.hash.startsWith("#/billing")) return renderBilling();
+  if (!location.hash && u.is_admin && billConnecting()) { location.replace("#/billing/settings"); return; }   // back from connecting a mailbox
   return renderHome();
 }
 

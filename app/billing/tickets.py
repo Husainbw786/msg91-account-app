@@ -66,7 +66,7 @@ def _save_links(new: list[dict]) -> None:
 
 def state() -> dict:
     s = get_store().get(COLL, "billing-state") or {}
-    return {"kind": STATE, "mailboxes": s.get("mailboxes") or [], "skipped": s.get("skipped") or []}
+    return {"kind": STATE, "mailboxes": s.get("mailboxes") or [], "skipped": s.get("skipped") or [], "dropped": s.get("dropped") or []}
 
 
 def change_state(fn: Callable[[dict], None]) -> None:
