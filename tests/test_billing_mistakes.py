@@ -1,7 +1,7 @@
 """Cases that went wrong once: each could have billed somebody wrongly, or twice. All made up."""
 import pytest
 
-from tests.test_billing import D, MAIL, Ai, again, details, do, first, gmail, paid, read, send, tickets  # noqa: F401
+from tests.test_billing import D, MAIL, Ai, again, details, do, first, gmail, make_first, paid, read, send, tickets  # noqa: F401
 from tests.test_billing_giddh import client, voucher  # noqa: F401
 
 UK = MAIL.replace("Germany", "UK")
@@ -50,7 +50,7 @@ def test_the_choice_is_only_for_uk_and_uae_and_ends_with_the_invoice(client, gma
     t = do(client, t, "/who-bills", who="INTL")
     t = do(client, t, "", method="put", **details(t, currency="GBP"))
     assert t["billed_as"] == "" and t["billed_by"] == "UK company" and t["problems"] == []
-    do(client, t, "/giddh/invoice")
+    make_first(client, t)
     do(client, t, "/who-bills", 409, who="INTL")
 
 

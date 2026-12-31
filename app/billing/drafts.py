@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from . import rules
 
-KINDS = {"payment_link": "Payment link", "kyc_request": "KYC request", "invoice": "Invoice", "reminder": "Payment reminder"}
+KINDS = {"payment_link": "Payment link", "kyc_request": "KYC request", "invoice": "Invoice", "receipt": "Receipt", "reminder": "Payment reminder"}
 
 
 def body(kind: str, t: dict, company: str, to_customer: bool) -> str:
@@ -13,7 +13,7 @@ def body(kind: str, t: dict, company: str, to_customer: bool) -> str:
     if who and not to_customer:
         hi += f"\n\nThis is for {who}" + (f" ({t['company']})" if t.get("company") and t["company"] != who else "") + "."
     for_what = f" for {t['description']}" if t.get("description") else ""
-    link, inv = t.get("link") or "", t.get("invoice") or {}
+    link, inv, rec = t.get("link") or "", t.get("invoice") or {}, t.get("receipt") or {}
     pay = f"\n\nYou can pay here:\n{link}" if link else ""
     if kind == "payment_link":
         after = f"Your invoice is {inv['number']}:\n{inv.get('url') or ''}".rstrip(":\n") if inv.get("number") else "We will share the invoice once the payment is received."
@@ -24,6 +24,11 @@ def body(kind: str, t: dict, company: str, to_customer: bool) -> str:
         of = f" of {t['company']}" if t.get("company") and to_customer else ""
         mid = (f"Before we can share the payment link{for_what}, we need the KYC documents{of} for our records:\n" + "".join(f"- {p}\n" for p in [*papers, "Registered address"])
                + "\nPlease reply to this email with them attached. We only need them once.")
+    elif kind == "receipt":
+        mid = f"Thank you, we have received the payment of {amount}. Here is the receipt {rec.get('number') or ''} for invoice {inv.get('number') or ''}:\n{rec.get('url') or ''}"
+    elif kind == "invoice" and t.get("payment") and rec.get("url"):
+        mid = (f"Thank you, we have received the payment of {amount}{for_what}. Your invoice and receipt are here:\n\n"
+               f"Invoice {inv.get('number') or ''}:\n{inv.get('url') or ''}\n\nReceipt {rec.get('number') or ''}:\n{rec['url']}")
     elif kind == "invoice" and t.get("payment"):
         mid = f"Thank you, we have received the payment. Here is invoice {inv.get('number') or ''} of {amount}{for_what}:\n{inv.get('url') or ''}"
     elif kind == "invoice":

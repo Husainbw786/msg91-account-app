@@ -212,8 +212,8 @@ def find_invoices(entity: str, unique: str, account: str, date: str) -> list[dic
     return [_voucher(i) for i in b.get("items") or [] if (i.get("account") or {}).get("uniqueName") == account]
 
 
-def pay(entity: str, conf: dict, account: str, t: dict, uid: str, number: str, amount: int, date: str, into: str, note: str) -> str:
-    """A receipt for the whole invoice, linked to it in the same step. Returns the receipt's number.
+def pay(entity: str, conf: dict, account: str, t: dict, uid: str, number: str, amount: int, date: str, into: str, note: str) -> dict:
+    """A receipt for the whole invoice, linked to it in the same step: {number, uid}.
 
     Giddh's own "mark as paid" (/invoices/{id}/action) is not used: for these companies it answers "Voucher updated" and records nothing."""
     exchange = _exchange(conf, t)
@@ -224,15 +224,16 @@ def pay(entity: str, conf: dict, account: str, t: dict, uid: str, number: str, a
         "adjustments": [{"uniqueName": uid, "voucherType": "sales", "voucherNumber": number, "amount": money}], "templateDetails": {"other": {}}}) or {}
     if not b.get("number"):
         raise Unclear("Giddh did not say which receipt it made.")
-    return str(b["number"])
+    return {"number": str(b["number"]), "uid": b.get("uniqueName") or ""}
 
 
-def invoice_pdf(entity: str, unique: str, uid: str) -> bytes:
-    b = request(entity, "POST", _co(unique) + "/download-file", {**V2, "fileType": "base64", "downloadOption": "VOUCHER"}, {"uniqueName": uid, "voucherType": "sales"})
+def pdf(entity: str, unique: str, uid: str, kind: str = "sales") -> bytes:
+    """An invoice (sales) or a receipt, as Giddh prints it."""
+    b = request(entity, "POST", _co(unique) + "/download-file", {**V2, "fileType": "base64", "downloadOption": "VOUCHER"}, {"uniqueName": uid, "voucherType": kind})
     try:
         pdf = base64.b64decode((b or {}).get("data") or "")
     except (binascii.Error, ValueError, AttributeError):
         pdf = b""
     if not pdf.startswith(b"%PDF"):
-        raise Refused("Giddh did not give the invoice as a PDF.")
+        raise Refused("Giddh did not give the PDF.")
     return pdf
