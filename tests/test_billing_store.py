@@ -115,7 +115,10 @@ def test_the_page_says_when_the_database_is_away(dash, monkeypatch):
     from fastapi.testclient import TestClient
     monkeypatch.setenv("AUTH_DISABLED", "1")
     monkeypatch.setenv("SECRET_KEY", "x")
-    for m in [m for m in sys.modules if m.startswith("app.") and m != "app.store"]:
+    for m in [m for m in sys.modules if m.startswith("app.") and m != "app.store"][::-1]:
+        parent, _, child = m.rpartition(".")
+        if hasattr(sys.modules.get(parent), child):       # the package remembers its old modules too
+            monkeypatch.delattr(sys.modules[parent], child)
         monkeypatch.delitem(sys.modules, m)
     import app.main as main
     c = TestClient(main.app)
