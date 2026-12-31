@@ -25,6 +25,7 @@ BUDGET = 200                                        # seconds one check may take
 BILLED = re.compile(r"invoice (?:is |has been )?(?:attached|enclosed|shared|sent)|(?:attached|enclosed|find|sharing) (?:the |your )?(?:tax )?invoice|payment (?:is |has been )?received|received (?:the |your )?payment", re.I)
 SEEN = 4000                                         # email ids remembered per mailbox
 BATCH = 300                                         # emails held in memory at once (the server has 256 MB)
+COPY = dt.timedelta(minutes=10)                     # one email reaches two mailboxes within this time
 SKIP_LABELS = {"DRAFT", "SPAM", "TRASH", "CHAT"}
 _running = threading.Lock()
 
@@ -71,16 +72,19 @@ class Check:
         self.began, self.since = began, since
         self.conf, self.ai = tickets.settings(), default_backend()
         self.count = {"emails": 0, "tickets": 0, "replies": 0, "skipped": 0}
-        self.by_thread, self.by_fp, self.by_client = {}, {}, {}
+        self.by_thread, self.by_fp, self.by_client, self.boxes = {}, {}, {}, {}
         self.ours = {b["email"] for b in tickets.state()["mailboxes"]}
         for t in tickets.all_tickets():
             self._index(t)
 
     def _index(self, t: dict) -> None:
+        self.boxes[t["id"]] = {s["mailbox"] for s in t["sources"]}
         for s in t["sources"]:                      # one email may ask for several clients: then its answers belong to each
             self.by_thread.setdefault((s["mailbox"], s["thread_id"]), {})[t["id"]] = 1
         for m in t["messages"]:
-            self.by_fp.setdefault(m["fp"], {})[t["id"]] = 1
+            dates = self.by_fp.setdefault(m["fp"], {}).setdefault(t["id"], [])
+            if m.get("date") and m["date"] not in dates:
+                dates.append(m["date"])
         if t.get("email") and asked_for_kyc(t):
             self.by_client.setdefault(t["email"].lower(), t["id"])
 
@@ -153,8 +157,10 @@ class Check:
         fp, source = fingerprint(sender, subject, text, when.isoformat()), {"mailbox": me, "thread_id": e["threadId"]}
         msg = {"from": sender[:300], "to": (e.get("to") or "")[:1000], "cc": (e.get("cc") or "")[:1000], "subject": subject, "date": when.isoformat(),
                "text": text, "files": int(e.get("attachmentCount") or 0), "own": own, "url": e.get("emailUrl") if str(e.get("emailUrl") or "").startswith("https://") else "", "fp": fp}
-        if fp in self.by_fp:                        # the copy another mailbox received
-            for tid in list(self.by_fp[fp]):
+        same = [tid for tid, dates in self.by_fp.get(fp, {}).items() if any(abs(when - _date(d)) <= COPY for d in dates)
+                and (tid in self.by_thread.get(thread, {}) or me not in self.boxes[tid])]
+        if same:                                    # read before, or the copy another mailbox received
+            for tid in same:
                 if tid not in self.by_thread.get(thread, {}):
                     self._index(tickets.change(tid, lambda t: t["sources"].append(source), "system"))
             return
@@ -175,8 +181,9 @@ class Check:
         if not got:
             self._skip(e, when, "")
             return
+        again = fp if fp not in self.by_fp else f"{fp}@{e['id']}"      # the same words sent again are a request of their own; a person says whether it is the same order
         for i, fields in enumerate(got):
-            self._index(tickets.create(ticket_id(fp, i), msg, source, fields, "system"))
+            self._index(tickets.create(ticket_id(again, i), msg, source, fields, "system"))
             self.count["tickets"] += 1
 
     def _skip(self, e: dict, when: dt.datetime, why: str) -> None:
