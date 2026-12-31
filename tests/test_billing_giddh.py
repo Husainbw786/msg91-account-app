@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from tests.fake_giddh import pdf
-from tests.test_billing import D, INDIA, MAIL, details, do, first, fresh, gmail, paid, send, tickets  # noqa: F401
+from tests.test_billing import D, INDIA, MAIL, details, do, first, fresh, gmail, make_first, paid, send, tickets  # noqa: F401
 
 
 @pytest.fixture()
@@ -74,7 +74,7 @@ def test_the_same_customer_keeps_one_account(client, gmail):  # noqa: F811
 
 
 def test_invoice_first_then_payment_makes_one_invoice(client, gmail):  # noqa: F811
-    t = do(client, first(client, gmail), "/giddh/invoice")
+    t = make_first(client, first(client, gmail))
     assert t["invoice"]["number"] == "USD-1" and t["status"] == "new" and voucher(client)["status"] == "UNPAID"
     do(client, t, "/giddh/invoice", 409)
     do(client, t, "", 409, method="put", **details(t, amount="10"))
@@ -216,7 +216,7 @@ NOON = dt.datetime(2026, 12, 30, 12)                                            
 
 
 def waiting(c, gmail):  # noqa: F811
-    t = send(c, do(c, first(c, gmail), "/giddh/invoice"), "invoice")
+    t = send(c, make_first(c, first(c, gmail)), "invoice")
     age(c, t, "invoice", 5)
     return t
 
@@ -321,7 +321,7 @@ def test_a_customer_who_needs_the_invoice_first_gets_it_with_the_payment_link(cl
     assert "once the payment is received" in send(client, t, "payment_link")["drafts"][0]["body"]
     t = do(client, t, "", method="put", **details(tickets(client)[0] | {"link": "https://pay.example/150"}, invoice_first=True))
     assert "invoice before paying" in client.post(f"/api/billing/tickets/{t['id']}/drafts", json={"kind": "payment_link"}).json()["detail"]
-    t = do(client, t, "/giddh/invoice")
+    t = make_first(client, t)
     t = do(client, t, "/drafts", kind="payment_link")
     body = next(d for d in t["drafts"] if d["state"] == "draft")["body"]
     assert "once the payment is received" not in body and "Your invoice is USD-1:\nhttps://giddh.example" in body
@@ -344,7 +344,7 @@ def test_the_receipt_goes_out_with_the_invoice(client, gmail, monkeypatch):  # n
 
 def test_invoice_first_then_the_receipt_follows_in_its_own_email(client, gmail, monkeypatch):  # noqa: F811
     monkeypatch.setenv("APP_URL", "https://billing.example")
-    t = send(client, do(client, first(client, gmail), "/giddh/invoice"), "invoice")
+    t = send(client, make_first(client, first(client, gmail)), "invoice")
     do(client, t, "/drafts", 409, kind="receipt")                                             # no receipt yet
     t = paid(client, t, giddh=True)
     d = next(d for d in t["drafts"] if d["state"] == "draft")
@@ -360,3 +360,9 @@ def test_an_email_that_was_only_written_can_be_thrown_away(client, gmail):  # no
     assert t["drafts"] == [] and not t["kyc_asked"]
     t = send(client, t, "kyc_request")
     assert client.delete(f"/api/billing/tickets/{t['id']}/drafts/{t['drafts'][0]['id']}").status_code == 409
+
+
+def test_the_invoice_waits_for_the_payment_unless_the_customer_needs_it_first(client, gmail):  # noqa: F811
+    t = first(client, gmail)
+    assert "when the payment is confirmed" in client.post(f"/api/billing/tickets/{t['id']}/giddh/invoice").json()["detail"] and client.fake.calls == []
+    assert make_first(client, t)["invoice"]["number"] == "USD-1"

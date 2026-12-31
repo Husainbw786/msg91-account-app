@@ -178,7 +178,16 @@ def send(c, t, kind, status=200, how="send", **over):
 
 
 def paid(c, t, status=200, **k):
+    """The link has gone out before anybody pays; tests that are not about that email skip it."""
+    if c.tickets.get(t["id"])["status"] == "new":
+        c.tickets.change(t["id"], lambda x: x.update(status="link_sent"), "dev")
     return do(c, t, "/payment", status, **{"amount": "150", "gateway": "Stripe", "received_on": "2026-12-21", **k})
+
+
+def make_first(c, t, status=200):
+    """This customer needs the invoice before paying: it is made now."""
+    c.tickets.change(t["id"], lambda x: x.update(invoice_first=True), "dev")
+    return do(c, t, "/giddh/invoice", status)
 
 
 def again(c, forget=False):
@@ -551,3 +560,12 @@ def test_a_mailbox_is_found_when_the_connect_page_does_not_come_back(tmp_path, m
     there.append({"id": "a3", "service_id": "g"})
     monkeypatch.setattr(viasocket, "run_action", lambda *a, **k: (_ for _ in ()).throw(viasocket.ViaSocketError("no permission", 403)))
     assert "no permission" in find()["error"] and boxes() == []
+
+
+def test_a_payment_cannot_be_confirmed_before_the_link_is_sent(client, gmail):
+    """KYC, then the link, then the payment. The form used to be open from the start."""
+    t = first(client, gmail)
+    r = client.post(f"/api/billing/tickets/{t['id']}/payment", json={"amount": "150", "gateway": "Stripe", "received_on": "2026-12-21"})
+    assert r.status_code == 409 and "has not been sent yet" in r.json()["detail"] and not t["can_pay"]
+    t = send(client, t, "payment_link")
+    assert t["can_pay"] and paid(client, t)["status"] == "paid"

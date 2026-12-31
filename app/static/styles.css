@@ -164,3 +164,4 @@ button.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .bfiles { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-top: 8px; } .bfiles a { padding: 3px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; background: var(--bg); }
 @media (max-width: 700px) { .bbar { flex-wrap: wrap; } .bbar input { order: 3; flex-basis: 100%; } .bboard { grid-template-columns: repeat(6, 82vw); scroll-snap-type: x proximity; } .bcol { scroll-snap-align: start; } .bcards { max-height: none; } }
 @media (prefers-reduced-motion: reduce) { .btrack, .btrack::after { transition: none; } }
+.block { padding: 14px 18px; background: transparent; border-style: dashed; color: var(--muted); } .block strong { margin-right: 8px; font-weight: 600; }

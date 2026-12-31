@@ -444,6 +444,11 @@ def resolve(tid: str, did: str, went_out: bool, by: str) -> dict:
 
 
 # ------------------------------------------------------------------------ money and Giddh
+def can_pay(t: dict) -> bool:
+    """The client has the link or the invoice to pay with, or Giddh itself shows the money."""
+    return t["status"] in ("link_sent", "invoice_sent") or bool((t.get("giddh") or {}).get("paid"))
+
+
 def set_payment(tid: str, amount: int, gateway: str, reference: str, received_on: str, confirm: bool, no_kyc: bool, by: str) -> dict:
     def fn(t):
         _open(t)
@@ -452,6 +457,8 @@ def set_payment(tid: str, amount: int, gateway: str, reference: str, received_on
         stop = next((p for p in rules.problems(t, settings()["entities"]) if p["code"] in ("old", "duplicate", "who_bills")), None)
         if stop:
             raise Refused(stop["text"])
+        if not can_pay(t):
+            raise Refused("The payment link has not been sent yet. Send it first, then confirm the payment.")
         if not rules.kyc_ok(t) and not no_kyc:
             raise Refused("KYC of this client is still missing. Settle it first, or tick the box to record the payment without it.")
         if amount != t["amount"] and not confirm:
@@ -538,7 +545,7 @@ def public(t: dict, conf: dict, full: bool = False) -> dict:
                amount_text=rules.show(t.get("amount"), t.get("currency") or ""), unclear=any(settle(d)["state"] in ("unknown", "failed") for d in t["drafts"]))
     from . import books                             # books builds on this module
     g = books.view(t)
-    out.update(giddh={k: g.get(k) for k in ("state", "step", "error", "uid", "account", "paid")}, giddh_ready=books.linked(ent, conf), invoice_emailed=invoice_emailed(t), receipt_due=receipt_due(t))
+    out.update(giddh={k: g.get(k) for k in ("state", "step", "error", "uid", "account", "paid")}, giddh_ready=books.linked(ent, conf), invoice_emailed=invoice_emailed(t), receipt_due=receipt_due(t), can_pay=open_ and can_pay(t))
     out["kyc_missing"] = not rules.kyc_ok(t)
     if full:
         base, cur = conf["entities"].get(ent) or {}, t.get("currency")

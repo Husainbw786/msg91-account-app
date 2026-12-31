@@ -132,6 +132,8 @@ def invoice(tid: str, by: str, site: str = "") -> dict:
             raise Refused(found[0]["text"])
         if t["invoice"].get("number"):
             raise Refused("This request already has an invoice.")
+        if not t.get("invoice_first"):
+            raise Refused("The invoice is made when the payment is confirmed. If this customer needs it before paying, tick that in Details first.")
         return _invoice(t, by, today(), site)
     return _run(tid, by, steps)
 
