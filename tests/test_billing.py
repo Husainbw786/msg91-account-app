@@ -513,3 +513,17 @@ def test_dbdash_keeps_billing_in_the_runs_table_until_it_has_its_own(monkeypatch
     assert DbDashStore().tables["billing"] == "table_runs"
     monkeypatch.setenv("DBDASH_TABLE_BILLING", "own")
     assert DbDashStore().tables["billing"] == "own"
+
+
+def test_behind_the_hosts_proxy_the_connect_pages_come_back_over_https(tmp_path, monkeypatch, gmail):
+    """The host passes requests on as http; viaSocket refuses a return address that is not https."""
+    c, seen = fresh(tmp_path, monkeypatch), []
+    monkeypatch.delenv("APP_URL", raising=False)
+    monkeypatch.setattr(sys.modules["app.billing.mail"], "configured", lambda: True)
+    monkeypatch.setattr(sys.modules["app.billing.mail"], "connect_url", lambda back, state: seen.append(back) or "https://connect.example")
+    monkeypatch.setattr(sys.modules["app.billing.giddh_mcp"], "start", lambda back, which: seen.append(back) or ("https://giddh.example", {"state": "s", "which": which}))
+    for host in ("http://staging.example.app", "http://localhost:8000"):
+        for path in ("mailboxes", "giddh-login"):
+            assert c.post(f"{host}/api/billing/{path}", json={}).status_code == 200
+    assert seen == ["https://staging.example.app/billing/connected", "https://staging.example.app/billing/giddh-connected",
+                    "http://localhost:8000/billing/connected", "http://localhost:8000/billing/giddh-connected"]
