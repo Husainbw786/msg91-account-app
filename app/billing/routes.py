@@ -12,7 +12,7 @@ from typing import Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse, Response
 from pydantic import BaseModel, Field
 
 from recon.ai import default_backend
@@ -43,6 +43,12 @@ def _do(fn, *args) -> dict:
         raise HTTPException(404, "Billing request not found")
     except tickets.Refused as exc:
         raise HTTPException(409, str(exc))
+
+
+def _site(request: Request) -> str:
+    """This app's address as a customer reaches it. Behind the host's proxy a request can look like http."""
+    base = (os.environ.get("APP_URL") or str(request.base_url)).rstrip("/")
+    return base if os.environ.get("APP_URL") or request.url.hostname in ("localhost", "127.0.0.1", "testserver") else re.sub(r"^http:", "https:", base)
 
 
 def _amount(value: str) -> int:
@@ -213,21 +219,34 @@ class Payment(BaseModel):
 
 
 @router.post("/api/billing/tickets/{tid}/payment")
-def payment(tid: str, body: Payment, user: dict = Depends(user_)):
+def payment(tid: str, body: Payment, request: Request, user: dict = Depends(user_)):
     if body.received_on > dt.date.today() + dt.timedelta(days=1):
         raise HTTPException(400, "The payment date is in the future.")
     done = _do(tickets.set_payment, tid, _amount(body.amount), body.gateway, body.reference.strip(), body.received_on.isoformat(), body.confirm, body.no_kyc, user["username"])
     if not body.giddh:
         return done
     try:
-        return _do(books.record, tid, user["username"])
+        return _do(books.record, tid, user["username"], _site(request))
     except HTTPException as exc:                                # the payment stays confirmed; the page says what is missing for Giddh
         return {**done, "giddh": {**done["giddh"], "state": "failed", "error": exc.detail}}
 
 
 @router.post("/api/billing/tickets/{tid}/giddh/{step}")
-def in_giddh(tid: str, step: Literal["invoice", "record", "recheck"], user: dict = Depends(user_)):
-    return _do(getattr(books, step), tid, user["username"])
+def in_giddh(tid: str, step: Literal["invoice", "record", "recheck"], request: Request, user: dict = Depends(user_)):
+    return _do(getattr(books, step), tid, user["username"], _site(request))
+
+
+@router.get(books.PDF_PATH + "{tid}/{key}/{name}")
+def invoice_pdf(tid: str, key: str, name: str):
+    """The invoice for the customer, without a sign-in: the address has a long random key, like the link Giddh would send."""
+    try:
+        pdf = books.pdf(tid, key)
+    except (giddh.Refused, giddh.Unclear):
+        log.exception("billing: invoice pdf")
+        return _say("Invoice", "The invoice cannot be opened right now. Please try again in a few minutes.", 503)
+    if pdf is None:
+        return _say("Invoice not found", "This link is not valid. Please ask the accounts team for a new one.", 404)
+    return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": "inline", "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex", "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff"})
 
 
 class WhoBills(BaseModel):

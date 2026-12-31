@@ -1,4 +1,5 @@
 """A pretend Giddh with four companies, answering in the shapes of https://giddh.com/api. For tests and local demos only."""
+import base64
 from urllib.parse import unquote
 
 from app.billing import giddh
@@ -11,9 +12,9 @@ LINKS = {e: {"company": c, "income": "blog-inclusion", "income_name": "Blog Incl
 
 class FakeGiddh:
     def __init__(self):
-        self.customers, self.vouchers, self.calls, self.added = {}, {}, [], []
+        self.customers, self.vouchers, self.calls, self.added, self.receipts = {}, {}, [], [], []
         self.fail = {}                              # "invoice" / "pay" -> exception to raise; ("invoice", "after") does the work first
-        self.ignore_tax = False
+        self.ignore_tax = self.ignore_link = False
 
     def made(self, what):
         return [c for c in self.calls if c == what]
@@ -55,7 +56,13 @@ class FakeGiddh:
             self.added.append((co, body["uniqueName"], body["name"]))
             return {"uniqueName": body["uniqueName"]}
         if rest[0] == "groups":
+            if (body.get("email") or "").endswith("@no-mail.example"):
+                raise giddh.Refused(f"The email: {body['email']} is invalid.", 400)
             return self._step("customer", lambda: self.customers.setdefault((co, body["uniqueName"]), body))
+        if rest[-2:] == ["vouchers", "generate"] and body["type"] == "receipt":
+            return self._step("pay", lambda: self._pay(co, rest[1], body))
+        if rest == ["download-file"]:
+            return {"data": base64.b64encode(f"%PDF-1.4 {self.vouchers[(co, body['uniqueName'])]['number']}".encode()).decode(), "attachments": []}
         if rest[-2:] == ["vouchers", "generate"]:
             return self._step("invoice", lambda: self._invoice(co, rest[1], body))
         if rest[0] == "accounts" and rest[-1] == "vouchers":
@@ -64,7 +71,7 @@ class FakeGiddh:
             return {"items": [{"voucherNumber": v["number"], "uniqueName": v["uniqueName"], "account": {"uniqueName": v["acc"]}, "grandTotal": v["grandTotal"], "balanceDue": v["balanceTotal"],
                                "balanceStatus": v["status"]} for (c, _), v in self.vouchers.items() if c == co and v["date"] == body["from"]]}
         if rest[0] == "invoices":
-            return self._step("pay", lambda: self._pay(co, rest[1], body))
+            return "Voucher updated."                # as the real one: it says so and records nothing
         raise AssertionError(path)
 
     def _invoice(self, co, acc, body):
@@ -78,8 +85,12 @@ class FakeGiddh:
         self.vouchers[(co, v["uniqueName"])] = v
         return v
 
-    def _pay(self, co, uid, body):
-        v = self.vouchers[(co, uid)]
-        left = round(v["balanceTotal"]["amountForAccount"] - body["amount"], 2)
-        v.update(balanceTotal={"amountForAccount": left}, status="PAID" if left <= 0 else "PARTIAL-PAID", into=body["accountUniqueName"], paid_on=body["paymentDate"])
-        return "Invoice Successfully Updated."
+    def _pay(self, co, acc, body):
+        link, line = body["adjustments"][0], body["entries"][0]["transactions"][0]
+        v = self.vouchers[(co, link["uniqueName"])]
+        assert (v["acc"], v["number"]) == (acc, link["voucherNumber"]) and link["amount"] == line["amount"] and body["exchangeRate"] == v["sent"]["exchangeRate"]
+        self.receipts.append(body)
+        if not self.ignore_link:
+            left = round(v["balanceTotal"]["amountForAccount"] - link["amount"]["amountForAccount"], 2)
+            v.update(balanceTotal={"amountForAccount": left}, status="PAID" if left <= 0 else "PARTIAL-PAID", into=line["account"]["uniqueName"], paid_on=body["date"])
+        return {"number": f"RCPT-{len(self.receipts)}", "uniqueName": f"r{len(self.receipts)}", "type": "receipt"}

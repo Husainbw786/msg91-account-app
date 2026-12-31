@@ -50,8 +50,9 @@ def page(script_id: str, token: str = "") -> tuple[list[dict], str]:
     return got.get("emails") or [], got.get("nextPageToken") or ""
 
 
-def reply(script_id: str, thread_id: str, to: str, cc: str, text: str) -> dict:
-    data = {"threadId": thread_id, "replyMode": "specific", "to": to, "messageType": "text", "messageBody": text, **({"cc": cc} if cc else {})}
+def reply(script_id: str, thread_id: str, to: str, cc: str, text: str, attach: str = "") -> dict:
+    """attach: the public address of a file to attach. Gmail leaves it out when it cannot be fetched, so the text has the link too."""
+    data = {"threadId": thread_id, "replyMode": "specific", "to": to, "messageType": "text", "messageBody": text, **({"cc": cc} if cc else {}), **({"attachments": attach} if attach else {})}
     try:
         got = viasocket.run_action(script_id, REPLY[0], data, REPLY[1])
     except viasocket.ViaSocketError as exc:
