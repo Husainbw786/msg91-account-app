@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from recon.ai import default_backend
 
 from .. import auth
-from . import books, clients, extract, giddh, mail, rules, sync, tickets
+from . import books, clients, extract, giddh, giddh_mcp, mail, rules, sync, tickets
 
 log = logging.getLogger("app.billing")
 router = APIRouter()
@@ -378,7 +378,7 @@ class SettingsIn(BaseModel):
 @router.get("/api/billing/settings")
 def get_settings(admin: dict = Depends(admin_)):
     s = tickets.settings()
-    return {**{k: s[k] for k in ("entities", "senders", "start_from", "auto_reminders")}, "giddh_keys": {e: giddh.configured(e) for e in rules.ENTITIES}, "links": [{**x, "amount": f"{x['amount'] / 100:.2f}"} for x in tickets.links()]}
+    return {**{k: s[k] for k in ("entities", "senders", "start_from", "auto_reminders")}, "giddh_ready": {e: giddh.configured(e) for e in rules.ENTITIES}, "giddh_signins": giddh_mcp.public(), "links": [{**x, "amount": f"{x['amount'] / 100:.2f}"} for x in tickets.links()]}
 
 
 @router.put("/api/billing/settings")
@@ -416,11 +416,58 @@ def put_settings(body: SettingsIn, admin: dict = Depends(admin_)):
 
 def _ask(fn, entity: str, *args):
     if not giddh.configured(entity):
-        raise HTTPException(409, "The Giddh key is not set on the server (GIDDH_AUTH_KEY).")
+        raise HTTPException(409, "Connect Giddh first.")
     try:
         return fn(entity, *args)
     except (giddh.Refused, giddh.Unclear) as exc:
         raise HTTPException(400, f"Giddh: {exc}")
+
+
+_signing: dict[str, dict] = {}                                 # state -> what finish() needs; on the server, for ten minutes
+
+
+class GiddhLogin(BaseModel):
+    which: Literal["ALL", "IN", "UK", "UAE", "INTL"] = "ALL"
+
+
+@router.post("/api/billing/giddh-login")
+def giddh_login(body: GiddhLogin, request: Request, admin: dict = Depends(admin_)):
+    """The address of Giddh's own sign-in page. It sends the browser back to /billing/giddh-connected."""
+    base = (os.environ.get("APP_URL") or str(request.base_url)).rstrip("/")
+    try:
+        url, pending = giddh_mcp.start(base + "/billing/giddh-connected", body.which)
+    except Exception as exc:
+        log.exception("billing: giddh sign-in")
+        raise HTTPException(502, f"Giddh's sign-in page could not be opened: {exc}")
+    now = tickets.now()
+    for k in [k for k, v in _signing.items() if (now - v["began"]).total_seconds() > 600]:
+        del _signing[k]
+    _signing[pending["state"]] = {**pending, "began": now}
+    request.session["giddh_login"] = pending["state"]
+    return {"url": url}
+
+
+@router.get("/billing/giddh-connected")
+async def giddh_connected(request: Request, code: str = "", state: str = "", error: str = ""):
+    try:
+        admin = auth.require_admin(request)
+    except HTTPException:
+        return RedirectResponse("/#/billing", status_code=303)
+    want = request.session.pop("giddh_login", "")
+    pending = _signing.pop(want, None) if want and hmac.compare_digest(want.encode(), state.encode()) else None
+    if pending and code and not error:
+        try:
+            await run_in_threadpool(giddh_mcp.finish, code, pending, admin["username"])
+            return RedirectResponse("/#/billing/settings/giddh", status_code=303)
+        except Exception:
+            log.exception("billing: connecting Giddh")
+    return RedirectResponse("/#/billing/settings/" + ("cancelled" if error == "access_denied" else "giddh-failed"), status_code=303)
+
+
+@router.delete("/api/billing/giddh-login/{which}")
+def giddh_logout(which: Literal["ALL", "IN", "UK", "UAE", "INTL"], admin: dict = Depends(admin_)):
+    giddh_mcp.disconnect(which)
+    return {"ok": True}
 
 
 @router.get("/api/billing/giddh/{entity}")

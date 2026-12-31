@@ -162,7 +162,7 @@ def test_undone_and_recorded_again_pays_once(client, gmail):  # noqa: F811
 
 def test_settings_check_the_company_in_giddh(client):
     s = client.get("/api/billing/settings").json()
-    assert "test-key" not in str(s) and s["giddh_keys"]["IN"] is True
+    assert "test-key" not in str(s) and s["giddh_ready"]["IN"] is True
     c = client.get("/api/billing/giddh/IN", params={"company": "demo-in"}).json()
     assert (c["name"], c["currency"], [x["unique"] for x in c["income"]], c["taxes"][0]["rate"]) == ("Demo India", "INR", ["blog-inclusion"], 18)
     assert {x["unique"] for x in c["money"]} == {"stripe", "razorpay", "paypal", "bank"}

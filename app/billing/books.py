@@ -45,7 +45,7 @@ def setup(t: dict) -> tuple[str, dict]:
     e = tickets.settings()["entities"][ent]
     conf, name = e.get("giddh") or {}, e["name"]
     if not giddh.configured(ent):
-        raise Refused(f"The Giddh key for {name} is not set on the server.")
+        raise Refused(f"Giddh is not connected for {name}. An administrator does this in Billing settings.")
     if not conf.get("company") or not conf.get("income"):
         raise Refused(f"{name} is not linked to Giddh yet. An administrator does this in Billing settings.")
     if conf.get("currency") != t.get("currency") and ent in ("UK", "UAE") and t.get("billed_as") == "own":

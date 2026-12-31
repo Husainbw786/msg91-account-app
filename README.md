@@ -113,7 +113,8 @@ view"; the whole workbook is fetched, so tab selection works).
 | `STORAGE`, `DBDASH_DB_ID`, `DBDASH_AUTH_KEY`, `DBDASH_TABLE_USERS/RUNS/FILES/PROFILES/CHECKS`, `DBDASH_TABLE_RECONCILIATIONS`, `DBDASH_TABLE_PAYMENT_CHECKS` | `dbdash` keeps users, runs, files and learned formats in viaSocket Table (DB Dash) database Reconcile_app; `sqlite` keeps them in a local file. Staging and production do not share their run history |
 | `DBDASH_TABLE_BILLING` | Billing tickets, settings and mailboxes (fields `name` and `data`). Until it is set they live in the runs table |
 | `DBDASH_TABLE_BILLING_CLIENTS`, `DBDASH_TABLE_BILLING_LINKS` | Clients with their KYC; payment links. Until they are set these live in the billing table |
-| `GIDDH_AUTH_KEY` | Giddh's API key for billing. `GIDDH_AUTH_KEY_IN`, `_UK`, `_UAE`, `_INTL` set another key for one company |
+| `GIDDH_MCP_URL` | Giddh's MCP server, default `https://mcp.giddh.com/mcp` |
+| `GIDDH_AUTH_KEY` | Not needed with "Connect Giddh". An API key used for companies without a sign-in. `GIDDH_AUTH_KEY_IN`, `_UK`, `_UAE`, `_INTL` set another key for one company |
 | `CRON_SECRET` | Made by Embarko for an app with timers. Without it the billing email check on the timer is refused |
 | `DATA_DIR` / `RECON_DATA_DIR` | Where the SQLite database, uploads, reports and learned profiles live |
 | `APP_URL` | The app's public https address (links in the readable tables; page images for the PDF vision reader) |
@@ -145,8 +146,10 @@ view"; the whole workbook is fetched, so tab selection works).
 again), an unread reply (it may correct the amount), and an email older than 14 days on arrival (already billed, or not?).
 
 **Setting up:** set `VIASOCKET_*` and `APP_URL`; sign in as an administrator; Billing → Settings: connect each mailbox, then add the sales team's addresses, the
-companies and the reusable payment links. For Giddh, set `GIDDH_AUTH_KEY`, then link each company in the same settings: its unique name, income account, tax and
-the account each gateway's money goes to. Moving from test to real companies is only that: another key and other names. Users → "Allow billing" gives a person access; administrators always have it.
+companies and the reusable payment links. For Giddh, click "Connect Giddh" there and sign in on Giddh's own page: the app then works through Giddh's MCP server
+(`app/billing/giddh_mcp.py`) and keeps the sign-in alive. Then link each company: its unique name, income account, tax and the account each gateway's
+money goes to. Moving from test to real companies is only that: another sign-in and other names. The sign-in is stored encrypted with `SECRET_KEY`;
+after changing that key, connect again. Users → "Allow billing" gives a person access; administrators always have it.
 
 ### Deploying to Embarko
 

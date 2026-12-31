@@ -1,7 +1,7 @@
 """Giddh over its API (https://giddh.com/api), one company at a time. Only what billing needs; tickets are not known here.
 
-Keys come from the environment and never reach the browser: GIDDH_AUTH_KEY for all companies, or GIDDH_AUTH_KEY_IN, _UK,
-_UAE, _INTL for one. A change that gets no clear answer raises Unclear: it may have happened, so it is never repeated blindly."""
+It goes through Giddh's MCP server once an administrator has connected it (giddh_mcp.py). Without that, a key from the
+environment works too: GIDDH_AUTH_KEY for all companies, or GIDDH_AUTH_KEY_IN, _UK, _UAE, _INTL for one. A change that gets no clear answer raises Unclear: it may have happened, so it is never repeated blindly."""
 from __future__ import annotations
 
 import datetime as dt
@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import httpx
 
-from . import rules
+from . import giddh_mcp, rules
 
 DEBTORS = "sundrydebtors"
 V2 = {"voucherVersion": 2}
@@ -36,11 +36,18 @@ def _key(entity: str) -> str:
 
 
 def configured(entity: str) -> bool:
-    return bool(_key(entity))
+    return giddh_mcp.connected(entity) or bool(_key(entity))
 
 
 def request(entity: str, method: str, path: str, params: Optional[dict] = None, body: Any = None) -> Any:
     """The "body" of Giddh's answer. path parts must be quoted by the caller."""
+    if giddh_mcp.connected(entity) or not _key(entity):
+        try:
+            return _answer(*giddh_mcp.request(entity, method, path, params, body), method != "GET")
+        except giddh_mcp.NoAnswer as exc:
+            raise (Unclear if method != "GET" else Refused)(str(exc)) from exc
+        except (giddh_mcp.SignInEnded, giddh_mcp.NotReached) as exc:
+            raise Refused(str(exc)) from exc
     base = (os.environ.get("GIDDH_API_URL") or "https://api.giddh.com").rstrip("/")
     changes = method != "GET"
     try:
@@ -54,12 +61,16 @@ def request(entity: str, method: str, path: str, params: Optional[dict] = None, 
         data = r.json()
     except ValueError:
         data = {}
-    data = data if isinstance(data, dict) else {}
-    if r.status_code >= 500 or r.status_code == 408:
-        raise (Unclear if changes else Refused)(str(data.get("message") or f"Giddh had a problem ({r.status_code})."))
-    if r.status_code >= 400 or data.get("status") == "error":
-        text = "Giddh did not accept the key." if r.status_code == 401 else str(data.get("message") or f"Giddh refused the request ({r.status_code}).")
-        raise Refused(text[:300], r.status_code)
+    return _answer(r.status_code, data if isinstance(data, dict) else {}, changes)
+
+
+def _answer(status: int, data: dict, changes: bool) -> Any:
+    """What Giddh's API said, whichever way it was asked."""
+    if status >= 500 or status == 408:
+        raise (Unclear if changes else Refused)(str(data.get("message") or f"Giddh had a problem ({status})."))
+    if status >= 400 or data.get("status") == "error":
+        text = "Giddh did not accept the sign-in or key." if status == 401 else str(data.get("message") or f"Giddh refused the request ({status}).")
+        raise Refused(text[:300], status)
     if data.get("status") != "success":
         raise (Unclear if changes else Refused)("Giddh gave an answer this app does not understand.")
     return data.get("body")
