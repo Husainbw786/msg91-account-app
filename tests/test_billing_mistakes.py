@@ -165,3 +165,26 @@ def test_an_old_email_can_still_be_billed(client, gmail):  # noqa: F811
     t = old(client, gmail, "Thanks, we will look at it.")
     assert not t["billed_hint"]
     assert codes(do(client, t, "/still-to-bill")) == ["kyc"]
+
+
+def test_the_same_words_sent_again_are_not_swallowed(client, gmail):  # noqa: F811
+    """31 December 2026 on staging: a second email with the text of the first one, two hours later, was dropped without a word."""
+    first(client, gmail)
+    client.tickets.change_state(lambda s: s["mailboxes"].append({"email": "two@co.example", "script_id": "two", "auth_id": "y"}))
+    gmail.add("two", "copy", date="2026-12-20T10:00:40.000Z")                                    # the first one, in another mailbox
+    again(client)
+    assert len(tickets(client)) == 1
+    gmail.add("accounts", "m2", date="2026-12-20T12:30:00.000Z")                                  # sent again
+    gmail.add("two", "copy2", date="2026-12-20T12:30:30.000Z")
+    again(client)
+    ts = tickets(client)
+    assert len(ts) == 2 and [p["code"] for p in ts[0]["problems"]][:1] == ["duplicate"]            # a person decides
+    again(client)
+    client.tickets.change_state(lambda s: [b.update(seen=[], checked_to=None) for b in s["mailboxes"]])
+    again(client)                                                                                # everything read again
+    assert len(tickets(client)) == 2
+    t = client.tickets.all_tickets()
+    assert all({s["mailbox"] for s in x["sources"]} == {"accounts@co.example", "two@co.example"} and len(x["sources"]) == 2 for x in t)
+    gmail.add("accounts", "m3", date="2026-12-20T12:33:00.000Z")                                  # clicked Send twice
+    again(client)
+    assert len(tickets(client)) == 3
