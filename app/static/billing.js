@@ -273,27 +273,30 @@ function bindBillTicket(t) {
 const renderBillTicketButton = (b, was) => { b.textContent = { invoice: "Create invoice in Giddh", record: "Record in Giddh", recheck: "Check in Giddh" }[was]; };
 
 // ------------------------------------------------------------------ settings (administrators)
+const BILL_WHERE = { IN: "India", UK: "United Kingdom", UAE: "United Arab Emirates", INTL: "All other countries" };
+const billCurrencies = (v, none) => (none ? `<option value="">${none}</option>` : "") + BILL.options.currencies.map(c => `<option ${c === v ? "selected" : ""}>${c}</option>`).join("");
+let billWait = null;                                       // the timer that watches for a Giddh sign-in made in another window
+
 async function renderBillSettings() {
-  let s, d, O;
-  try { [s, d, O] = await Promise.all([api("/api/billing/settings"), api("/api/billing"), api("/api/billing/options")]); BILL.options = O; } catch (e) { billError($app, e); return; }
-  const said = { connected: '<div class="info">The mailbox is connected.</div>', failed: '<div class="error">The mailbox was not connected. Try again.</div>', giddh: '<div class="info">Giddh is connected. Now link each company below.</div>', "giddh-failed": '<div class="error">Giddh was not connected. Try again.</div>', cancelled: '<div class="info">Connecting was cancelled.</div>' }[location.hash.split("/")[3]] || "";
-  const where = { IN: "India", UK: "United Kingdom", UAE: "United Arab Emirates", INTL: "All other countries" }, cur = (v, none) => (none ? `<option value="">${none}</option>` : "") + O.currencies.map(c => `<option ${c === v ? "selected" : ""}>${c}</option>`).join("");
-  const linkRow = x => `<tr class="blink"><td><select data-l="entity" aria-label="Company">${Object.keys(where).map(k => `<option value="${k}" ${x.entity === k ? "selected" : ""}>${esc(s.entities[k].name)}</option>`).join("")}</select></td><td><select data-l="currency" aria-label="Currency">${cur(x.currency)}</select></td>
+  clearInterval(billWait);
+  let s, d;
+  try { [s, d, BILL.options] = await Promise.all([api("/api/billing/settings"), api("/api/billing"), api("/api/billing/options")]); } catch (e) { billError($app, e); return; }
+  const said = { connected: '<div class="info">The mailbox is connected.</div>', failed: '<div class="error">The mailbox was not connected. Try again.</div>', giddh: '<div class="info">The Giddh account is connected.</div>', "giddh-failed": '<div class="error">Giddh was not connected. Try again.</div>', cancelled: '<div class="info">Connecting was cancelled.</div>' }[location.hash.split("/")[3]] || "";
+  const linkRow = x => `<tr class="blink"><td><select data-l="entity" aria-label="Company">${Object.keys(BILL_WHERE).map(k => `<option value="${k}" ${x.entity === k ? "selected" : ""}>${esc(s.companies[k].name)}</option>`).join("")}</select></td><td><select data-l="currency" aria-label="Currency">${billCurrencies(x.currency)}</select></td>
     <td><input type="text" inputmode="decimal" data-l="amount" aria-label="Amount" value="${esc(x.amount)}"></td><td style="width:50%"><input type="text" data-l="url" aria-label="Payment link" placeholder="https://" value="${esc(x.url)}"></td><td><button type="button" class="secondary" data-dropl>Remove</button></td></tr>`;
   $app.innerHTML = `<a href="#/billing">← Billing</a><h1>Billing settings</h1>${said}<div id="bsmsg"></div>
+    <h2 style="margin-top:20px">Companies</h2><p class="muted" style="margin-top:0">The client's country decides which company bills. Each company has its own Giddh, and is saved on its own.</p>
+    ${Object.keys(BILL_WHERE).map(k => `<section class="panel bco" id="bco-${k}" data-co="${k}" aria-label="${esc(BILL_WHERE[k])}"></section>`).join("")}
+    <h2 style="margin-top:28px">Email and payment links</h2>
     <div class="panel"><h2>Mailboxes</h2>${d.mailboxes.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Address</th><th>Last checked</th><th></th></tr></thead><tbody>${d.mailboxes.map(b => `<tr><td>${esc(b.email)}</td><td class="wrap">${b.error ? `<span class="neg">${esc(b.error)}</span>` : esc(billWhen(b.checked_to)) || "Not yet"}</td><td><button class="secondary" data-drop="${esc(b.email)}">Stop reading</button></td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">None connected.</p>'}
       ${d.can_connect ? '<div class="row" style="margin-top:12px"><button id="bconn">Connect a mailbox</button><span class="small muted">You sign in on Google\'s page. This app can then read the mail and reply, nothing else.</span></div>' : '<p class="small muted">To connect a mailbox, set the VIASOCKET_* values on the server.</p>'}
       ${d.mailboxes.length ? '<div class="row" style="margin-top:14px"><label for="bold" style="margin:0">Also read older mail, from</label><input type="date" id="bold" style="width:auto"><button class="secondary" id="boldgo">Read older mail</button></div>' : ""}</div>
-    <form id="bset"><div class="panel"><h2>Companies</h2><div style="overflow-x:auto"><table><thead><tr><th>Customer's country</th><th>Billed by</th><th>Currency</th></tr></thead><tbody>${Object.keys(where).map(k => `<tr data-ent="${k}"><td>${where[k]}</td><td><input type="text" data-e="name" aria-label="Company for ${where[k]}" value="${esc(s.entities[k].name)}" required></td><td><select data-e="currency" aria-label="Currency for ${where[k]}">${cur(s.entities[k].currency, "Any")}</select></td></tr>`).join("")}</tbody></table></div></div>
-      <div class="panel"><h2>Giddh</h2>${billGiddhLogin("ALL", s.giddh_signins.ALL, Object.values(s.giddh_ready).some(Boolean))}<p class="small muted">Link each company to its Giddh company. Find the unique name in Giddh under Settings, in the company profile. Then choose the accounts to use.</p>
-        ${Object.keys(where).map(k => { const g = s.entities[k].giddh || {}; return `<details class="bgid" data-gid="${k}" ${g.company ? "" : "open"}><summary>${esc(s.entities[k].name)}: ${g.company ? `linked to ${esc(g.company)}${g.income ? "" : ", income account missing"}` : "not linked"}</summary>
-          <label for="bg-${k}">Giddh company unique name</label><div class="row"><input type="text" id="bg-${k}" data-g="company" value="${esc(g.company || "")}" style="flex:1;width:auto"><button type="button" class="secondary" data-load="${k}" ${s.giddh_ready[k] ? "" : "disabled"}>Load accounts</button></div><div data-gsaid></div>
-          <div class="grid2" data-gpick>${billGiddhPick(k, g, null)}</div>${s.giddh_signins.ALL || s.giddh_signins[k] ? `<div style="margin-top:12px">${billGiddhLogin(k, s.giddh_signins[k], true)}</div>` : ""}</details>`; }).join("")}</div>
-      <div class="panel"><h2>Reminders</h2><label style="font-weight:400"><input type="checkbox" id="bauto" ${s.auto_reminders ? "checked" : ""}> Send reminders by themselves</label><p class="small muted">For invoices sent before the payment: after 5 days, then every 3 days, at most 5 times, Monday to Saturday between 10 am and 6 pm. They go to the customer, with the salesperson in copy. When this is off, a reminder is only suggested and a person sends it.</p></div>
-      <div class="panel"><h2>Sales team</h2><label for="bsend">Email addresses, one per line</label><textarea id="bsend" rows="5" placeholder="name@company.com, or @company.com for everyone">${esc(s.senders.join("\n"))}</textarea><p class="small muted">Only emails from these addresses become requests. When this is empty, any email that asks for a payment link or an invoice does.</p>
+    <form id="bset"><div class="panel"><h2>Sales team</h2><label for="bsend">Email addresses, one per line</label><textarea id="bsend" rows="5" placeholder="name@company.com, or @company.com for everyone">${esc(s.senders.join("\n"))}</textarea><p class="small muted">Only emails from these addresses become requests. When this is empty, any email that asks for a payment link or an invoice does.</p>
         <label for="bstart">Read a new mailbox from</label><input type="date" id="bstart" value="${esc(s.start_from)}" style="width:auto"><p class="small muted">Without a date, a new mailbox is read from two days back.</p></div>
       <div class="panel"><h2>Saved payment links</h2><p class="small muted" style="margin-top:0">A link is filled in when the company, currency and amount all match.</p><div style="overflow-x:auto"><table class="blinks"><thead><tr><th>Company</th><th>Currency</th><th>Amount</th><th>Link</th><th></th></tr></thead><tbody id="blinks">${s.links.map(linkRow).join("")}</tbody></table></div><div style="margin-top:10px"><button type="button" class="secondary" id="baddl">Add a link</button></div></div>
-      <div class="row"><button type="submit">Save settings</button><span id="bssaved"></span></div></form>`;
+      <div class="panel"><h2>Reminders</h2><label style="font-weight:400"><input type="checkbox" id="bauto" ${s.auto_reminders ? "checked" : ""}> Send reminders by themselves</label><p class="small muted">For invoices sent before the payment: after 5 days, then every 3 days, at most 5 times, Monday to Saturday between 10 am and 6 pm. They go to the customer, with the salesperson in copy. When this is off, a reminder is only suggested and a person sends it.</p></div>
+      <div class="row"><button type="submit">Save email, links and reminders</button><span id="bssaved"></span></div></form>`;
+  Object.keys(BILL_WHERE).forEach(k => billCompany(k, s.companies));
   const $ = id => document.getElementById(id), msg = $("bsmsg");
   const drops = () => document.querySelectorAll("[data-dropl]").forEach(b => b.onclick = () => b.closest("tr").remove());
   drops();
@@ -301,42 +304,101 @@ async function renderBillSettings() {
   document.querySelectorAll("[data-drop]").forEach(b => b.onclick = async () => { if (!confirm(`Stop reading ${b.dataset.drop}? Its requests stay here.`)) return; try { await api("/api/billing/mailboxes/" + encodeURIComponent(b.dataset.drop), { method: "DELETE" }); renderBillSettings(); } catch (e) { billError(msg, e); } });
   if ($("bconn")) $("bconn").onclick = async () => { $("bconn").disabled = true; try { location.href = (await jpost("/api/billing/mailboxes")).url; } catch (e) { billError(msg, e); $("bconn").disabled = false; } };
   if ($("boldgo")) $("boldgo").onclick = async () => { if (!$("bold").value) { $("bold").focus(); return; } try { await jpost("/api/billing/sync", { since: $("bold").value }); location.hash = "#/billing"; } catch (e) { billError(msg, e); } };
-  document.querySelectorAll("[data-login]").forEach(b => b.onclick = async () => { b.disabled = true; try { location.href = (await jpost("/api/billing/giddh-login", { which: b.dataset.login })).url; } catch (e) { billError(msg, e); scrollTo(0, 0); b.disabled = false; } });
-  document.querySelectorAll("[data-logout]").forEach(b => b.onclick = async () => { if (!confirm("Disconnect Giddh here? Invoices are then made by hand until it is connected again.")) return; try { await api("/api/billing/giddh-login/" + b.dataset.logout, { method: "DELETE" }); renderBillSettings(); } catch (e) { billError(msg, e); } });
-  document.querySelectorAll("[data-load]").forEach(b => b.onclick = async () => {       // reads from Giddh; nothing is saved until "Save settings"
-    const box = b.closest("[data-gid]"), k = b.dataset.load, out = box.querySelector("[data-gsaid]"), id = box.querySelector('[data-g="company"]').value.trim();
-    if (!id) { box.querySelector('[data-g="company"]').focus(); return; }
-    b.disabled = true; out.innerHTML = '<p class="small"><span class="spinner"></span>Asking Giddh…</p>';
-    try {
-      const c = await api(`/api/billing/giddh/${k}?company=${encodeURIComponent(id)}`);
-      out.innerHTML = `<p class="small"><strong>${esc(c.name)}</strong> · books in ${esc(c.currency)}${c.invoices_left == null ? "" : ` · ${esc(c.invoices_left)} invoices left in the plan`}</p>`;
-      box.querySelector("[data-gpick]").innerHTML = billGiddhPick(k, billGiddhRead(box), c);
-    } catch (e) { billError(out, e); }
-    b.disabled = false;
-  });
   $("bset").onsubmit = async ev => {
     ev.preventDefault();
-    const pick = (row, a) => Object.fromEntries([...row.querySelectorAll(`[data-${a}]`)].map(x => [x.dataset[a], x.value]));
-    const body = { entities: Object.fromEntries([...document.querySelectorAll("[data-ent]")].map(r => [r.dataset.ent, { ...pick(r, "e"), giddh: billGiddhRead(document.querySelector(`[data-gid="${r.dataset.ent}"]`)) }])), senders: $("bsend").value.split(/[\n,;]/), links: [...document.querySelectorAll(".blink")].map(r => pick(r, "l")), auto_reminders: $("bauto").checked, start_from: $("bstart").value || null };
+    const body = { senders: $("bsend").value.split(/[\n,;]/), links: [...document.querySelectorAll(".blink")].map(r => Object.fromEntries([...r.querySelectorAll("[data-l]")].map(x => [x.dataset.l, x.value]))), auto_reminders: $("bauto").checked, start_from: $("bstart").value || null };
     $("bssaved").textContent = "";
-    try { await api("/api/billing/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); msg.innerHTML = ""; $("bssaved").textContent = "Saved"; }
+    try { await api("/api/billing/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); $("bssaved").textContent = "Saved"; }
     catch (e) { billError($("bssaved"), e); }
   };
 }
 
-// Signing in to Giddh, for all companies at once or for one that has a login of its own.
-function billGiddhLogin(which, c, ready) {
-  if (c && !c.ended) return `<div class="row"><span class="badge green">Connected</span><span class="small">${which === "ALL" ? "Giddh" : "With its own Giddh login"}, by ${esc(c.by)} on ${esc(billWhen(c.at))}</span><button type="button" class="secondary" data-logout="${which}">Disconnect</button></div>`;
-  if (which !== "ALL" && !c) return '<button type="button" class="secondary" data-login="' + which + '">Use another Giddh login for this company</button>';
-  return `${c ? '<div class="error">The Giddh sign-in has ended. Connect again.</div>' : ""}<div class="row"><button type="button" data-login="${which}">Connect Giddh</button><span class="small muted">${ready && !c ? "Connected with a key from the server. " : ""}You sign in on Giddh's own page. One sign-in covers every company that login can open.</span></div>`;
+// One company: its Giddh account, its company there, and the accounts to use. Saved on its own; nothing typed elsewhere is lost.
+function billCompany(k, all, keep) {
+  const box = document.getElementById("bco-" + k), c = all[k], g = (keep && keep.giddh) || c.giddh || {}, found = keep && keep.found, own = c.own_login, shared = all.shared && !all.shared.ended ? all.shared : null;
+  const name = keep ? keep.name : c.name, currency = keep ? keep.currency : c.currency, ready = !c.missing.length;
+  const step = (n, ok, title, inner) => `<div class="bstep"><span class="bnum ${ok ? "ok" : ""}" aria-hidden="true">${ok ? "✓" : n}</span><div class="bbody"><h3>${title}</h3>${inner}</div></div>`;
+  box.innerHTML = `<div class="row"><h2 style="margin:0">${esc(BILL_WHERE[k])}</h2><div class="spacer"></div>${ready ? '<span class="badge green">Ready</span>' : `<span class="badge amber">${c.missing.length} step${c.missing.length === 1 ? "" : "s"} left</span>`}</div>
+    ${ready ? "" : `<p class="small muted" style="margin:4px 0 0">Still to do: ${c.missing.map(esc).join(" · ")}</p>`}
+    <div class="grid2" style="margin-top:6px"><div><label for="bn-${k}">Company name, as clients see it</label><input type="text" id="bn-${k}" data-c="name" value="${esc(name)}"></div><div><label for="bc-${k}">Bills in</label><select id="bc-${k}" data-c="currency">${billCurrencies(currency, "Any currency")}</select></div></div>
+    ${step(1, c.connected, "Giddh account", `${own && !own.ended ? `<div class="row"><span class="badge green">Connected</span><span class="small">Its own account, by ${esc(own.by)} on ${esc(billWhen(own.at))}</span><button type="button" class="secondary" data-logout="${k}">Disconnect</button></div>`
+      : `${own ? '<div class="error">The sign-in of this account has ended. Connect it again.</div>' : ""}${shared ? `<div class="row"><span class="badge green">Connected</span><span class="small">Uses the shared account, connected by ${esc(shared.by)} on ${esc(billWhen(shared.at))}</span></div>` : c.connected ? '<p class="small">Connected with a key from the server.</p>' : ""}
+        <div class="row" style="margin-top:8px"><button type="button" class="${c.connected ? "secondary" : ""}" data-connect>${c.connected ? "This company has another Giddh account" : "Connect its Giddh account"}</button>${shared ? '<button type="button" class="secondary" data-logout="ALL">Disconnect the shared account</button>' : ""}</div>`}<div data-login></div>`)}
+    ${step(2, !!g.company, "Company in Giddh", `<label for="bg-${k}" class="sr">Unique name</label><div class="row"><input type="text" id="bg-${k}" data-g="company" value="${esc(g.company || "")}" placeholder="Unique name, or the email address of the Giddh login" style="flex:1;width:auto;min-width:200px" ${c.connected ? "" : "disabled"}><button type="button" class="secondary" data-load ${c.connected ? "" : "disabled"}>Find</button></div>
+      <div data-gsaid>${found ? `<p class="small"><strong>${esc(found.name)}</strong> · books in ${esc(found.currency)}${found.invoices_left == null ? "" : ` · ${esc(found.invoices_left)} invoices left in the plan`}</p>` : '<p class="small muted">With an email address you get a list to choose from. The unique name is in Giddh under Settings, Company profile.</p>'}</div>`)}
+    ${step(3, !!g.income && Object.keys(g.accounts || {}).length > 0 && (k !== "IN" || !!g.tax), "Accounts to use", `<div class="grid2" data-gpick>${billGiddhPick(k, g, found)}</div>${found ? billGiddhHints(k, found) : g.company ? '<p class="small muted">Click "Find" to choose from this company\'s accounts.</p>' : ""}`)}
+    <div class="row" style="margin-top:14px"><button type="button" data-save>Save ${esc(name)}</button><span data-saved></span></div>`;
+  const at = q => box.querySelector(q), now = extra => ({ name: at('[data-c="name"]').value, currency: at('[data-c="currency"]').value, giddh: billGiddhRead(box), found, ...extra });
+  at("[data-save]").onclick = async ev => {
+    ev.target.disabled = true;
+    try { const { found: f, ...body } = now(); const fresh = await api("/api/billing/companies/" + k, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); billCompany(k, fresh, { ...now(), currency: fresh[k].currency, name: fresh[k].name, giddh: fresh[k].giddh }); document.querySelector(`#bco-${k} [data-saved]`).textContent = "Saved"; }
+    catch (e) { billError(at("[data-saved]"), e); ev.target.disabled = false; }
+  };
+  const load = async (id, btn) => {
+    const out = at("[data-gsaid]");
+    btn.disabled = true; out.innerHTML = '<p class="small"><span class="spinner"></span>Asking Giddh…</p>';
+    try {
+      if (id.includes("@")) {
+        const list = await api(`/api/billing/giddh/${k}/companies?login=${encodeURIComponent(id)}`);
+        out.innerHTML = list.length ? `<p class="small">Companies of this login:</p>${list.map(x => `<button type="button" class="secondary bpick" data-pick="${esc(x.unique)}"><strong>${esc(x.name)}</strong> <span class="small muted">${esc(x.unique)}</span></button>`).join("")}` : '<p class="small">This login has no companies.</p>';
+        out.querySelectorAll("[data-pick]").forEach(b => b.onclick = () => { at('[data-g="company"]').value = b.dataset.pick; load(b.dataset.pick, b); });
+      } else { const f = await api(`/api/billing/giddh/${k}?company=${encodeURIComponent(id)}`); billCompany(k, all, now({ found: f })); return; }
+    } catch (e) { billError(out, e); }
+    btn.disabled = false;
+  };
+  at("[data-load]").onclick = ev => { const id = at('[data-g="company"]').value.trim(); if (id) load(id, ev.target); else at('[data-g="company"]').focus(); };
+  at('[data-g="company"]').onkeydown = ev => { if (ev.key === "Enter") { ev.preventDefault(); at("[data-load]").click(); } };
+  box.querySelectorAll("[data-make]").forEach(b => b.onclick = async () => {
+    if (!confirm(`Create the account "${b.dataset.make}" under Bank Accounts in ${found.name}, in Giddh?`)) return;
+    b.disabled = true;
+    try { const f = await jpost(`/api/billing/giddh/${k}/account`, { company: at('[data-g="company"]').value.trim(), gateway: b.dataset.make }), g2 = billGiddhRead(box), made = f.money.find(m => m.name === b.dataset.make); if (made) g2.accounts[b.dataset.make] = made.unique; billCompany(k, all, now({ found: f, giddh: g2 })); }
+    catch (e) { billError(at("[data-gsaid]"), e); b.disabled = false; }
+  });
+  box.querySelectorAll("[data-logout]").forEach(b => b.onclick = async () => { if (!confirm(b.dataset.logout === "ALL" ? "Disconnect the shared Giddh account? Every company that uses it is then without Giddh." : "Disconnect this Giddh account?")) return; try { await api("/api/billing/giddh-login/" + b.dataset.logout, { method: "DELETE" }); renderBillSettings(); } catch (e) { billError(document.getElementById("bsmsg"), e); } });
+  if (at("[data-connect]")) at("[data-connect]").onclick = () => billConnect(k, all, now);
+}
+
+// Giddh's page skips the question when the browser is already signed in to Giddh, so another account needs another window.
+function billConnect(k, all, now) {
+  const box = document.querySelector(`#bco-${k} [data-login]`), name = document.getElementById("bn-" + k).value || all[k].name, none = !all.shared && !Object.keys(BILL_WHERE).some(x => all[x].own_login);
+  if (box.innerHTML) { box.innerHTML = ""; clearInterval(billWait); return; }
+  box.innerHTML = `<div class="bconnect"><p style="margin-top:0"><strong>Sign in to Giddh with ${esc(name)}'s account.</strong> Use a private window: in this one, Giddh may still be signed in to another account.</p>
+    ${none ? '<label style="font-weight:400"><input type="checkbox" data-all> This login also opens my other companies</label>' : ""}
+    <div class="row" style="margin:8px 0"><button type="button" data-copy>Copy the sign-in link</button><span data-copied class="small"></span></div>
+    <ol class="small"><li>Open a private window (Ctrl+Shift+N in Chrome). For each company, close all private windows first.</li><li>Paste the link and sign in with this company's Giddh account.</li><li>When it says "Connected", come back here. This page notices by itself.</li></ol>
+    <p class="small muted">You can also send the link to the person who has this Giddh account. It works once, for 30 minutes, and gives them no access to this dashboard.</p>
+    <p class="small"><a href="#" data-here>I am signed out of Giddh: open it in this window</a></p></div>`;
+  const at = q => box.querySelector(q), which = () => at("[data-all]") && at("[data-all]").checked ? "ALL" : k, before = JSON.stringify([all.shared, all[k].own_login]);
+  at("[data-copy]").onclick = async ev => {
+    ev.target.disabled = true;
+    try {
+      const url = (await jpost("/api/billing/giddh-login", { which: which(), link: true })).url;
+      try { await navigator.clipboard.writeText(url); at("[data-copied]").textContent = "Copied. Waiting for the sign-in…"; }
+      catch (e) { at("[data-copied]").innerHTML = `<input type="text" readonly aria-label="Sign-in link" value="${esc(url)}" onclick="this.select()">`; }
+      clearInterval(billWait);
+      billWait = setInterval(async () => {
+        if (!document.body.contains(box)) { clearInterval(billWait); return; }
+        try { const fresh = await api("/api/billing/companies"); if (JSON.stringify([fresh.shared, fresh[k].own_login]) !== before) { clearInterval(billWait); billCompany(k, fresh, now()); document.querySelector(`#bco-${k} [data-saved]`).textContent = "Giddh account connected"; if (fresh.shared) Object.keys(BILL_WHERE).filter(x => x !== k && !fresh[x].giddh.company).forEach(x => billCompany(x, fresh)); } } catch (e) { /* the next try */ }
+      }, 3000);
+    } catch (e) { billError(at("[data-copied]"), e); }
+    ev.target.disabled = false;
+  };
+  at("[data-here]").onclick = async ev => { ev.preventDefault(); try { location.href = (await jpost("/api/billing/giddh-login", { which: which() })).url; } catch (e) { billError(at("[data-copied]"), e); } };
+}
+
+// What is missing in the Giddh company itself, with a way to get it.
+function billGiddhHints(k, c) {
+  const has = w => c.money.some(m => m.name.toLowerCase().replace(/[^a-z]/g, "").includes(w.toLowerCase().replace(/[^a-z]/g, ""))), want = (k === "IN" ? ["Razorpay"] : ["Stripe"]).concat("PayPal").filter(w => !has(w));
+  return `${k === "IN" && !c.taxes.length ? '<div class="info small">This company has no GST yet. Add an 18% GST in Giddh under Settings, Taxes, then click "Find" again.</div>' : ""}
+    ${want.length ? `<div class="row small" style="margin-top:8px"><span class="muted">Not in Giddh yet:</span>${want.map(w => `<button type="button" class="secondary" data-make="${w}">Create "${w}" in Giddh</button>`).join("")}</div>` : ""}`;
 }
 
 // The accounts and the tax of one company: lists once they are loaded from Giddh, what is saved until then.
 function billGiddhPick(k, g, c) {
   const list = (rows, v, none) => { const all = rows || []; return `<option value="">${none}</option>` + (v && !all.some(x => x.unique === v) ? [{ unique: v, name: v }] : []).concat(all).map(x => `<option value="${esc(x.unique)}" data-name="${esc(x.name)}" data-rate="${esc(x.rate ?? "")}" ${x.unique === v ? "selected" : ""}>${esc(x.name)}</option>`).join(""); };
-  const one = (key, label, rows, v, none) => `<div><label for="bg-${k}-${key}">${label}</label><select id="bg-${k}-${key}" data-g="${key}">${list(rows, v, none)}</select></div>`;
+  const one = (key, label, rows, v, none) => `<div><label for="bg-${k}-${key}">${label}</label><select id="bg-${k}-${key}" data-g="${key}" ${c || v ? "" : "disabled"}>${list(rows, v, none)}</select></div>`;
   return one("income", "Income account for the invoices", c && c.income, g.income, "Choose") + one("tax", "Tax included in the amount", c && c.taxes, g.tax, "No tax").replace("<select ", `<select data-was="${esc(g.tax_rate || 0)}" `)
-    + BILL.options.gateways.map(w => one("acc:" + w, `${w} money goes to`, c && c.money, (g.accounts || {})[w], "Not used")).join("");
+    + BILL.options.gateways.map(w => one("acc:" + w, w === "Other" ? "Other payments arrive in" : `${w} payments arrive in`, c && c.money, (g.accounts || {})[w], "Not used")).join("");
 }
 function billGiddhRead(box) {
   const at = q => box.querySelector(`[data-g="${q}"]`), opt = q => at(q).selectedOptions[0], tax = opt("tax");

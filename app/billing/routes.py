@@ -7,11 +7,12 @@ import logging
 import os
 import re
 import secrets
+from html import escape
 from typing import Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import PlainTextResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from recon.ai import default_backend
@@ -368,17 +369,37 @@ class EntityIn(BaseModel):
 
 
 class SettingsIn(BaseModel):
-    entities: dict[Literal["IN", "UK", "UAE", "INTL"], EntityIn]
     senders: list[str] = Field(default_factory=list, max_length=300)
     links: list[LinkIn] = Field(default_factory=list, max_length=300)
     auto_reminders: bool = False
     start_from: Optional[dt.date] = None
 
 
+def _missing_steps(k: str, e: dict) -> list[str]:
+    """What is still to be done before this company's invoices and receipts can be made in Giddh."""
+    g, out = e.get("giddh") or {}, []
+    if not giddh.configured(k):
+        out.append("Connect its Giddh account")
+    if not g.get("company"):
+        return [*out, "Choose the Giddh company"]
+    if not g.get("income"):
+        out.append("Choose the income account")
+    if k == "IN" and not g.get("tax"):
+        out.append("Choose the GST")
+    if not g.get("accounts"):
+        out.append("Choose where the money arrives")
+    return out
+
+
+def _companies() -> dict:
+    s, signed = tickets.settings()["entities"], giddh_mcp.public()
+    return {k: {**e, "own_login": signed.get(k), "connected": giddh.configured(k), "missing": _missing_steps(k, e)} for k, e in s.items()} | {"shared": signed.get("ALL")}
+
+
 @router.get("/api/billing/settings")
 def get_settings(admin: dict = Depends(admin_)):
     s = tickets.settings()
-    return {**{k: s[k] for k in ("entities", "senders", "start_from", "auto_reminders")}, "giddh_ready": {e: giddh.configured(e) for e in rules.ENTITIES}, "giddh_signins": giddh_mcp.public(), "links": [{**x, "amount": f"{x['amount'] / 100:.2f}"} for x in tickets.links()]}
+    return {**{k: s[k] for k in ("senders", "start_from", "auto_reminders")}, "companies": _companies(), "links": [{**x, "amount": f"{x['amount'] / 100:.2f}"} for x in tickets.links()]}
 
 
 @router.put("/api/billing/settings")
@@ -392,26 +413,33 @@ def put_settings(body: SettingsIn, admin: dict = Depends(admin_)):
         raise HTTPException(400, "Every saved payment link must start with https://")
     if len({(x["entity"], x["currency"], x["amount"]) for x in links}) < len(links):
         raise HTTPException(400, "Two saved links have the same company, currency and amount. Keep one.")
-    entities, old = {k: v.model_dump() for k, v in body.entities.items()}, tickets.settings()["entities"]
-    for k, e in entities.items():
-        g, had = e["giddh"], old[k].get("giddh") or {}
-        g["company"], g["accounts"] = g["company"].strip(), {a: v.strip() for a, v in g["accounts"].items() if v.strip()}
-        if not g["company"]:
-            e["giddh"] = {}
-            continue
-        if g["company"] == had.get("company") and had.get("currency"):
-            g["currency"] = had["currency"]
-            continue
-        found = _ask(giddh.company, k, g["company"])            # a new company: it must exist, and its currency is Giddh's word, not typed in
-        g["currency"] = found["currency"]
-        if e["currency"] and found["currency"] != e["currency"]:
-            raise HTTPException(400, f"{e['name']} is set to {e['currency']}, but the Giddh company {found['name']} keeps its books in {found['currency']}.")
-    ids = [e["giddh"]["company"] for e in entities.values() if e["giddh"]]
-    if len(set(ids)) < len(ids):
-        raise HTTPException(400, "Two companies are linked to the same Giddh company.")
-    tickets.save_settings({"entities": entities, "senders": senders, "links": links, "auto_reminders": body.auto_reminders,
+    tickets.save_settings({"senders": senders, "links": links, "auto_reminders": body.auto_reminders,
                            "start_from": body.start_from.isoformat() if body.start_from else ""})
     return {"ok": True}
+
+
+@router.get("/api/billing/companies")
+def get_companies(admin: dict = Depends(admin_)):
+    return _companies()
+
+
+@router.put("/api/billing/companies/{entity}")
+def put_company(entity: Literal["IN", "UK", "UAE", "INTL"], body: EntityIn, admin: dict = Depends(admin_)):
+    """One company, saved on its own. A newly chosen Giddh company must exist, and its currency is Giddh's word, not typed in."""
+    every, e = tickets.settings()["entities"], {"name": body.name.strip(), "currency": body.currency}
+    g, had = body.giddh.model_dump(), every[entity].get("giddh") or {}
+    g["company"], g["accounts"] = g["company"].strip(), {a: v.strip() for a, v in g["accounts"].items() if v.strip()}
+    if not e["name"]:
+        raise HTTPException(400, "Give the company a name.")
+    if g["company"]:
+        twin = next((o["name"] for k, o in every.items() if k != entity and (o.get("giddh") or {}).get("company") == g["company"]), None)
+        if twin:
+            raise HTTPException(400, f"This is the Giddh company of {twin} already.")
+        g["currency"] = had["currency"] if g["company"] == had.get("company") and had.get("currency") else _ask(giddh.company, entity, g["company"])["currency"]
+        if e["currency"] and g["currency"] != e["currency"]:
+            raise HTTPException(400, f"{e['name']} is set to {e['currency']}, but this Giddh company keeps its books in {g['currency']}.")
+    tickets.save_settings({"entities": {**every, entity: {**e, "giddh": g if g["company"] else {}}}})
+    return _companies()
 
 
 def _ask(fn, entity: str, *args):
@@ -423,16 +451,21 @@ def _ask(fn, entity: str, *args):
         raise HTTPException(400, f"Giddh: {exc}")
 
 
-_signing: dict[str, dict] = {}                                 # state -> what finish() needs; on the server, for ten minutes
+_signing: dict[str, dict] = {}                                 # state -> what finish() needs; on the server, used once
+LINK_MINUTES = 30
 
 
 class GiddhLogin(BaseModel):
     which: Literal["ALL", "IN", "UK", "UAE", "INTL"] = "ALL"
+    link: bool = False                                          # to be opened somewhere else: a private window, or by whoever has that Giddh login
 
 
 @router.post("/api/billing/giddh-login")
 def giddh_login(body: GiddhLogin, request: Request, admin: dict = Depends(admin_)):
-    """The address of Giddh's own sign-in page. It sends the browser back to /billing/giddh-connected."""
+    """The address of Giddh's own sign-in page. It sends the browser back to /billing/giddh-connected.
+
+    Giddh's page ignores the request in a browser that is signed in to Giddh already, so a second account has to be connected
+    from another window. A link works without a sign-in to this app: once, for half an hour, for the company it was made for."""
     base = (os.environ.get("APP_URL") or str(request.base_url)).rstrip("/")
     try:
         url, pending = giddh_mcp.start(base + "/billing/giddh-connected", body.which)
@@ -440,19 +473,33 @@ def giddh_login(body: GiddhLogin, request: Request, admin: dict = Depends(admin_
         log.exception("billing: giddh sign-in")
         raise HTTPException(502, f"Giddh's sign-in page could not be opened: {exc}")
     now = tickets.now()
-    for k in [k for k, v in _signing.items() if (now - v["began"]).total_seconds() > 600]:
+    for k in [k for k, v in _signing.items() if (now - v["began"]).total_seconds() > LINK_MINUTES * 60]:
         del _signing[k]
-    _signing[pending["state"]] = {**pending, "began": now}
-    request.session["giddh_login"] = pending["state"]
+    _signing[pending["state"]] = {**pending, "began": now, "link": body.link, "by": admin["username"]}
+    if not body.link:
+        request.session["giddh_login"] = pending["state"]
     return {"url": url}
 
 
 @router.get("/billing/giddh-connected")
 async def giddh_connected(request: Request, code: str = "", state: str = "", error: str = ""):
+    p = _signing.get(state)
+    if p and p["link"]:
+        _signing.pop(state)
+        fresh = (tickets.now() - p["began"]).total_seconds() <= LINK_MINUTES * 60
+        name = "Giddh" if p["which"] == "ALL" else tickets.settings()["entities"][p["which"]]["name"]
+        try:
+            if not fresh or error or not code:
+                raise ValueError("not finished")
+            await run_in_threadpool(giddh_mcp.finish, code, p, p["by"])
+            return _say("Connected", f"The Giddh account for {name} is connected to the billing dashboard. You can close this window.")
+        except Exception:
+            log.exception("billing: connecting Giddh by link")
+            return _say("Not connected", "This did not work. Ask for a new link and open it again.", 400)
     try:
         admin = auth.require_admin(request)
     except HTTPException:
-        return RedirectResponse("/#/billing", status_code=303)
+        return _say("Not connected", "This link was used already or is too old. Ask for a new one.", 400) if state else RedirectResponse("/#/billing", status_code=303)
     want = request.session.pop("giddh_login", "")
     pending = _signing.pop(want, None) if want and hmac.compare_digest(want.encode(), state.encode()) else None
     if pending and code and not error:
@@ -464,10 +511,36 @@ async def giddh_connected(request: Request, code: str = "", state: str = "", err
     return RedirectResponse("/#/billing/settings/" + ("cancelled" if error == "access_denied" else "giddh-failed"), status_code=303)
 
 
+def _say(title: str, text: str, status: int = 200) -> HTMLResponse:
+    """A page of its own for somebody who is not signed in here."""
+    return HTMLResponse(f'<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{escape(title)}</title><link rel="stylesheet" href="/static/styles.css">'
+                        f'<div class="panel" style="max-width:460px;margin:80px auto"><h1>{escape(title)}</h1><p>{escape(text)}</p></div>', status_code=status, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+
 @router.delete("/api/billing/giddh-login/{which}")
 def giddh_logout(which: Literal["ALL", "IN", "UK", "UAE", "INTL"], admin: dict = Depends(admin_)):
     giddh_mcp.disconnect(which)
     return {"ok": True}
+
+
+@router.get("/api/billing/giddh/{entity}/companies")
+def giddh_companies(entity: Literal["IN", "UK", "UAE", "INTL"], login: str, admin: dict = Depends(admin_)):
+    if not rules.EMAIL.fullmatch(login.strip()):
+        raise HTTPException(400, "Enter the email address of the Giddh login.")
+    return _ask(giddh.companies, entity, login.strip().lower())
+
+
+class MoneyAccount(BaseModel):
+    company: str = Field(min_length=1, max_length=120)
+    gateway: Literal["Stripe", "Razorpay", "PayPal", "Bank transfer", "Other"]
+
+
+@router.post("/api/billing/giddh/{entity}/account")
+def giddh_account(entity: Literal["IN", "UK", "UAE", "INTL"], body: MoneyAccount, admin: dict = Depends(admin_)):
+    """Makes an account named after the gateway in the company's Giddh, and returns the accounts to choose from."""
+    co = _ask(giddh.company, entity, body.company.strip())
+    _ask(giddh.add_money_account, entity, co["unique"], body.gateway, co["currency"])
+    return {**co, **_ask(giddh.choices, entity, co["unique"])}
 
 
 @router.get("/api/billing/giddh/{entity}")

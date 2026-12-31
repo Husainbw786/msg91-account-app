@@ -162,20 +162,20 @@ def test_undone_and_recorded_again_pays_once(client, gmail):  # noqa: F811
 
 def test_settings_check_the_company_in_giddh(client):
     s = client.get("/api/billing/settings").json()
-    assert "test-key" not in str(s) and s["giddh_ready"]["IN"] is True
+    assert "test-key" not in str(s) and s["companies"]["IN"]["connected"] is True
     c = client.get("/api/billing/giddh/IN", params={"company": "demo-in"}).json()
     assert (c["name"], c["currency"], [x["unique"] for x in c["income"]], c["taxes"][0]["rate"]) == ("Demo India", "INR", ["blog-inclusion"], 18)
     assert {x["unique"] for x in c["money"]} == {"stripe", "razorpay", "paypal", "bank"}
     assert client.get("/api/billing/giddh/IN", params={"company": "nope"}).status_code == 400
 
-    def put(**giddh):
-        ents = {k: {**v, "giddh": {**v["giddh"], **giddh.get(k, {})}} for k, v in s["entities"].items()}
-        return client.put("/api/billing/settings", json={**s, "start_from": None, "entities": ents})
-    assert put().status_code == 200 and client.tickets.settings()["entities"]["UK"]["giddh"]["currency"] == "GBP"
-    assert "keeps its books in USD" in put(IN={"company": "demo-usd"}, INTL={"company": ""}).json()["detail"]
-    assert "same Giddh company" in put(UK={"company": "demo-uae"}).json()["detail"]
-    assert put(UK={"company": "nope"}).status_code == 400
-    assert put(UK={"company": ""}).status_code == 200 and client.tickets.settings()["entities"]["UK"]["giddh"] == {}
+    def put(k, company, **more):
+        return client.put(f"/api/billing/companies/{k}", json={"name": k, "giddh": {**{x: v for x, v in s["companies"][k]["giddh"].items() if x != "currency"}, "company": company}, **more})
+    assert put("UK", "demo-uk").status_code == 200 and client.tickets.settings()["entities"]["UK"]["giddh"]["currency"] == "GBP"
+    assert put("INTL", "").status_code == 200
+    assert "keeps its books in USD" in put("IN", "demo-usd", currency="INR").json()["detail"]
+    assert "Giddh company of" in put("UK", "demo-uae").json()["detail"]
+    assert put("UK", "nope").status_code == 400
+    assert put("UK", "").status_code == 200 and client.tickets.settings()["entities"]["UK"]["giddh"] == {}
 
 
 def test_without_a_key_everything_still_works_by_hand(client, gmail, monkeypatch):  # noqa: F811

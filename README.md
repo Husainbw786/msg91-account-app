@@ -146,7 +146,9 @@ view"; the whole workbook is fetched, so tab selection works).
 again), an unread reply (it may correct the amount), and an email older than 14 days on arrival (already billed, or not?).
 
 **Setting up:** set `VIASOCKET_*` and `APP_URL`; sign in as an administrator; Billing → Settings: connect each mailbox, then add the sales team's addresses, the
-companies and the reusable payment links. For Giddh, click "Connect Giddh" there and sign in on Giddh's own page: the app then works through Giddh's MCP server
+companies and the reusable payment links. For Giddh, every company has a card with three steps (account, company, accounts to use) and is saved on its own. "Connect its Giddh account" gives a
+link for a private window, because Giddh's page skips the question in a browser that is signed in to Giddh already; the link works once, for 30 minutes, also
+for somebody without access here. The app then works through Giddh's MCP server
 (`app/billing/giddh_mcp.py`) and keeps the sign-in alive. Then link each company: its unique name, income account, tax and the account each gateway's
 money goes to. Moving from test to real companies is only that: another sign-in and other names. The sign-in is stored encrypted with `SECRET_KEY`;
 after changing that key, connect again. Users → "Allow billing" gives a person access; administrators always have it.
