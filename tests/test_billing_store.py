@@ -120,6 +120,9 @@ def test_the_page_says_when_the_database_is_away(dash, monkeypatch):
         if hasattr(sys.modules.get(parent), child):       # the package remembers its old modules too
             monkeypatch.delattr(sys.modules[parent], child)
         monkeypatch.delitem(sys.modules, m)
+    import app
+    monkeypatch.setitem(sys.modules, "app.store", S)      # other tests load the app anew; this one is about the store at hand
+    monkeypatch.setattr(app, "store", S, raising=False)
     import app.main as main
     c = TestClient(main.app)
     assert c.get("/api/billing").status_code == 200
