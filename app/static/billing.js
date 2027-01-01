@@ -63,8 +63,12 @@ function billBadge(t) {
   return `<span class="badge ${c}">${l}</span>`;
 }
 
+window.addEventListener("hashchange", () => { if (!location.hash.startsWith("#/billing")) $app.classList.remove("bpage", "bwide"); });
 function renderBilling() {
   const h = location.hash;
+  const nav = document.getElementById("side"), here = nav.querySelector(".active");
+  if (here && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = here.offsetLeft - (nav.clientWidth - here.offsetWidth) / 2;      // the menu is one line on a phone
+  $app.classList.add("bpage");
   $app.classList.toggle("bwide", /^#\/billing\/co\//.test(h));
   if (!(ME.user.is_admin || ME.user.billing)) { $app.innerHTML = '<div class="error">You do not have access to billing. Ask an administrator to turn it on.</div>'; return; }
   const m = h.match(/^#\/billing\/request\/([\w-]+)(?:\/(kyc|send|pay))?/);
@@ -123,7 +127,7 @@ function billChecked(d) {
 }
 
 // From one company straight to another.
-const billSwitch = (d, co) => `<nav class="bswitcher" aria-label="Companies"><a href="#/billing">← Companies</a>${d.companies.map(c => { const n = d.tickets.filter(t => t.entity === c.id && billTodo(t)).length; return `<a class="bpill" href="#/billing/co/${c.id}" ${c.id === co ? 'aria-current="page"' : ""}>${esc(billPlace(c))}${n ? ` <span title="${n} to do">${n}</span>` : ""}</a>`; }).join("")}</nav>`;
+const billSwitch = (d, co) => `<nav class="bswitcher" aria-label="Companies"><a href="#/billing" aria-label="All companies">← <span class="blong">Companies</span></a>${d.companies.map(c => { const n = d.tickets.filter(t => t.entity === c.id && billTodo(t)).length; return `<a class="bpill" href="#/billing/co/${c.id}" ${c.id === co ? 'aria-current="page"' : ""}>${esc(billPlace(c))}${n ? ` <span title="${n} to do">${n}</span>` : ""}</a>`; }).join("")}</nav>`;
 
 // The first page: one card for each company that bills.
 function billCompanies(d) {
@@ -154,9 +158,9 @@ const billTitle = t => t.customer || t.company || t.subject || "Unnamed request"
 
 function billList(rows, narrowed, everyone) {
   document.getElementById("blist").innerHTML = rows.length ? `<div class="panel btable"><table><thead><tr><th>Client</th><th class="num">Amount</th>${everyone ? "<th>Billed by</th>" : ""}<th>Status</th><th>Next step</th><th>Received</th></tr></thead><tbody>
-      ${rows.map(t => `<tr><td class="wrap"><a href="#/billing/request/${esc(t.id)}">${esc(billTitle(t))}</a><div class="small muted">${esc(t.customer && t.company ? t.company : t.email || "")}</div></td>
-        <td class="num">${esc(t.amount_text) || '<span class="muted">Not found</span>'}</td>${everyone ? `<td class="wrap">${esc(t.billed_by) || '<span class="muted">Choose country</span>'}</td>` : ""}
-        <td>${billBadge(t)}</td><td class="wrap ${billTodo(t) ? "bgo" : ""}">${esc(billNext(t))}</td><td class="muted">${esc(billAgo(t.received_at))}</td></tr>`).join("")}</tbody></table></div>`
+      ${rows.map(t => `<tr><td class="wrap cname"><a href="#/billing/request/${esc(t.id)}">${esc(billTitle(t))}</a><div class="small muted">${esc(t.customer && t.company ? t.company : t.email || "")}</div></td>
+        <td class="num camount">${esc(t.amount_text) || '<span class="muted">Not found</span>'}</td>${everyone ? `<td class="wrap cco">${esc(t.billed_by) || '<span class="muted">Choose country</span>'}</td>` : ""}
+        <td class="cstatus">${billBadge(t)}</td><td class="wrap cnext ${billTodo(t) ? "bgo" : ""}">${esc(billNext(t))}</td><td class="muted cwhen">${esc(billAgo(t.received_at))}</td></tr>`).join("")}</tbody></table></div>`
     : `<p class="muted bempty">${narrowed ? "No request matches." : "Nothing here."}</p>`;
 }
 
@@ -236,9 +240,9 @@ async function renderBillClients() {
   const list = () => {
     const q = document.getElementById("bcq").value.trim().toLowerCase(), only = document.getElementById("bck").checked;
     const rows = all.filter(c => (!only || c.kyc.status !== "received") && (!q || [c.customer, c.company, c.email, c.gstin].some(v => (v || "").toLowerCase().includes(q))));
-    document.getElementById("bcl").innerHTML = rows.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Client</th><th>Country</th><th>KYC</th><th class="num">Requests</th><th class="num">Received</th><th>Last request</th></tr></thead><tbody>
-      ${rows.map(c => `<tr><td class="wrap"><a href="#/billing/client/${esc(c.id)}">${esc(billName(c))}</a><div class="small muted">${esc([c.company ? c.customer : "", c.email].filter(Boolean).join(" · "))}</div></td><td>${esc(c.country || "")}</td><td>${billKyc(c.kyc)}</td>
-        <td class="num">${c.requests}${c.open ? ` <span class="muted small">(${c.open} open)</span>` : ""}</td><td class="num">${c.received.map(esc).join("<br>") || "–"}</td><td class="small">${esc(billWhen(c.last))}</td></tr>`).join("")}</tbody></table></div>`
+    document.getElementById("bcl").innerHTML = rows.length ? `<div style="overflow-x:auto"><table class="bstack"><thead><tr><th>Client</th><th>Country</th><th>KYC</th><th class="num">Requests</th><th class="num">Received</th><th>Last request</th></tr></thead><tbody>
+      ${rows.map(c => `<tr><td class="wrap"><a href="#/billing/client/${esc(c.id)}">${esc(billName(c))}</a><div class="small muted">${esc([c.company ? c.customer : "", c.email].filter(Boolean).join(" · "))}</div></td><td data-l="Country">${esc(c.country || "–")}</td><td data-l="KYC">${billKyc(c.kyc)}</td>
+        <td class="num" data-l="Requests"><span>${c.requests}${c.open ? ` <span class="muted small">(${c.open} open)</span>` : ""}</span></td><td class="num" data-l="Received"><span>${c.received.map(esc).join("<br>") || "–"}</span></td><td class="small" data-l="Last request">${esc(billWhen(c.last))}</td></tr>`).join("")}</tbody></table></div>`
       : `<p class="muted">${all.length ? "No client matches." : "No clients yet. They are added from the requests."}</p>`;
   };
   document.getElementById("bcq").oninput = list; document.getElementById("bck").onchange = list; list();
@@ -251,7 +255,7 @@ async function renderBillClient(id, given) {
   $app.innerHTML = `<div class="row"><div><a href="#/billing/clients">← Clients</a><h1>${esc(billName(c))}</h1></div><div class="spacer"></div>${billKyc(c.kyc)}</div><div id="bmsg"></div>
     <div class="grid2" style="margin-top:12px"><div class="panel"><h2>Details</h2><table>${line("Contact", c.customer)}${line("Company", c.company)}${line("Email", c.email)}${line("Country", c.country)}${line("State", c.state)}${line("Address", c.address)}${line(BILL_TAX[c.country] || "Tax number", c.gstin)}</table><p class="small muted">Taken from this client's latest request.</p></div>
       <div class="panel"><h2>KYC</h2><p style="margin-top:0">${done ? `Received ${esc(billWhen(c.kyc.at))}, marked by ${esc(c.kyc.by)}.` : "Not received yet. Open a request to ask for it by email."}</p><button class="secondary" id="bckyc">${done ? "Mark as missing" : "Mark KYC as received"}</button></div></div>
-    <div class="panel"><h2>Requests</h2><div style="overflow-x:auto"><table><thead><tr><th>Received</th><th>For</th><th class="num">Amount</th><th>Billed by</th><th>Status</th><th>Invoice</th></tr></thead><tbody>${c.tickets.map(t => `<tr><td><a href="#/billing/request/${esc(t.id)}">${esc(billWhen(t.received_at))}</a></td><td class="wrap">${esc(t.description || t.subject || "")}</td><td class="num">${esc(t.amount_text)}</td><td class="wrap">${esc(t.billed_by)}</td><td>${billBadge(t)}</td><td>${esc(t.invoice.number)}</td></tr>`).join("")}</tbody></table></div></div>`;
+    <div class="panel"><h2>Requests</h2><div style="overflow-x:auto"><table class="bstack"><thead><tr><th>Received</th><th>For</th><th class="num">Amount</th><th>Billed by</th><th>Status</th><th>Invoice</th></tr></thead><tbody>${c.tickets.map(t => `<tr><td><a href="#/billing/request/${esc(t.id)}">${esc(billWhen(t.received_at))}</a></td><td class="wrap" data-l="For">${esc(t.description || t.subject || "–")}</td><td class="num" data-l="Amount">${esc(t.amount_text) || "–"}</td><td class="wrap" data-l="Billed by">${esc(t.billed_by) || "–"}</td><td data-l="Status">${billBadge(t)}</td><td data-l="Invoice">${esc(t.invoice.number) || "–"}</td></tr>`).join("")}</tbody></table></div></div>`;
   document.getElementById("bckyc").onclick = async ev => { ev.target.disabled = true; try { renderBillClient(id, await jpost(`/api/billing/clients/${id}/kyc`, { status: done ? "missing" : "received" })); } catch (e) { billError(document.getElementById("bmsg"), e); ev.target.disabled = false; } };
 }
 
@@ -285,7 +289,7 @@ async function renderBillTicket(id, given) {
             <label style="font-weight:400" id="bpcw" hidden><input type="checkbox" id="bpc"> Record it although it is not ${esc(t.amount_text)}</label>
             ${t.giddh_ready ? `<label style="font-weight:400"><input type="checkbox" id="bpgi" checked> Also make the ${t.invoice.number ? "" : "invoice and the "}receipt in Giddh</label>` : ""}<div class="row" style="margin-top:12px"><button type="submit">Confirm payment received</button><span id="bpmsg2"></span></div></form>`);
   const links = `${t.invoice.url ? ` <a href="${esc(t.invoice.url)}" target="_blank" rel="noopener">Open invoice</a>` : ""}${t.receipt && t.receipt.url ? ` · <a href="${esc(t.receipt.url)}" target="_blank" rel="noopener">Open receipt</a>` : ""}`;
-  const papersReady = composer && ["invoice", "receipt"].includes(draft.kind) ? '<p class="muted">The email is ready on the right. Check it and send it.</p>' : "";
+  const papersReady = composer && ["invoice", "receipt"].includes(draft.kind) ? '<p class="muted">The email is ready. Check it and send it.</p>' : "";
   const papers = t.status === "closed" || t.old && open ? "" : open && !t.invoice.number && !t.invoice_first && !billGiddhStuck(t) && !(t.can_pay && t.needs_rate) ? ""
     : open && t.invoice_first && !t.invoice.number && t.problems.length ? ""
     : billBox(t.invoice_first && open ? "Invoice" : "Invoice and receipt", t.status === "recorded" && !billToSend(t) ? "done" : "now", "", `${billGiddh(t)}${rate}
@@ -305,7 +309,7 @@ async function renderBillTicket(id, given) {
     open && !t.old && t.maybe_same && billAsk("Is this the same request again?", `This client already has a request for the same amount. <a href="#/billing/request/${esc(t.maybe_same)}">Open the other one</a> and compare.`, '<button class="secondary" id="bsep">It is a separate order</button><button class="secondary" id="bsameclose">Same request, close this one</button>'),
     O2 && billAsk("There is already a payment link in this conversation.", `${esc(O2.from)} wrote it${O2.text ? ` for <strong>${esc(O2.text)}</strong>` : ""}: <a href="${esc(O2.url)}" target="_blank" rel="noopener">${esc(O2.url)}</a><br>${O2.other ? `This request says ${esc(t.amount_text) || "no amount"}, so its amount becomes ${esc(O2.text)}.` : O2.text ? "The amount is the same as in this request." : `Open it and check that it is for ${esc(t.amount_text) || "the right amount"}.`}`,
       `<button data-offered="1">Use this link${O2.other ? ` and ${esc(O2.text)}` : ""}</button><button class="secondary" data-offered="">Do not use it</button>`),
-    t.new_reply && !O2 && !t.kyc_docs && billAsk("A new email arrived in this conversation.", `Read it on the ${innerWidth < 1100 ? "page below" : "right"}, it may change something.${t.problems.filter(p => p.code === "reply" && p.text.includes("mentions")).map(p => ` <strong>${esc(p.text.slice(p.text.indexOf("It mentions")))}</strong>`).join("")}`, '<button class="secondary" id="bseen">Mark as read</button>'),
+    t.new_reply && !O2 && !t.kyc_docs && billAsk("A new email arrived in this conversation.", `Read it under Emails, it may change something.${t.problems.filter(p => p.code === "reply" && p.text.includes("mentions")).map(p => ` <strong>${esc(p.text.slice(p.text.indexOf("It mentions")))}</strong>`).join("")}`, '<button class="secondary" id="bseen">Mark as read</button>'),
     open && !t.old && t.sum_check && billAsk("The amounts in the email do not add up.", `${esc(t.sum_check.base_text)} plus ${esc(t.sum_check.tax)} tax is <strong>${esc(t.sum_check.expected_text)}</strong>, but the email asks for <strong>${esc(t.amount_text)}</strong>. If you are not sure, ask the salesperson first.`, `<button class="secondary" data-sum="expected">${esc(t.sum_check.expected_text)} is right</button><button class="secondary" data-sum="total">${esc(t.amount_text)} is right</button>`),
     open && !t.old && t.problems.some(p => p.code === "who_bills") && billAsk("Who bills this client?", `${esc(t.own_name)} keeps its books in ${esc(t.books_in)}, but the client pays in ${esc(t.currency)}.`, `<button class="secondary" data-who="own">${esc(t.own_name)}, invoice in ${esc(t.currency)}</button>${t.currency === "USD" ? `<button class="secondary" data-who="INTL">${esc(t.usd_name)}, in USD</button>` : ""}`),
     open && !t.old && todo.length && billAsk("Some details are missing or have to be checked.", todo.map(p => esc(p.text)).join("<br>"), ""),
@@ -322,11 +326,11 @@ async function renderBillTicket(id, given) {
         ${out ? `<label style="font-weight:400"><input type="checkbox" id="bf-first" ${t.invoice_first ? "checked" : ""} ${dis}> The client needs the invoice before paying</label>` : ""}
         <div class="row" style="margin-top:12px">${open ? `<button type="submit">${t.unverified.length ? "Confirm and save" : "Save details"}</button><span id="bfmsg"></span>` : ""}<span class="muted small">${t.read_by === "ai" ? "Read by AI and checked against the email." : "Read from the labelled lines of the email."}</span></div></form></section>`;
   const kyc = open && !t.old ? billBox("KYC", kycDone ? "done" : "now", `${kycDone || t.kyc_docs ? "" : '<button class="blinkbtn" data-kyc="received">Documents received</button>'}${billKycSwitch(t, asked)}`, kycDone ? (t.kyc.status === "received" ? `Received ${esc(billWhen(t.kyc.at))}, counts for every request of this client` : "This request continues without it")
-    : `<p class="muted">${t.kyc_docs ? "An email with attachments came in after you asked. Open it in Gmail and check the documents." : asked ? "The client was asked for the documents. The payment link can go out once they are here." : kycOn ? "The KYC email is ready on the right. Check it and send it." : "Needed once for each client. Turn on the switch to ask for the documents by email."}</p>${t.kyc_docs || asked ? `<div class="row">${t.kyc_docs ? '<button data-kyc="received">Documents received</button>' : ""}${asked ? `<button class="blinkbtn" data-draft="kyc_request" ${t.email ? 'data-customer="1"' : ""}>Ask again</button>` : ""}</div>` : ""}`) : "";
+    : `<p class="muted">${t.kyc_docs ? "An email with attachments came in after you asked. Open it in Gmail and check the documents." : asked ? "The client was asked for the documents. The payment link can go out once they are here." : kycOn ? "The KYC email is ready. Check it and send it." : "Needed once for each client. Turn on the switch to ask for the documents by email."}</p>${t.kyc_docs || asked ? `<div class="row">${t.kyc_docs ? '<button data-kyc="received">Documents received</button>' : ""}${asked ? `<button class="blinkbtn" data-draft="kyc_request" ${t.email ? 'data-customer="1"' : ""}>Ask again</button>` : ""}</div>` : ""}`) : "";
   const firstSwitch = `<label class="bswitch" title="${t.invoice.number ? "The invoice is already made" : "For a client who pays only against an invoice"}"><input type="checkbox" role="switch" id="bfirst" ${t.invoice_first ? "checked" : ""} ${t.invoice.number ? "disabled" : ""}><span class="btrack" aria-hidden="true"></span>Invoice before payment</label>`;
   const link = open && !t.old ? billBox("Payment link", out ? "done" : "now", !out ? firstSwitch : t.status === "link_sent" && !first ? '<button class="blinkbtn" data-draft="payment_link">Send again</button>' : "", out ? `${linkSent ? `Sent ${esc(billWhen(linkSent.sent_at))} to ${esc(linkSent.to)}` : "Sent with the invoice"}${t.link ? `<br><a href="${esc(t.link)}" target="_blank" rel="noopener">${esc(t.link)}</a>` : ""}`
       : `<label for="bqlink">${t.country === "India" ? "Razorpay" : "Stripe or PayPal"} link${t.amount_text ? ` for ${esc(t.amount_text)}` : ""}</label><div class="blinkrow"><input type="text" id="bqlink" placeholder="https://" value="${esc(t.link || "")}">${t.invoice_first ? '<button class="secondary" id="bqsave">Save link</button>' : `<button data-main data-draft="payment_link" ${linkWaits ? "disabled" : ""}>Write the email</button>`}</div>
-        <p class="small muted">${t.invoice_first ? "The link goes out together with the invoice, in one email." : linkWaits || "You can check the email on the right before it goes out."}</p>`) : "";
+        <p class="small muted">${t.invoice_first ? "The link goes out together with the invoice, in one email." : linkWaits || "You can check the email before it goes out."}</p>`) : "";
   const next = composer && !all.length ? `Send the ${draft.kind === "invoice" && t.receipt && t.receipt.url ? "invoice and receipt" : { kyc_request: "KYC", payment_link: "payment link", invoice: "invoice", receipt: "receipt", reminder: "reminder" }[draft.kind]} email` : billNext(t), noKyc = !open && t.status !== "closed" && t.kyc_missing && t.payment && !t.before;
   const steps = (t.invoice_first ? [kyc, link, papers, pay] : [kyc, link, pay, papers]).filter(Boolean), now = steps.filter(x => !x.done), over = steps.filter(x => x.done);
   $app.innerHTML = `<a href="${back[0]}" class="small">← ${esc(back[1])}</a>
@@ -410,7 +414,7 @@ function bindBillTicket(t) {
     else if (draft) ok = await act(`/drafts/${draft.id}`, null, null, null, "DELETE");
     else ok = confirm("The client was already asked for KYC. Continue without waiting for it?") && await act("/kyc", { status: "waived" });
     if (!ok && document.body.contains(box)) { box.checked = !box.checked; box.disabled = false; }
-    if (ok && $("bdbody")) $("bdbody").focus({ preventScroll: true });
+    if (ok && $("bdbody")) { if (innerWidth <= 1100) $("bdraft").scrollIntoView({ block: "start" }); $("bdbody").focus({ preventScroll: true }); }
   };
   const typed = () => $("bqlink") ? $("bqlink").value.trim() : "";
   // What stands in the link box is saved on the way, so that it cannot be forgotten.
@@ -447,7 +451,7 @@ function bindBillTicket(t) {
     if (link !== null && t.kyc.status === "missing" && !confirm("KYC has not been asked for. Send the payment link without KYC?")) return;
     if (link !== null && link !== t.link && !await act("", details({ link }), null, b, "PUT")) return;
     if (link !== null && t.kyc.status === "missing" && !await act("/kyc", { status: "waived" }, null, b)) return;
-    if (await act("/drafts", { kind: b.dataset.draft, to_customer: !!b.dataset.customer }, null, b)) { const d = $("bdraft"); if (d) { if (innerWidth < 1100) d.scrollIntoView({ block: "start" }); $("bdbody").focus({ preventScroll: true }); } }
+    if (await act("/drafts", { kind: b.dataset.draft, to_customer: !!b.dataset.customer }, null, b)) { const d = $("bdraft"); if (d) { if (innerWidth <= 1100) d.scrollIntoView({ block: "start" }); $("bdbody").focus({ preventScroll: true }); } }
   });
   const d = t.drafts.find(x => x.state === "draft") || t.drafts.find(x => x.state === "failed");
   on("[data-send]", async b => {
@@ -511,8 +515,8 @@ async function renderBillSettings() {
   let s, d;
   try { [s, d, BILL.options] = await Promise.all([api("/api/billing/settings"), api("/api/billing"), api("/api/billing/options")]); } catch (e) { billError($app, e); return; }
   const note = { connected: '<div class="info">The mailbox is connected.</div>', failed: '<div class="error">The mailbox was not connected. Try again.</div>', giddh: '<div class="info">The Giddh account is connected.</div>', "giddh-failed": '<div class="error">Giddh was not connected. Try again.</div>', cancelled: '<div class="info">Connecting was cancelled.</div>' }[location.hash.split("/")[3]] || "";
-  const linkRow = x => `<tr class="blink"><td><select data-l="entity" aria-label="Company">${Object.keys(BILL_WHERE).map(k => `<option value="${k}" ${x.entity === k ? "selected" : ""}>${esc(s.companies[k].name)}</option>`).join("")}</select></td><td><select data-l="currency" aria-label="Currency">${billCurrencies(x.currency)}</select></td>
-    <td><input type="text" inputmode="decimal" data-l="amount" aria-label="Amount" value="${esc(x.amount)}"></td><td style="width:50%"><input type="text" data-l="url" aria-label="Payment link" placeholder="https://" value="${esc(x.url)}"></td><td><button type="button" class="secondary" data-dropl>Remove</button></td></tr>`;
+  const linkRow = x => `<tr class="blink"><td data-l="Company"><select data-l="entity" aria-label="Company">${Object.keys(BILL_WHERE).map(k => `<option value="${k}" ${x.entity === k ? "selected" : ""}>${esc(s.companies[k].name)}</option>`).join("")}</select></td><td data-l="Currency"><select data-l="currency" aria-label="Currency">${billCurrencies(x.currency)}</select></td>
+    <td data-l="Amount"><input type="text" inputmode="decimal" data-l="amount" aria-label="Amount" value="${esc(x.amount)}"></td><td data-l="Link" class="burl"><input type="text" data-l="url" aria-label="Payment link" placeholder="https://" value="${esc(x.url)}"></td><td><button type="button" class="secondary" data-dropl>Remove</button></td></tr>`;
   const hashNote = location.hash.split("/")[3] || "";
   if (/^giddh/.test(hashNote)) BILL.stab = "companies"; else if (hashNote || billConnecting()) BILL.stab = "email";
   const tab = BILL.stab = BILL.stab || (d.mailboxes.length ? "companies" : "email"), at = k => `data-pane="${k}" ${tab === k ? "" : "hidden"}`;
@@ -520,12 +524,12 @@ async function renderBillSettings() {
     <div class="bview bstabs" role="tablist">${[["companies", "Companies"], ["email", "Email"], ["links", "Payment links"], ["reminders", "Reminders"]].map(([k, l]) => `<button type="button" role="tab" data-stab="${k}" aria-selected="${tab === k}">${l}</button>`).join("")}</div>
     <div ${at("companies")}><p class="muted">The client's country decides which company bills. Open one to set it up.</p>
     ${Object.keys(BILL_WHERE).map(k => `<section class="panel bco" id="bco-${k}" data-co="${k}" aria-label="${esc(BILL_WHERE[k])}"></section>`).join("")}</div>
-    <div class="panel" ${at("email")}><h2>Mailboxes</h2>${d.mailboxes.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Address</th><th>Last checked</th><th></th></tr></thead><tbody>${d.mailboxes.map(b => `<tr><td>${esc(b.email)}</td><td class="wrap">${b.error ? `<span class="neg">${esc(b.error)}</span>` : esc(billWhen(b.checked_to)) || "Not yet"}</td><td><button class="secondary" data-drop="${esc(b.email)}">Stop reading</button></td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">None connected.</p>'}
+    <div class="panel" ${at("email")}><h2>Mailboxes</h2>${d.mailboxes.length ? `<div style="overflow-x:auto"><table class="bstack"><thead><tr><th>Address</th><th>Last checked</th><th></th></tr></thead><tbody>${d.mailboxes.map(b => `<tr><td class="wrap">${esc(b.email)}</td><td class="wrap" data-l="Last checked">${b.error ? `<span class="neg">${esc(b.error)}</span>` : esc(billWhen(b.checked_to)) || "Not yet"}</td><td><button class="secondary" data-drop="${esc(b.email)}">Stop reading</button></td></tr>`).join("")}</tbody></table></div>` : '<p class="muted">None connected.</p>'}
       ${d.can_connect ? '<div class="row" style="margin-top:12px"><button id="bconn">Connect a mailbox</button><span class="small muted">You sign in on Google\'s page. This app can then read the mail and reply, nothing else.</span></div><div id="bboxmsg"></div>' : '<p class="small muted">To connect a mailbox, set the VIASOCKET_* values on the server.</p>'}
       ${d.mailboxes.length ? '<div class="row" style="margin-top:14px"><label for="bold" style="margin:0">Also read older mail, from</label><input type="date" id="bold" style="width:auto"><button class="secondary" id="boldgo">Read older mail</button></div>' : ""}</div>
     <form id="bset"><div class="panel" ${at("email")}><h2>Sales team</h2><label for="bsend">Email addresses, one per line</label><textarea id="bsend" rows="5" placeholder="name@company.com, or @company.com for everyone">${esc(s.senders.join("\n"))}</textarea><p class="small muted">Only emails from these addresses become requests. When this is empty, any email that asks for a payment link or an invoice does.</p>
         <label for="bstart">Read a new mailbox from</label><input type="date" id="bstart" value="${esc(s.start_from)}" style="width:auto"><p class="small muted">Without a date, a new mailbox is read from two days back.</p><div class="row"><button type="submit">Save sales team</button><span data-bsaid></span></div></div>
-      <div class="panel" ${at("links")}><h2>Saved payment links</h2><p class="small muted" style="margin-top:0">A link is filled in when the company, currency and amount all match.</p><div style="overflow-x:auto"><table class="blinks"><thead><tr><th>Company</th><th>Currency</th><th>Amount</th><th>Link</th><th></th></tr></thead><tbody id="blinks">${s.links.map(linkRow).join("")}</tbody></table></div><div class="row" style="margin-top:10px"><button type="button" class="secondary" id="baddl">Add a link</button><button type="submit">Save links</button><span data-bsaid></span></div></div>
+      <div class="panel" ${at("links")}><h2>Saved payment links</h2><p class="small muted" style="margin-top:0">A link is filled in when the company, currency and amount all match.</p><div style="overflow-x:auto"><table class="blinks bstack"><thead><tr><th>Company</th><th>Currency</th><th>Amount</th><th>Link</th><th></th></tr></thead><tbody id="blinks">${s.links.map(linkRow).join("")}</tbody></table></div><div class="row" style="margin-top:10px"><button type="button" class="secondary" id="baddl">Add a link</button><button type="submit">Save links</button><span data-bsaid></span></div></div>
       <div class="panel" ${at("reminders")}><h2>Reminders</h2><label style="font-weight:400"><input type="checkbox" id="bauto" ${s.auto_reminders ? "checked" : ""}> Send reminders by themselves</label><p class="small muted">For invoices sent before the payment: after 5 days, then every 3 days, at most 5 times, Monday to Saturday between 10 am and 6 pm. They go to the customer, with the salesperson in copy. When this is off, a reminder is only suggested and a person sends it.</p><div class="row"><button type="submit">Save reminders</button><span data-bsaid></span></div></div></form>`;
   Object.keys(BILL_WHERE).forEach(k => billCompany(k, s.companies));
   if (d.can_connect) billFindMailbox();
@@ -544,7 +548,7 @@ async function renderBillSettings() {
   if ($("boldgo")) $("boldgo").onclick = async () => { if (!$("bold").value) { $("bold").focus(); return; } try { await jpost("/api/billing/sync", { since: $("bold").value }); location.hash = "#/billing"; } catch (e) { billError($("bboxmsg") || msg, e); } };
   $("bset").onsubmit = async ev => {
     ev.preventDefault();
-    const body = { senders: $("bsend").value.split(/[\n,;]/), links: [...document.querySelectorAll(".blink")].map(r => Object.fromEntries([...r.querySelectorAll("[data-l]")].map(x => [x.dataset.l, x.value]))), auto_reminders: $("bauto").checked, start_from: $("bstart").value || null };
+    const body = { senders: $("bsend").value.split(/[\n,;]/), links: [...document.querySelectorAll(".blink")].map(r => Object.fromEntries([...r.querySelectorAll("input[data-l], select[data-l]")].map(x => [x.dataset.l, x.value]))), auto_reminders: $("bauto").checked, start_from: $("bstart").value || null };
     const here = ev.submitter && ev.submitter.parentElement.querySelector("[data-bsaid]") || said[0];
     tell("");
     try { await api("/api/billing/settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }); billUnsaved = false; here.textContent = "Saved"; }
