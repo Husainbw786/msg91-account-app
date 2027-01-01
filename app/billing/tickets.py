@@ -593,7 +593,7 @@ def public(t: dict, conf: dict, full: bool = False) -> dict:
     from . import books                             # books builds on this module
     g = books.view(t)
     out.update(giddh={k: g.get(k) for k in ("state", "step", "error", "uid", "account", "paid")}, giddh_ready=books.linked(ent, conf), invoice_emailed=invoice_emailed(t), receipt_due=receipt_due(t), can_pay=open_ and can_pay(t))
-    out.update(kyc_missing=not rules.kyc_ok(t), sum_check=t.get("sum_check"), offered=offered(t) if open_ else None)
+    out.update(kyc_missing=not rules.kyc_ok(t), sum_check={**s, **{k + "_text": rules.show(s[k], t.get("currency") or "") for k in ("base", "expected")}} if (s := t.get("sum_check")) and open_ else None, offered=offered(t) if open_ else None)
     if full:
         base, cur = conf["entities"].get(ent) or {}, t.get("currency")
         out.update(maybe_same=t.get("maybe_same") if not t.get("separate") else "", books_in=rules.books_in(base), needs_rate=bool(cur and t.get("billed_as") == "own" and rules.books_in(base) not in ("", cur)),
