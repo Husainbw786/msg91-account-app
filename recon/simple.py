@@ -6,7 +6,8 @@ module boils it down to the accounts team's own format, in three parts:
   1. Balances     both books on the SAME date (the earlier of the two ledgers' last dates), and the difference.
   2. Why          the difference in a few plain reasons, each with what to do; they add up to the difference.
   3. Still due    invoice by invoice: invoice, TDS cut, amount after TDS, received, remaining. Only the invoices
-                  with something left; every invoice is on the second sheet.
+                  with something left; every invoice is on the second sheet. An advance the customer had at the
+                  start covers invoices it later paid short (see _use_advance).
 
 Pure maths on the extracted ledgers (W and C already in their right roles). Amounts out are rupees (2 decimals).
 """
@@ -62,6 +63,83 @@ def _reason(bl, name: str) -> tuple[str, str]:
     if cat == "posting":
         return ("Invoice partly posted to another Walkover ledger", "Check Walkover's posting")
     return ("Small rounding differences", "None")
+
+
+ADJUSTED = "Adjusted against advance"
+SETTLED = ("Paid", ADJUSTED)
+
+
+def _use_advance(invoices: list[dict], W, C, orient: int, comparable: bool) -> Optional[dict]:
+    """Take the shortfall on short-paid invoices, oldest first, from the advance the customer had when the ledgers
+    open. Works on paise in `short` (removed here) and changes from_advance / remaining / status.
+
+    Only the part of the advance both books show is used, less anything Walkover paid back: where they disagree, the
+    smaller figure cannot hide money that is really due. An invoice with no payment at all is left alone: the
+    customer has not settled it. None when there is nothing to say (no advance, or no short payment)."""
+    short = {id(i): i.pop("short") for i in invoices}
+    todo = [i for i in invoices if i["status"] == "Short paid"]
+    if W.opening >= 0 or not todo:
+        return None
+    from .paycheck import paid_back, spread_advance
+    w_adv, c_adv = -W.opening, max(-orient * C.opening, 0) if comparable else 0
+    agreed = max(min(w_adv - paid_back(W), c_adv - paid_back(C, orient)), 0)
+    left = agreed
+    todo.sort(key=lambda i: i["date"] or "")
+    for i, take in zip(todo, spread_advance(agreed, [short[id(i)] for i in todo])):
+        if take <= 0:
+            break
+        left -= take
+        rest = short[id(i)] - take
+        i["from_advance"], i["remaining"] = _rs(take), _rs(rest)
+        if rest <= ROUND_OK:
+            i["remaining"], i["status"] = 0, ADJUSTED
+    return {"walkover": _rs(w_adv), "customer": _rs(c_adv), "available": _rs(agreed), "used": _rs(agreed - left),
+            "left": _rs(left), "invoices": [{"invoice": i["invoice"], "amount": i["from_advance"]}
+                                            for i in invoices if i["from_advance"]]}
+
+
+def _split(i: dict) -> list[dict]:
+    """An invoice of several vouchers with one number, as one row each (paycheck.split_invoice has the rule)."""
+    from .paycheck import split_invoice
+    parts, p = i.pop("parts"), lambda k: round(i[k] * 100)
+    if len(parts) < 2 or i["amount"] <= 0:
+        return [i]
+    out = []
+    for x in split_invoice(parts, p("amount"), p("after_tds"), p("received"), p("from_advance"), p("remaining")):
+        rem = x["remaining"]
+        status = ((ADJUSTED if x["from_advance"] else "Paid") if rem == 0 else "Excess paid" if rem < 0
+                  else "Short paid" if x["received"] or x["from_advance"] else "Not paid")
+        out.append({**i, "entry_no": x["entry_no"], "amount": _rs(x["amount"]), "tds": _rs(x["amount"] - x["after"]),
+                    "after_tds": _rs(x["after"]), "received": _rs(x["received"]),
+                    "received_on": i["received_on"] if x["received"] else None, "of_payment": i["received"],
+                    "from_advance": _rs(x["from_advance"]), "remaining": _rs(rem), "status": status})
+    return out
+
+
+def advance_note(s: dict) -> str:
+    """The advance in plain words, for the page and the Excel; '' when there is nothing to say."""
+    a, name = s.get("advance"), s["customer"]
+    if not a:
+        return ""
+    m = lambda v: _inr(v)
+    if not a["used"]:
+        return (f"Walkover's books open with an advance of {m(a['walkover'])} from {name}, but {name}'s books do not "
+                f"confirm it (or it was paid back), so it is not used here. Check it before chasing the short payments.")
+    differ = abs(a["walkover"] - a["customer"]) > 2
+    return (f"{m(a['used'])} of the advance {name} had at the start is used on invoices it paid short: "
+            + ", ".join(f"{x['invoice']} ({m(x['amount'])})" for x in a["invoices"])
+            + f". Advance not used on these: {m(a['left'])}. "
+            + (f"The books open with different advances ({m(a['walkover'])} in Walkover's, {m(a['customer'])} in "
+               f"{name}'s), so the smaller one is the limit. " if differ else "")
+            + f"The ledgers do not say this themselves: confirm it with {name}.")
+
+
+def _inr(v: float) -> str:
+    whole, dec = f"{abs(v):.2f}".split(".")
+    head, tail = whole[:-3], whole[-3:]
+    while head:
+        tail, head = head[-2:] + "," + tail, head[:-2]
+    return ("-" if v < 0 else "") + tail + "." + dec
 
 
 def summary(W, C, name: str, w_file: Optional[str] = None, c_file: Optional[str] = None) -> dict:
@@ -157,22 +235,32 @@ def summary(W, C, name: str, w_file: Optional[str] = None, c_file: Optional[str]
         pct = round(tds / (x.invoice / 1.18) * 100) if tds and x.invoice else 0
         invoices.append({"date": x.invoice_date, "invoice": "Opening balance" if x.is_opening else (x.invoice_no or "No number"),
                          "amount": _rs(x.invoice), "tds_pct": pct, "tds": _rs(tds), "after_tds": _rs(after),
-                         "received_on": x.received_date, "received": _rs(received), "remaining": _rs(remaining),
-                         "status": status})
-    pending = [i for i in invoices if i["status"] != "Paid"]
+                         "received_on": x.received_date, "received": _rs(received), "from_advance": 0, "remaining": _rs(remaining),
+                         "entry_no": x.entry_no, "of_payment": 0, "parts": x.parts,
+                         "status": status, "short": remaining})
+    # a customer ledger that starts later opens with a balance of another day: its advance cannot be compared
+    comparable = not any(bl.category == "opening" and "ledger starts" in bl.label for bl in br.lines)
+    advance = _use_advance(invoices, Wa, Ca, o, comparable)
+    counts = {"all": len(invoices), "pending": sum(i["status"] not in SETTLED for i in invoices)}
+    invoices = [y for i in invoices for y in _split(i)]
+    pending = [i for i in invoices if i["status"] not in SETTLED]
     tot = lambda rows_, k: round(sum(r[k] for r in rows_), 2)
-    return {
+    keys = ("amount", "tds", "after_tds", "received", "from_advance", "remaining")
+    out_ = {
         "customer": name, "as_on": asof.isoformat() if asof else None, "walkover_file": w_file, "customer_file": c_file,
         "balances": {"walkover": _rs(w_bal), "customer": _rs(c_bal), "difference": _rs(c_bal - w_bal)},
         "reasons": [{**r, "amount": _rs(r["amount"])} for r in reason_list],
         "explained": _rs(sum(r["amount"] for r in reason_list)), "unexplained": _rs(br.residual),
-        "invoices": invoices, "pending": pending,
-        "totals": {k: tot(pending, k) for k in ("amount", "tds", "after_tds", "received", "remaining")},
-        "all_totals": {k: tot(invoices, k) for k in ("amount", "tds", "after_tds", "received", "remaining")},
+        "invoices": invoices, "pending": pending, "counts": counts,     # counts: invoices; the lists: one row per entry
+        "totals": {k: tot(pending, k) for k in keys},
+        "all_totals": {k: tot(invoices, k) for k in keys},
         "left_out": [{"side": "Walkover" if e.side == "W" else name, "date": e.date.isoformat(),
                       "ref": e.ref or e.ref2 or "", "amount": _rs(abs(e.dr - e.cr)), "narration": e.narration[:60]}
                      for e in left_out],
+        "advance": advance,
     }
+    out_["advance_note"] = advance_note(out_)
+    return out_
 
 
 # ============================================================================== the Excel a person reads
@@ -185,6 +273,7 @@ def write_excel(s: dict, path: str) -> None:
     import datetime as dt
     from openpyxl import Workbook
     from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
 
     name = s["customer"]
     bold, title, part = Font(bold=True), Font(bold=True, size=15), Font(bold=True, size=13)
@@ -217,12 +306,27 @@ def write_excel(s: dict, path: str) -> None:
                     cell.fill = due_fill
         return r + len(rows) + 1
 
+    # the column "From advance" is there only when an advance was used
+    adv = bool((s.get("advance") or {}).get("used"))
+    # "Entry no." only when the ledger has them, "Part of payment" only when a payment is shared between entries
+    ent = any(i.get("entry_no") for i in s["invoices"])
+    shared = any(i.get("of_payment") for i in s["invoices"])
+    headers = INVOICE_HEADERS[:2] + (["Entry no."] if ent else []) + INVOICE_HEADERS[2:8] \
+        + (["Part of payment"] if shared else []) + (["From advance"] if adv else []) + INVOICE_HEADERS[8:]
+    inv_money = {headers.index(h) + 1 for h in headers
+                 if h in ("Invoice amount", "TDS cut", "Amount after TDS", "Received", "Part of payment", "From advance",
+                          "Remaining")}
+    is_due = lambda row: row[-1] not in SETTLED
+
     def inv_row(i):
-        return [d(i["date"]), i["invoice"], i["amount"], f"{i['tds_pct']}%", i["tds"], i["after_tds"],
-                d(i["received_on"]), i["received"], i["remaining"], i["status"]]
+        return [d(i["date"]), i["invoice"]] + ([i.get("entry_no", "")] if ent else []) \
+            + [i["amount"], f"{i['tds_pct']}%", i["tds"], i["after_tds"], d(i["received_on"]), i["received"]] \
+            + ([(i["of_payment"] if i["received"] else 0) or None] if shared else []) \
+            + ([i["from_advance"]] if adv else []) + [i["remaining"], i["status"]]
 
     def total_row(t):
-        return ["Total", "", t["amount"], "", t["tds"], t["after_tds"], "", t["received"], t["remaining"], ""]
+        return ["Total", ""] + ([""] if ent else []) + [t["amount"], "", t["tds"], t["after_tds"], "", t["received"]] \
+            + ([""] if shared else []) + ([t["from_advance"]] if adv else []) + [t["remaining"], ""]
 
     wb = Workbook()
     ws = wb.active
@@ -253,20 +357,28 @@ def write_excel(s: dict, path: str) -> None:
     ws.cell(r + 2, 1, f"3. Still to be received from {name}, invoice by invoice (after TDS)").font = part
     pend = [inv_row(i) for i in s["pending"]]
     if pend:
-        r = table(ws, r + 3, INVOICE_HEADERS, pend + [total_row(s["totals"])], {3, 5, 6, 8, 9}, total=True,
-                  due=lambda row: row[9] != "Paid")
+        r = table(ws, r + 3, headers, pend + [total_row(s["totals"])], inv_money, total=True, due=is_due)
     else:
-        ws.cell(r + 3, 1, "Nothing: every invoice is paid.")
+        ws.cell(r + 3, 1, "Nothing: every invoice is settled.")
         r += 4
+    if s.get("advance_note"):
+        note = ws.cell(r, 1, s["advance_note"])
+        note.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.merge_cells(start_row=r, start_column=1, end_row=r, end_column=len(headers))
+        ws.row_dimensions[r].height = 48
+        r += 1
     ws.cell(r, 1, "Every invoice, the paid ones too, is on the sheet 'All invoices'.")
-    for col, w in zip("ABCDEFGHIJ", (48, 16, 40, 44, 13, 17, 13, 16, 14, 13)):
-        ws.column_dimensions[col].width = w
+    # columns A-D of the first sheet also hold the balances and the reasons
+    wide = {"Invoice date": 13, "TDS %": 8, "TDS cut": 13, "Amount after TDS": 17, "Received on": 13, "Entry no.": 11,
+            "Remaining": 14, "Status": 25 if adv else 13}
+    for c, h in enumerate(headers):
+        ws.column_dimensions[get_column_letter(c + 1)].width = {0: 48, 1: 16, 2: 40, 3: 44}.get(c, wide.get(h, 16))
 
     ws2 = wb.create_sheet("All invoices")
     ws2["A1"] = f"Every invoice to {name}: TDS cut, received and remaining"
     ws2["A1"].font = part
-    table(ws2, 3, INVOICE_HEADERS, [inv_row(i) for i in s["invoices"]] + [total_row(s["all_totals"])],
-          {3, 5, 6, 8, 9}, total=True, due=lambda row: row[9] != "Paid")
-    for col, w in zip("ABCDEFGHIJ", (13, 16, 16, 8, 13, 17, 13, 16, 14, 13)):
-        ws2.column_dimensions[col].width = w
+    table(ws2, 3, headers, [inv_row(i) for i in s["invoices"]] + [total_row(s["all_totals"])],
+          inv_money, total=True, due=is_due)
+    for c, h in enumerate(headers):
+        ws2.column_dimensions[get_column_letter(c + 1)].width = wide.get(h, 16)
     wb.save(path)

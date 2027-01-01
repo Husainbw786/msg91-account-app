@@ -400,7 +400,38 @@ def assign_roles(sheet: Sheet, t: Table) -> None:
         t.notes.append(f"Ignored {len(helper_cols)} helper/formula column(s): "
                        + ", ".join(t.labels[c] or f"col {c + 1}" for c in sorted(helper_cols)))
     _infer_unlabelled(sheet, t, profs, helper_cols)
+    add_invoice_column(sheet, t)
     _decide_layout(t)
+
+
+def add_invoice_column(sheet: Sheet, t: Table) -> None:
+    """Keep the column that holds Walkover's invoice numbers (250705-1). A customer's ledger often has its own
+    document number and, in another column ("Vendor Invoice"), ours. If no number column read so far holds ours, that
+    column becomes the second number. When a second number (a cheque no.) is already there, its text is added to the
+    narration instead, so neither is lost. Without it a TDS entry cannot be tied to its invoice, which then looks
+    short paid."""
+    from .classify import invoice_key_in
+    t.meta.pop("invoice_no_column", None)
+
+    def keys(c: int) -> tuple[int, int]:
+        cells = [sheet.cell(r, c) for r in range(t.start, t.end + 1)]
+        full = [x for x in cells if x.kind != EMPTY]
+        return sum(bool(invoice_key_in(x.text)) for x in full), len(full)
+
+    if any(keys(t.roles[r])[0] for r in ("ref", "ref2") if r in t.roles):
+        return
+    used = set(t.roles.values()) | set(t.meta.get("helper_columns", []))
+    found = [(n, -c) for c in t.labels if c not in used for n, full in [keys(c)] if n and n >= 0.5 * full]
+    if not found:
+        return
+    col = -max(found)[1]
+    role = next((r for r in ("ref", "ref2") if r not in t.roles), None)
+    if role:
+        t.roles[role] = col
+        t.role_scores[role] = 0.9
+    else:
+        t.meta["invoice_no_column"] = col
+    t.notes.append(f"Column '{t.labels[col] or col + 1}' holds Walkover's invoice numbers; it is used to match them.")
 
 
 def _infer_unlabelled(sheet: Sheet, t: Table, profs: dict[int, ColProfile], helper_cols: set[int]) -> None:
@@ -454,4 +485,13 @@ def detect(sheet: Sheet) -> list[Table]:
         tables = [ht] if ht else []
     for t in tables:
         assign_roles(sheet, t)
+    if not any("date" in t.roles for t in tables):
+        # the only dates are headed "Doc Date" / "Invoice Date": they are the entry dates. Only when no table on the
+        # sheet has an entry date, so that an invoice list below a ledger is not added to it.
+        for t in tables:
+            if "doc_date" in t.roles:
+                t.roles["date"] = t.roles.pop("doc_date")
+                t.role_scores["date"] = t.role_scores.pop("doc_date", 0.5)
+                t.meta["date_from_doc_date"] = True
+                t.notes.append(f"'{t.labels.get(t.roles['date'], '')}' is the only date column; read as the entry date.")
     return tables

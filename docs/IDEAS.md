@@ -1,6 +1,6 @@
 # Ideas for later
 
-Features we agreed to build later. Testing the app comes first; nothing here is started.
+Features we agreed to build later. Each one says if it is built.
 
 ## 1. TDS caught up on a later invoice
 
@@ -23,21 +23,10 @@ Example:
 - Still flag it when the catch-up does not add up (e.g. ₹35,000 cut where only ₹10,000 was missing).
 - First add the case to the test bench (`tests/scenario_truth.py`), then fix.
 
-## 2. Opening advance used against short-paid invoices
+## 2. Opening advance used against short-paid invoices — built 2026-12-30
 
-**Situation.** The customer started the year with an advance (a credit balance in Walkover's books: Walkover holds
-the customer's money). During the year it pays some invoices short and covers the gap from that advance.
-Example: an advance of ₹2,00,000 in the customer's books; two invoices paid short by ₹1,50,000 and ₹40,000; in
-the customer's books these are settled by the advance, and only the latest invoice is still due.
-
-**What the app does today.** The two invoices show "Short paid", and the advance sits apart as the opening
-balance, so "still to be received" looks larger than what is really left to collect.
-
-**What it should do.**
-- Apply an opening advance (credit balance) to short-paid invoices, oldest first, and mark them "Adjusted
-  against advance".
-- Show one line with the advance used and what is left of it.
-- "Still to be received" then shows only what is truly left to collect.
+Built in `recon/simple.py` (`_use_advance`), tests in `tests/test_advance.py`, described in `docs/APPROACH.md`. Not
+deployed yet. Limit: it covers short-paid invoices only; an invoice with no payment at all stays "Not paid".
 
 ## 3. Switch AI reading on — built (branch feature/ai-reading-when-needed), running on staging
 

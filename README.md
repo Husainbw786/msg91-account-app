@@ -8,7 +8,7 @@ A web app for Walkover's accounts team. It answers three questions and handles b
   2. **Why they differ**: a few plain reasons (TDS not yet in 26AS, an invoice the customer has not booked, an
      opening balance that differs...), each with what to do, adding up to the difference.
   3. **Still to be received**: every Walkover invoice with its TDS cut, amount after TDS, amount received, amount
-     remaining and a status (Paid / Short paid / Excess paid / Not paid). "All invoices" lists every one of them.
+     remaining and a status (Paid / Adjusted against advance / Short paid / Excess paid / Not paid). "All invoices" lists every one of them.
   
   The main Excel download has the same three parts. A detailed workbook (every pair, every bridge line, TDS by
   year) is available for checking.
@@ -71,6 +71,8 @@ Merge PR 3 before PR 4 (PR 4 contains PR 3's commit). Production gets these chan
   synthetic.
 
 ## Run locally
+
+Python 3.11 or newer.
 
 ```bash
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r requirements-dev.txt
@@ -233,5 +235,5 @@ rules, a simulated AI and auto reading, swapped uploads and ledgers of different
 
 ## Next
 
-Bugs found in the two older features and not fixed: [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md). See [docs/IDEAS.md](docs/IDEAS.md): parked features (TDS caught up on a later invoice, opening advance against
-short payments, not keeping customer data) and bugs to fix (F1: a short Walkover export lists no invoices).
+Bugs found in the two older features (two fixed, one open): [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md). See [docs/IDEAS.md](docs/IDEAS.md): parked features (TDS caught up on a later invoice, not
+keeping customer data) and bugs to fix (F1: a short Walkover export lists no invoices).
