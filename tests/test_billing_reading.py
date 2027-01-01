@@ -187,3 +187,8 @@ def test_an_invoice_that_is_made_goes_out_before_the_payment(client, gmail):  # 
     t = first(client, gmail)
     client.tickets.change(t["id"], lambda x: x.update(invoice_first=True, invoice={"number": "A-1", "url": "https://x.example/a"}), "test")
     assert "already made" in do(client, t, "/invoice-first", 409, on=False)["detail"]
+
+
+def test_an_open_tab_can_see_that_there_is_a_new_version(client):  # noqa: F811
+    v = client.get("/api/version")
+    assert f"/static/billing.js?v={v.json()['v']}" in client.get("/").text and v.headers["cache-control"] == "no-store"
