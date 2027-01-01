@@ -179,3 +179,149 @@ button.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .bstabs { margin: 12px 0 18px; } .bco { padding: 0; } .bco > h2 { margin: 0; } .bco [data-body] { padding: 0 18px 18px; } [data-pane][hidden] { display: none; }
 .bcohead { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 16px 18px; border: 0; background: none; color: var(--text); text-align: left; font-size: 15px; border-radius: 10px; } .bcohead .muted { font-weight: 400; margin-left: 6px; }
 .bcohead:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; } .bcohead .bcotitle::before { content: "▸"; display: inline-block; width: 18px; color: var(--muted); } .bcohead[aria-expanded=true] .bcotitle::before { content: "▾"; }
+
+/* Use the space left after the sidebar, only while Billing is active. */
+#side:has(a.active[href="#/billing"]) + #app {
+  container: billing / inline-size;
+  overflow-wrap: anywhere;
+}
+@container billing (width < 936px) {
+  .bboard { grid-template-columns: minmax(0, 1fr); overflow: visible; }
+  .bcol { min-height: 0; }
+  .bcards { grid-template-columns: repeat(auto-fill, minmax(min(100%, 235px), 1fr)); }
+  .bcol h2 { margin-bottom: 6px; }
+  .bnone { margin: 0; }
+}
+@container billing (width < 800px) {
+  .bstabs { flex-wrap: wrap; }
+  .bview { max-width: 100%; }
+  .bview button { flex: 1 1 auto; }
+  .bcoline { flex-wrap: wrap; gap: 4px 10px; }
+  .bcoline span:last-child { margin-left: auto; white-space: normal; }
+  .grid2 { grid-template-columns: minmax(0, 1fr); }
+  .row > *, .bto > *, .bcohead > * { min-width: 0; max-width: 100%; }
+  .bto { grid-template-columns: 28px minmax(0, 1fr); }
+  /* Still a table here, only tighter. It becomes blocks below 600px. */
+  .bill-responsive th, .bill-responsive td { padding-left: 6px; padding-right: 6px; white-space: normal; }
+  .bill-responsive th, .bill-responsive .num, .bill-responsive .badge, .bill-responsive button { white-space: nowrap; overflow-wrap: normal; }
+  .blinks select, .blinks input { min-width: 74px; }
+  .bill-responsive td.small, .bill-responsive td.wrap { min-width: 0; }
+}
+@container billing (width < 600px) {
+  .bill-responsive, .bill-responsive tbody, .bill-responsive tr { display: block; }
+  .bill-responsive thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .bill-responsive tr { padding: 10px 0; }
+  .bill-responsive tr + tr { border-top: 1px solid var(--line); }
+  .bill-responsive td {
+    display: block;
+    position: relative;
+    min-width: 0;
+    padding: 5px 6px 5px 38%;
+    border: 0;
+    white-space: normal;
+    text-align: left;
+  }
+  .bill-responsive td::before {
+    content: attr(data-label);
+    position: absolute;
+    left: 6px;
+    width: 34%;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .bill-responsive td:empty { display: none; }
+  .bill-responsive .blink td { width: 100% !important; padding: 4px 0; }
+  .bill-responsive .blink td::before { position: static; display: block; width: auto; }
+}
+
+/* Billing: links and small buttons are at least 24px tall. The negative margins keep the rows as they were. */
+@container billing (width > 0px) {
+  #app > a, #app > .row > div > a:first-child, .bswitcher > a:first-child, .bill-responsive td a,
+  .bask a, .bbox a, #bdetails .row a { display: inline-block; padding: 4px 0; margin: -4px 0; }
+  p .blinkbtn { padding: 2px 0; min-height: 24px; }
+}
+/* On phones and touch screens: taller targets, and 16px fields so that iPhones do not zoom in. */
+@media (max-width: 700px), (pointer: coarse) {
+  @container billing (width > 0px) {
+    input[type=text], input[type=date], input[type=number], select, textarea { font-size: 16px; }
+    button, .bpill, .bdash-tools a { min-height: 40px; }
+    .bpill, .bdash-tools a { display: inline-flex; align-items: center; gap: 4px; }
+    #app > a, #app > .row > div > a:first-child, .bswitcher > a:first-child, .bill-responsive td a,
+    .bask a, .bbox a, #bdetails .row a { padding: 10px 0; margin: -10px 0; }
+    p .blinkbtn { min-height: 32px; }
+  }
+}
+
+/* Billing homepage only */
+.bdash-head .bhead { justify-content: space-between; align-items: center; }
+.bdash-head #bpaste { flex-shrink: 0; }
+.bdash-tools { display: flex; align-items: center; gap: 12px 22px; flex-wrap: wrap; margin-bottom: 20px; }
+.bdash-tools #bq { flex: 1 1 230px; min-width: 0; max-width: 440px; margin-right: auto; }
+.bdash-tools a { font-weight: 500; padding: 6px 0; }
+.bdash-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 1px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  background: var(--line);
+}
+.bdash-summary button {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+  padding: 16px 20px;
+  text-align: left;
+  border: 0;
+  border-radius: 0;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+}
+.bdash-summary strong {
+  margin-top: auto;
+  font-size: 28px;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.bdash-summary button:hover, .bdash-summary button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+.bdash-heading { margin: 24px 0 12px; }
+.bdash-companies { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.bdash-companies .bcocard { padding: 18px; }
+.bdash-companies .bcotop { align-items: center; flex-wrap: wrap; gap: 6px; }
+.bdash-companies .bcotop .muted {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.bdash-companies .bcobig { display: flex; align-items: baseline; gap: 4px; }
+.bdash-companies .bcoline { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; padding: 10px 0; }
+.bdash-companies .bcoline span:last-child { margin: 0; text-align: left; white-space: normal; font-size: 16px; }
+.bdash-companies .bcocard > span:last-child .bcoline { padding-bottom: 0; }
+@supports (grid-template-rows: subgrid) {
+  .bdash-companies .bcocard { display: grid; grid-row: span 4; grid-template-rows: subgrid; row-gap: 0; }
+}
+@container billing (width < 940px) {
+  .bdash-companies { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@container billing (width < 660px) {
+  .bdash-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .bdash-summary button { padding: 12px 14px; }
+  .bdash-tools { justify-content: space-between; gap: 6px 12px; margin-bottom: 12px; }
+  .bdash-tools #bq { flex-basis: 100%; max-width: none; }
+  .bdash-head .bhead { align-items: flex-start; gap: 10px; }
+  .bdash-head .bhead > div { flex: 1 1 130px; }
+}
+@container billing (width < 470px) {
+  .bdash-companies { grid-template-columns: minmax(0, 1fr); }
+}
