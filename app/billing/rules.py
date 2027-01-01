@@ -218,12 +218,12 @@ def problems(t: dict, entities: dict) -> list[dict]:
 
 
 def reminder_due(t: dict, now) -> bool:
-    """An invoice went out before the money came: remind after 5 days, then every 3."""
+    """An invoice or a payment link went out and no money came: remind after 5 days, then every 3."""
     import datetime as dt
-    if t.get("status") != "invoice_sent" or t.get("no_reminders") or (t.get("giddh") or {}).get("paid"):
+    if t.get("status") not in ("invoice_sent", "link_sent") or t.get("no_reminders") or (t.get("giddh") or {}).get("paid"):
         return False
     sent = [d for d in t.get("drafts") or [] if d["state"] == "sent" and d.get("sent_at")]
     last = max((d["sent_at"] for d in sent if d["kind"] == "reminder"), default=None)
-    first = min((d["sent_at"] for d in sent if d["kind"] == "invoice"), default=None)
+    first = min((d["sent_at"] for d in sent if d["kind"] == "invoice"), default=None) if t["status"] == "invoice_sent" else max((d["sent_at"] for d in sent if d["kind"] == "payment_link"), default=None)
     since, days = (last, REMIND_EVERY) if last else (first, REMIND_FIRST)
     return bool(since) and now - dt.datetime.fromisoformat(since) >= dt.timedelta(days=days)

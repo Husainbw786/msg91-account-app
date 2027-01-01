@@ -252,6 +252,7 @@ class Payment(BaseModel):
     received_on: dt.date
     confirm: bool = False
     no_kyc: bool = False                                        # record it although KYC is missing
+    sure: bool = False                                          # the unusual date or reference is right
     giddh: bool = False                                         # also make the invoice (if there is none) and the receipt in Giddh
 
 
@@ -259,7 +260,7 @@ class Payment(BaseModel):
 def payment(tid: str, body: Payment, request: Request, user: dict = Depends(user_)):
     if body.received_on > dt.date.today() + dt.timedelta(days=1):
         raise HTTPException(400, "The payment date is in the future.")
-    done = _do(tickets.set_payment, tid, _amount(body.amount), body.gateway, body.reference.strip(), body.received_on.isoformat(), body.confirm, body.no_kyc, user["username"])
+    done = _do(tickets.set_payment, tid, _amount(body.amount), body.gateway, body.reference.strip(), body.received_on.isoformat(), body.confirm, body.no_kyc, user["username"], body.sure)
     if not body.giddh:
         return done
     try:
@@ -365,7 +366,7 @@ def close(tid: str, body: Close, user: dict = Depends(user_)):
 
 @router.post("/api/billing/tickets/{tid}/undo")
 def undo(tid: str, user: dict = Depends(user_)):
-    return _do(tickets.undo, tid, user["username"])
+    return _do(books.undo, tid, user["username"])
 
 
 # ------------------------------------------------------------------------ clients

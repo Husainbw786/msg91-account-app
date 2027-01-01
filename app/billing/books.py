@@ -226,6 +226,25 @@ def recheck(tid: str, by: str, site: str = "") -> dict:
         raise Refused(f"Giddh could not be checked: {exc}")
 
 
+def undo(tid: str, by: str) -> dict:
+    """A payment whose receipt is in Giddh can only be taken back once the receipt is gone there. Otherwise a payment that is
+    confirmed again, through another gateway or on another day, would leave the old receipt in the books."""
+    t = tickets.get(tid)
+    if t is None:
+        raise KeyError(tid)
+    g = t.get("giddh") or {}
+    if t["status"] != "paid" or not g.get("receipt"):
+        return tickets.undo(tid, by)
+    ent, conf = setup(t)
+    try:
+        due = giddh.get_invoice(ent, conf["company"], g["account"], g["uid"])["due"]
+    except (giddh.Refused, giddh.Unclear) as exc:
+        raise Refused(f"Giddh could not be asked about receipt {g['receipt']}: {exc}")
+    if due <= 0:
+        raise Refused(f"Receipt {g['receipt']} for this payment is in Giddh. Delete it in Giddh first, then undo the payment here, so that the two agree.")
+    return tickets.undo(tid, by, receipt_gone=True)
+
+
 def paid_in_giddh(t: dict) -> bool:
     """Someone recorded the payment in Giddh itself: no reminder then."""
     g = t.get("giddh") or {}
