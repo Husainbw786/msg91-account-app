@@ -33,9 +33,9 @@ def test_confirming_the_payment_makes_the_invoice_and_the_receipt_and_drafts_the
     t = send(client, first(client, gmail), "payment_link")
     assert t["giddh_ready"]
     t = paid(client, t, giddh=True)
-    v = voucher(client)
+    v, day = voucher(client), dt.date.fromisoformat(D("2026-12-21")[:10]).strftime("%d-%m-%Y")
     assert (t["status"], t["invoice"]["number"], t["invoice"]["url"], t["giddh"]["state"]) == ("recorded", "USD-1", "https://giddh.example/demo-usd/v1", "done")
-    assert (v["status"], v["into"], v["paid_on"], v["date"]) == ("PAID", "stripe", "21-12-2026", "21-12-2026")
+    assert (v["status"], v["into"], v["paid_on"], v["date"]) == ("PAID", "stripe", day, day)
     d = next(d for d in t["drafts"] if d["state"] == "draft")
     assert d["kind"] == "invoice" and "USD-1" in d["body"] and v["viewInvoiceLink"] in d["body"] and "received the payment" in d["body"] and not t["invoice_emailed"]
     t = do(client, t, f"/drafts/{d['id']}/send", **{k: d[k] for k in ("to", "cc", "body")})

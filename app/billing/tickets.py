@@ -18,6 +18,8 @@ COLL, LINKS = "billing", "billing_links"
 TICKET, SETTINGS, STATE, LINK = "billing_ticket", "billing_settings", "billing_state", "billing_link"
 DETAILS = ("customer", "company", "email", "country", "state", "address", "gstin", "currency", "amount", "description", "invoice_first")
 SAME_DAYS, OLD_DAYS = 30, 14                       # same client and amount within: maybe the same request; older on arrival: an old email
+EARLY_DAYS = 30                                     # a payment this long before its request is probably a wrong date
+ASK = "Please check: "                              # a refusal that starts like this can be answered with "it is right"
 SENDING_LIMIT = 600                                 # seconds after which "sending" means the server stopped midway
 _lock = threading.RLock()
 
@@ -512,7 +514,10 @@ def can_pay(t: dict) -> bool:
     return t["status"] in ("link_sent", "invoice_sent") or bool((t.get("giddh") or {}).get("paid"))
 
 
-def set_payment(tid: str, amount: int, gateway: str, reference: str, received_on: str, confirm: bool, no_kyc: bool, by: str) -> dict:
+def set_payment(tid: str, amount: int, gateway: str, reference: str, received_on: str, confirm: bool, no_kyc: bool, by: str, sure: bool = False) -> dict:
+    """sure: a person has looked at what is unusual (a date long ago, a reference that was used before) and says it is right."""
+    used = next((o for o in all_tickets() if reference and o["id"] != tid and (o.get("payment") or {}).get("gateway") == gateway and o["payment"].get("reference", "").lower() == reference.lower()), None)
+
     def fn(t):
         _open(t)
         if not (t.get("amount") and t.get("currency") and rules.entity_of(t)):
@@ -526,6 +531,10 @@ def set_payment(tid: str, amount: int, gateway: str, reference: str, received_on
             raise Refused("KYC of this client is still missing. Settle it first, or tick the box to record the payment without it.")
         if amount != t["amount"] and not confirm:
             raise Refused(f"The request is for {rules.show(t['amount'], t['currency'])}, but you entered {rules.show(amount, t['currency'])}. Tick the box to record it anyway.")
+        if not sure and used:
+            raise Refused(f"{ASK}The payment reference {reference} is already on the request of {used.get('customer') or used.get('company') or 'another client'}.")
+        if not sure and (dt.date.fromisoformat((t.get("received_at") or t["created_at"])[:10]) - dt.date.fromisoformat(received_on)).days > EARLY_DAYS:
+            raise Refused(f"{ASK}The payment date {dt.date.fromisoformat(received_on):%d %b %Y} is long before this request came in. The invoice would get that date too.")
         t["payment"] = {"amount": amount, "gateway": gateway, "reference": reference, "received_on": received_on, "by": by, "at": now().isoformat()}
         t["status"] = "paid"
         return f"Payment of {rules.show(amount, t['currency'])} received through {gateway}" + ("" if rules.kyc_ok(t) else ", while KYC was missing")
@@ -581,8 +590,9 @@ def close(tid: str, reason: str, by: str) -> dict:
     return change(tid, fn, by)
 
 
-def undo(tid: str, by: str) -> dict:
-    """One step back: recorded -> paid -> what it was before the payment. closed -> open again."""
+def undo(tid: str, by: str, receipt_gone: bool = False) -> dict:
+    """One step back: recorded -> paid -> what it was before the payment. closed -> open again. books.undo looks after the
+    receipt in Giddh; receipt_gone: it was deleted there, so the next payment gets a new one."""
     def fn(t):
         was = t["status"]
         if was == "recorded":
@@ -593,6 +603,10 @@ def undo(tid: str, by: str) -> dict:
         kinds = {d["kind"] for d in t["drafts"] if d["state"] == "sent"}
         t["status"] = "invoice_sent" if "invoice" in kinds else "link_sent" if "payment_link" in kinds else "new"
         t["payment"] = None
+        if receipt_gone:
+            old, t["receipt"] = t["giddh"].get("receipt"), None
+            t["giddh"].update(receipt=None, receipt_uid=None, paid=False, state="invoiced", error=None)
+            return f"Taken back: payment. Receipt {old} is no longer in Giddh"
         return "Taken back: payment" if was == "paid" else "Opened again"
     return change(tid, fn, by)
 

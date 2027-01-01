@@ -1,6 +1,6 @@
 """Automatic reminders for invoices that went out before the payment: to the customer, with the salesperson in copy.
 
-Off until an administrator turns them on. Runs after every email check, in office hours. A reminder is held back when the
+A payment link without an invoice is only suggested for a reminder; a person sends that one. Off until an administrator turns them on. Runs after every email check, in office hours. A reminder is held back when the
 customer has just written, when Giddh already shows the money, after REMIND_MAX of them, or when an earlier one is unclear."""
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def run(late: Callable[[], bool], now: dt.datetime | None = None) -> int:
         if late():
             break
         done = sum(d["kind"] == "reminder" and d["state"] == "sent" for d in t["drafts"])
-        if not rules.reminder_due(t, tickets.now()) or t["new_reply"] or done >= rules.REMIND_MAX or not t.get("email") or not tickets.mailbox_for(t):
+        if t["status"] != "invoice_sent" or not rules.reminder_due(t, tickets.now()) or t["new_reply"] or done >= rules.REMIND_MAX or not t.get("email") or not tickets.mailbox_for(t):
             continue
         if any(tickets.settle(d)["state"] in ("draft", "failed", "sending", "unknown") for d in t["drafts"]):
             continue                                # a person is working on an email of this request, or has to look at one
