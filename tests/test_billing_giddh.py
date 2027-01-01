@@ -258,7 +258,7 @@ def test_when_a_reminder_is_held_back(client, gmail):  # noqa: F811
 
 def test_totals_by_company(client, gmail):  # noqa: F811
     t = send(client, first(client, gmail), "payment_link")
-    assert client.get("/api/billing").json()["totals"] == [{"company": "Superhero", "waiting": "USD 150.00", "waiting_count": 1, "received": "USD 0.00", "received_count": 0}]
+    assert client.get("/api/billing").json()["totals"] == [{"entity": "INTL", "company": "Superhero", "waiting": "USD 150.00", "waiting_count": 1, "received": "USD 0.00", "received_count": 0}]
     paid(client, t, received_on=client.books.today())
     r = client.get("/api/billing").json()["totals"][0]
     assert (r["waiting_count"], r["received"], r["received_count"]) == (0, "USD 150.00", 1)

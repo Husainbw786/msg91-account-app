@@ -144,9 +144,15 @@ def customer_id(t: dict) -> str:
     return f"{slug or 'customer'}{hashlib.sha256(who.encode()).hexdigest()[:8]}{(t.get('currency') or '').lower()}"
 
 
+def _tax_number(t: dict) -> str:
+    """Giddh refuses "GB123456789": it wants a UK VAT number as digits only. Other countries' numbers go as they are."""
+    n = t.get("gstin") or ""
+    return n[2:] if t.get("country") == rules.UK and n[:2] in ("GB", "XI") else n
+
+
 def _address(t: dict) -> dict:
     state = next(((code, name, digits) for digits, (code, name) in rules.STATES.items() if name == t.get("state")), None)
-    return {"address": t.get("address") or "", "gstNumber": t.get("gstin") or "", "isDefault": True, "isComposite": False,
+    return {"address": t.get("address") or "", "gstNumber": _tax_number(t), "isDefault": True, "isComposite": False,
             **({"stateCode": state[0], "stateName": state[1]} if state else {})}
 
 

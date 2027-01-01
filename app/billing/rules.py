@@ -140,6 +140,20 @@ def state_for(country_name: Optional[str], gstin: str, text: str = "") -> str:
     return found[0] if len(found) == 1 else ""
 
 
+def tax_number(value: str, country_name: Optional[str] = None) -> str:
+    """The client's tax number (GSTIN, VAT number, TRN) without spaces and dashes; "" when it cannot be one of that country."""
+    s = re.sub(r"[\s.\-/]", "", value or "").upper()
+    if country_name == IN:
+        return s if GSTIN.fullmatch(s) else ""
+    if country_name == UK:
+        s = s if s[:2] in ("GB", "XI") else "GB" + s
+        return s if re.fullmatch(r"(?:GB|XI)\d{9}(?:\d{3})?", s) else ""
+    if country_name == UAE:
+        s = s.removeprefix("TRN")
+        return s if re.fullmatch(r"\d{15}", s) else ""
+    return s if re.fullmatch(r"[A-Z\d]{5,20}", s) and len(re.sub(r"\D", "", s)) >= 5 else ""
+
+
 EMAIL = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
 
 
@@ -184,6 +198,9 @@ def problems(t: dict, entities: dict) -> list[dict]:
         add("amount", "Add the amount to be paid.")
     if not t.get("currency"):
         add("currency", "Choose the currency.")
+    s, cur = t.get("sum_check"), t.get("currency") or ""
+    if s and t.get("amount"):
+        add("sum", f"The amounts in the email do not add up: {show(s['base'], cur)} plus {s['tax']} tax is {show(s['expected'], cur)}, but it asks for {show(t['amount'], cur)}.")
     unsure = [f for f in t.get("unverified") or [] if t.get(f)]
     if unsure:
         add("unverified", "Check these, they could not be confirmed from the email's own text: " + ", ".join(unsure) + ". Save the details to confirm.")

@@ -18,7 +18,7 @@ import httpx
 from recon.ai import default_backend
 
 from ..store import StoreError
-from . import extract, mail, reminders, rules, tickets
+from . import clients, extract, mail, reminders, rules, tickets
 
 log = logging.getLogger("app.billing")
 BUDGET = 200                                        # seconds one check may take (the timer allows 5 minutes)
@@ -193,6 +193,7 @@ class Check:
         tickets.change_state(lambda s: s.update(skipped=[row, *s["skipped"]][:50]))
 
     def _reply(self, t: dict, msg: dict) -> str | None:
+        offer(t, msg, self.ours)
         t["messages"].append(msg)
         t["messages"].sort(key=lambda m: m.get("date") or "")
         t["messages"] = [t["messages"][0], *t["messages"][1:][-30:]]
@@ -207,11 +208,49 @@ class Check:
         return f"New email from {msg['from']}"
 
 
+def offer(t: dict, msg: dict, ours) -> None:
+    """Accounts answered with a payment link in Gmail: kept, so that a person can use it here with one click. Only from our
+    own mailboxes, the salesperson, or somebody they wrote to; never from the client or a stranger."""
+    first = t["messages"][0]
+    known = {a.lower() for _, a in getaddresses([first.get("from") or "", first.get("to") or "", first.get("cc") or ""])} - {(t.get("email") or "").lower(), ""}
+    if not (msg.get("own") or _address(msg["from"]) in ours or _address(msg["from"]) in known):
+        return
+    link = extract.pay_link(msg["text"])
+    if link and (msg.get("date") or "") >= ((t.get("offered") or {}).get("at") or ""):
+        t["offered"] = {**link, "from": msg["from"], "at": msg.get("date") or ""}
+
+
+def catch_up() -> None:
+    """Requests that came in before the app looked at tax numbers, sums and links in replies: read once more, by rules."""
+    every = [t for t in tickets.all_tickets() if t["status"] == "new" and "sum_check" not in t]
+    ours = {m["email"] for m in tickets.state()["mailboxes"]}
+    for one in every:
+        first = one["messages"][0]
+        text = f"{first.get('subject') or ''}\n\n{first.get('text') or ''}"
+        alone = sum((t["messages"][0].get("fp"), t["messages"][0].get("date")) == (first.get("fp"), first.get("date")) for t in every) == 1
+
+        def fn(t):
+            t["offered"] = None
+            t["sum_check"] = extract.sum_check(text, t.get("amount"), t.get("currency") or "") if alone else None
+            for m in t["messages"][1:]:
+                offer(t, m, ours)
+            number = rules.tax_number(extract._one(text)["gstin"], t.get("country")) if alone and not t.get("gstin") else ""
+            if number:
+                t["gstin"] = number
+                clients.link(t)
+                return f"Tax number {number} found in the email"
+        tickets.change(one["id"], fn, "system")
+
+
 def run(since: dt.datetime | None = None) -> dict:
     """{busy} when a check is already running; otherwise the counts, whether all was read, and a problem per mailbox."""
     if not _running.acquire(blocking=False):
         return {"busy": True}
     try:
+        try:
+            catch_up()
+        except Exception:                           # new mail matters more
+            log.exception("billing: could not read older requests again")
         check, complete, errors = Check(time.monotonic(), since), True, {}
         for box in tickets.state()["mailboxes"]:
             try:
