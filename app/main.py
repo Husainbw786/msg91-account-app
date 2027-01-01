@@ -596,6 +596,15 @@ _INDEX = (STATIC / "index.html").read_text().replace(
     "/static/styles.css", f"/static/styles.css?v={_asset_version()}")
 
 
+_VERSION = _asset_version()
+
+
+@app.get("/api/version")
+def version():
+    """A tab that was open during a deploy asks this, and loads the new pages."""
+    return JSONResponse({"v": _VERSION}, headers={"Cache-Control": "no-store"})
+
+
 @app.get("/")
 def index():
     # the page itself is never cached, and it names the script by version, so a deploy reaches every browser

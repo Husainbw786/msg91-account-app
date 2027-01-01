@@ -190,6 +190,8 @@ button.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .bcohead { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 16px 18px; border: 0; background: none; color: var(--text); text-align: left; font-size: 15px; border-radius: 10px; } .bcohead .muted { font-weight: 400; margin-left: 6px; }
 .bcohead:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; } .bcohead .bcotitle::before { content: "▸"; display: inline-block; width: 18px; color: var(--muted); } .bcohead[aria-expanded=true] .bcotitle::before { content: "▾"; }
 
+#bnewer { position: fixed; z-index: 9; left: 50%; bottom: 20px; transform: translateX(-50%); max-width: calc(100vw - 32px); padding: 12px 18px; border-radius: 10px; background: var(--text); color: #fff; box-shadow: 0 6px 24px rgba(29, 35, 48, .25); } #bnewer .blinkbtn { color: #a9c1ff; font-weight: 600; }
+
 /* billing on smaller screens. Below 1220 px five columns do not fit, so the stages stand one below the other. */
 .burl { width: 50%; }
 @media (max-width: 1220px) {

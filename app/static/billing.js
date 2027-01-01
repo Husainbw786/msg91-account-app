@@ -63,12 +63,28 @@ function billBadge(t) {
   return `<span class="badge ${c}">${l}</span>`;
 }
 
+// A tab that stays open over a deploy would show old pages with new data. It reloads itself when somebody opens a page or
+// comes back to the tab; while something is being typed it only says so.
+const BILL_V = (new URL((document.querySelector('script[src*="billing.js"]') || {}).src || location.href).searchParams.get("v")) || "";
+const billTyping = () => ["bdraft", "bpform"].some(id => document.getElementById(id)) || billUnsaved && !!document.getElementById("bset") || /^(INPUT|TEXTAREA|SELECT)$/.test((document.activeElement || {}).tagName || "") || [...document.querySelectorAll("#app input[type=text], #app textarea")].some(x => x.value !== x.defaultValue);
+async function billFresh() {
+  if (!BILL_V || !location.hash.startsWith("#/billing")) return;
+  let v = "";
+  try { v = (await (await fetch("/api/version", { cache: "no-store" })).json()).v; } catch (e) { return; }
+  if (!v || v === BILL_V || sessionStorage.getItem("billReloaded") === v) return;
+  if (!billTyping()) { sessionStorage.setItem("billReloaded", v); location.reload(); return; }
+  if (document.getElementById("bnewer")) return;
+  $app.insertAdjacentHTML("beforebegin", '<div id="bnewer" role="status">There is a new version of this page. <button type="button" class="blinkbtn">Reload</button> when you have finished typing.</div>');
+  document.querySelector("#bnewer button").onclick = () => { sessionStorage.setItem("billReloaded", v); location.reload(); };
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) billFresh(); });
 window.addEventListener("hashchange", () => { if (!location.hash.startsWith("#/billing")) $app.classList.remove("bpage", "bwide"); });
 function renderBilling() {
   const h = location.hash;
   const nav = document.getElementById("side"), here = nav.querySelector(".active");
   if (here && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = here.offsetLeft - (nav.clientWidth - here.offsetWidth) / 2;      // the menu is one line on a phone
   $app.classList.add("bpage");
+  billFresh();
   $app.classList.toggle("bwide", /^#\/billing\/co\//.test(h));
   if (!(ME.user.is_admin || ME.user.billing)) { $app.innerHTML = '<div class="error">You do not have access to billing. Ask an administrator to turn it on.</div>'; return; }
   const m = h.match(/^#\/billing\/request\/([\w-]+)(?:\/(kyc|send|pay))?/);
