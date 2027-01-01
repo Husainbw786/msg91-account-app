@@ -59,7 +59,7 @@ async function route() {
   if (so) so.onclick = async ev => { ev.preventDefault(); await fetch("/auth/logout", { method: "POST" }); ME = null; renderSignIn(); };
   const h = location.hash;
   renderSidebar(u.must_change && !ME.dev_mode ? null : h.startsWith("#/users") || h.startsWith("#/password") ? ""
-    : h.startsWith("#/tds") ? "tds" : h.startsWith("#/payments") || h.startsWith("#/check/") ? "pay" : "recon");
+    : h.startsWith("#/billing") ? "bill" : h.startsWith("#/tds") ? "tds" : h.startsWith("#/payments") || h.startsWith("#/check/") ? "pay" : "recon");
   if (u.must_change && !ME.dev_mode) return renderPassword(true);
   if (location.hash.startsWith("#/users")) return renderUsers();
   if (location.hash.startsWith("#/password")) return renderPassword(false);
@@ -71,6 +71,8 @@ async function route() {
   const mt = location.hash.match(/^#\/tds\/([\w-]+)/);
   if (mt) return renderTds(mt[1]);
   if (location.hash.startsWith("#/tds")) return renderTdsHome();
+  if (location.hash.startsWith("#/billing")) return renderBilling();
+  if (!location.hash && u.is_admin && billConnecting()) { location.replace("#/billing/settings"); return; }   // back from connecting a mailbox
   return renderHome();
 }
 
@@ -125,10 +127,11 @@ async function renderUsers() {
       <div class="row"><label style="margin:0"><input type="checkbox" id="nua"> Administrator</label></div>
       <div class="row"><button type="submit">Add user</button></div></form><div id="numsg"></div></div>
     <div class="panel"><table><thead><tr><th>Login ID</th><th>Name</th><th>Role</th><th>Status</th><th>Last sign-in</th><th></th></tr></thead><tbody>
-    ${users.map(x => `<tr><td>${esc(x.username)}</td><td>${esc(x.name)}</td><td>${x.is_admin ? "Administrator" : "User"}</td>
+    ${users.map(x => `<tr><td>${esc(x.username)}</td><td>${esc(x.name)}</td><td>${x.is_admin ? "Administrator" : x.billing ? "User, with billing" : "User"}</td>
       <td>${x.active ? (x.must_change ? '<span class="badge amber">Temporary password</span>' : '<span class="badge green">Active</span>') : '<span class="badge grey">Deactivated</span>'}</td>
       <td class="small">${esc((x.last_login || "").slice(0, 16).replace("T", " "))}</td>
       <td><button class="secondary reset" data-id="${x.id}">Reset password</button>
+        ${x.is_admin ? "" : `<button class="secondary billing" data-id="${x.id}" data-on="${!!x.billing}">${x.billing ? "Remove billing" : "Allow billing"}</button>`}
         <button class="secondary toggle" data-id="${x.id}" data-active="${x.active}">${x.active ? "Deactivate" : "Activate"}</button></td></tr>`).join("")}
     </tbody></table></div>`;
   const showTemp = (r, what) => {
@@ -146,6 +149,12 @@ async function renderUsers() {
   document.querySelectorAll(".reset").forEach(b => b.onclick = async () => {
     if (!confirm("Reset this user's password? They will be signed out.")) return;
     const r = await jpost(`/api/users/${b.dataset.id}/reset`); await renderUsers(); showTemp(r, "New temporary password for");
+  });
+  document.querySelectorAll(".billing").forEach(b => b.onclick = async () => {
+    try {
+      await api(`/api/users/${b.dataset.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ billing: b.dataset.on !== "true" }) });
+      renderUsers();
+    } catch (e) { if (e.message !== "signin") alert(e.message); }
   });
   document.querySelectorAll(".toggle").forEach(b => b.onclick = async () => {
     try {
@@ -205,7 +214,7 @@ async function renderHome() {
       </tbody></table>`;
   } catch (e) { /* handled */ }
 }
-// The left sidebar. active: "recon", "pay", "tds", "" (none), or null to hide it (signed out, forced password change).
+// The left sidebar. active: "recon", "pay", "tds", "bill", "" (none), or null to hide it (signed out, forced password change).
 function renderSidebar(active) {
   $side.hidden = active === null;
   const item = (key, href, title, note) => `<a class="feature ${active === key ? "active" : ""}" ${active === key ? 'aria-current="page"' : ""} href="${href}">
@@ -213,7 +222,8 @@ function renderSidebar(active) {
   $side.innerHTML = active === null ? "" :
     item("recon", "#/", "Two-party reconciliation", "Walkover's ledger against the counterparty's")
     + item("pay", "#/payments", "Payment check", "Walkover's ledger only: each invoice against the payment received")
-    + item("tds", "#/tds", "TDS Reconciliation", "Form 26AS and Giddh sheet to TDS receivable sheet");
+    + item("tds", "#/tds", "TDS Reconciliation", "Form 26AS and Giddh sheet to TDS receivable sheet")
+    + (ME && (ME.user.is_admin || ME.user.billing) ? item("bill", "#/billing", "Billing", "Payment link and invoice requests from sales") : "");
 }
 function statusBadge(s) {
   const map = { parsing: ["grey", "Reading"], parsed: ["amber", "Check columns"], reconciling: ["grey", "Reconciling"],

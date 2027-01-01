@@ -6,6 +6,7 @@ Run locally:  AUTH_DISABLED=1 .venv/bin/uvicorn app.main:app --reload --port 800
 from __future__ import annotations
 
 import datetime
+import logging
 import os
 import re
 import secrets
@@ -35,9 +36,10 @@ from recon.tdsreceivable import FIELDS as TDS_UPLOADS
 from recon.tdsreco import FIELD_LABELS as TDS_FIELDS, ROLES as TDS_ROLES, SLOTS as TDS_SLOTS
 
 from . import auth, checks, gsheets, runs, tds
+from .billing.routes import router as billing_router
 from .jobs import build_report, parse_run, reconcile_run
 from .serialize import ROLE_CHOICES
-from .store import get_store
+from .store import StoreError, get_store
 
 MAX_UPLOAD = 25 * 1024 * 1024
 ALLOWED_EXT = {".xlsx", ".xlsm", ".xls", ".csv", ".pdf"}
@@ -48,6 +50,15 @@ app.add_middleware(SessionMiddleware, secret_key=os.environ.get("SECRET_KEY") or
                    same_site="lax", https_only=not auth.AUTH_DISABLED and os.environ.get("HTTPS_ONLY") != "0",
                    max_age=12 * 3600)
 auth.bootstrap_admin()
+
+
+@app.exception_handler(StoreError)
+def storage_down(request: Request, exc: StoreError):
+    logging.getLogger("app.store").error("%s %s: %s", request.method, request.url.path, exc)
+    return JSONResponse({"detail": "The database cannot be reached right now. Nothing was saved. Try again in a minute."}, status_code=503)
+
+
+app.include_router(billing_router)
 
 
 # ------------------------------------------------------------------------ page images for the vision reader
@@ -103,6 +114,7 @@ class UserIn(BaseModel):
 class UserPatch(BaseModel):
     active: Optional[bool] = None
     is_admin: Optional[bool] = None
+    billing: Optional[bool] = None            # may use the billing dashboard (administrators always may)
 
 
 @app.post("/auth/login")
@@ -178,6 +190,8 @@ def update_user(uid: str, body: UserPatch, admin: dict = Depends(auth.require_ad
             u["session_version"] = (u.get("session_version") or 1) + 1
     if body.is_admin is not None:
         u["is_admin"] = body.is_admin
+    if body.billing is not None:
+        u["billing"] = body.billing
     auth.save_user(u)
     return auth.public(u)
 
@@ -571,14 +585,24 @@ def _asset_version() -> str:
     """A short fingerprint of the script and stylesheet: changes with every deploy that changes them."""
     import hashlib
     h = hashlib.sha256()
-    for name in ("app.js", "styles.css"):
+    for name in ("app.js", "billing.js", "styles.css"):
         h.update((STATIC / name).read_bytes())
     return h.hexdigest()[:12]
 
 
 _INDEX = (STATIC / "index.html").read_text().replace(
     "/static/app.js", f"/static/app.js?v={_asset_version()}").replace(
+    "/static/billing.js", f"/static/billing.js?v={_asset_version()}").replace(
     "/static/styles.css", f"/static/styles.css?v={_asset_version()}")
+
+
+_VERSION = _asset_version()
+
+
+@app.get("/api/version")
+def version():
+    """A tab that was open during a deploy asks this, and loads the new pages."""
+    return JSONResponse({"v": _VERSION}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/")
