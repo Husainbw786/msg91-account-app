@@ -179,9 +179,12 @@ def test_payment_check_reads_a_ledger_and_applies_each_receipt(tmp_path):
     assert chk.mapped_by == "ledger" and chk.confidence == "green"
     by = {x.invoice_no: x for x in chk.rows}
     assert by["250405-11"].status == "matched" and by["250405-11"].rate == "2%"
-    assert by["250505-12"].status == "matched"                         # main invoice + add-on, one receipt
-    assert by["250505-12"].invoice == 236001180
-    assert by["250605-13"].status == "short" and by["250605-13"].remaining == 14000000
+    two = [x for x in chk.rows if x.invoice_no == "250505-12"]         # main invoice + add-on: two rows, one receipt
+    assert [(x.invoice, x.status) for x in two] == [(236000000, "matched"), (1180, "matched")]
+    assert {x.of_payment for x in two} == {sum(x.payment for x in two)}
+    # paid 1,40,000 short; the 50,000 opening advance covers part of it
+    x = by["250605-13"]
+    assert (x.status, x.from_advance, x.remaining) == ("short", 5000000, 9000000)
     assert by["250705-14"].status == "unpaid"
     assert any("credit of 50,000.00" in n for n in chk.notes)          # the opening advance is reported, not lost
 

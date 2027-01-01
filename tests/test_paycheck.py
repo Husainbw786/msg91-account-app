@@ -183,3 +183,29 @@ def test_home_page_names_the_script_by_version(client):
     r = client.get("/")
     assert r.status_code == 200 and "no-cache" in r.headers["cache-control"]
     assert "/static/app.js?v=" in r.text and "/static/styles.css?v=" in r.text
+
+
+def test_the_page_lists_every_invoice_the_paid_ones_too():
+    """The payment check page listed only invoices with money left, so a fully paid ledger showed no invoice at all."""
+    import json
+    import re
+    import shutil
+    import subprocess
+    from pathlib import Path
+    if not shutil.which("node"):
+        pytest.skip("needs node to run the page's script")
+    js = (Path(__file__).parent.parent / "app/static/app.js").read_text()
+    code = re.search(r"const PAID_STATUS.*?\n}\n", js, re.S).group(0)
+    row = lambda no, **k: {"invoice_no": no, "invoice_date": "2026-04-01", "received_date": None, "invoice": 5900000,
+                           "expected": 5800000, "payment": 5800000, "remaining": 0, "rate": "2%", "status": "matched", **k}
+    rows = [row("260401-1"), row("260402-2", payment=None, remaining=5800000, status="unpaid")]
+    stubs = """const PAY_STATUS = {matched: "Matched", paid_full: "Paid in full", unpaid: "Not paid"};
+      const esc = v => String(v ?? ""), dmy = esc, plain = v => v.toFixed(2);"""
+    run = lambda rs: subprocess.run(["node", "-e", f"{stubs}\n{code}\nconsole.log(allInvoices({json.dumps({'rows': rs})}))"],
+                                    capture_output=True, text=True, check=True).stdout
+    html = run(rows)
+    assert "All invoices (2)" in html and "260401-1" in html and "260402-2" in html
+    assert ">Paid<" in html and ">Not paid<" in html and html.count('class="due"') == 1
+    total = html[html.index('class="total"'):]
+    assert re.findall(r"[\d]+\.\d\d", total)[:5] == ["118000.00", "2000.00", "116000.00", "58000.00", "58000.00"]
+    assert run([]).strip() == ""

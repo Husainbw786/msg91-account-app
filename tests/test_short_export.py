@@ -45,7 +45,9 @@ def test_short_walkover_export_reconciles_like_the_full_one(make, tmp_path, monk
     sm = summary(out.W, out.C, s.customer)
     listed = [i for i in sm["invoices"] if i["invoice"] != "Opening balance"]
     assert abs(sum(i["amount"] for i in listed) * 100 - sum(b.dr for b in sales)) <= TOL
-    assert len(listed) == len({b.date for b in sales})          # a day's unnumbered lines are one invoice
+    assert len(listed) == len(sales)                             # one row each
+    opening = len(sm["invoices"]) - len(listed)
+    assert sm["counts"]["all"] - opening == len({b.date for b in sales})   # a day's unnumbered lines: one invoice
     assert all(i["invoice"] == "No number" for i in listed)
     # the bridge holds the right amount in every category, as with the full export
     got: dict = {}

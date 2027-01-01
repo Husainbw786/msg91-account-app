@@ -47,6 +47,9 @@ class Entry:
     keys: list[str] = field(default_factory=list)
     utrs: list[str] = field(default_factory=list)
     refs_to: list[str] = field(default_factory=list)   # invoice keys this entry refers to (revisions, CNs)
+    # vouchers of their own joined into this entry because they carry the same number: [source row, entry no.,
+    # Dr - Cr] each, in ledger order. Empty when the entry is a single voucher.
+    parts: list[list] = field(default_factory=list)
 
     @property
     def amount(self) -> int:
@@ -174,6 +177,8 @@ def build_entries(sheet: Sheet, t: Table, side: str) -> tuple[list[Entry], Contr
     def close():
         nonlocal cur
         if cur is not None:
+            if len(cur.parts) == 1:
+                cur.parts = []
             entries.append(cur)
         cur = None
 
@@ -267,6 +272,7 @@ def build_entries(sheet: Sheet, t: Table, side: str) -> tuple[list[Entry], Contr
                             and vt is not None and cur.voucher_total is not None and abs(vt) == cur.voucher_total)
             if cur is not None and ref and ref == cur.ref and (ROUND_OFF_RE.search(narr) or abs(dr - cr) < 100
                                                                 or same_voucher):
+                _add_part(cur, r, ref2, _txt(sheet, r, t, "vtype"), narr, dr, cr)
                 cur.dr += dr
                 cur.cr += cr
                 cur.rows.append(r + 1)
@@ -302,6 +308,7 @@ def build_entries(sheet: Sheet, t: Table, side: str) -> tuple[list[Entry], Contr
         if cur is None:
             continue
         if present:                                          # another line of the same voucher
+            cur.parts[-1][2] += dr - cr
             cur.dr += dr
             cur.cr += cr
             sums_dr += dr
@@ -333,6 +340,21 @@ def _bal(sheet: Sheet, r: int, t: Table, old: Optional[int]) -> Optional[int]:
     return b if b is not None else old
 
 
+TAX_LINE_RE = re.compile(r"\b[ics]gst\b|\btax\b|\btds\b", re.I)
+
+
+def _add_part(e: Entry, r: int, ref2: str, vtype: str, narr: str, dr: int, cr: int) -> None:
+    """A dated line joined into the entry above: a voucher of its own (own entry number, or no entry numbers but the
+    same type), or a round-off / tax line that belongs to the voucher before it."""
+    net, last = dr - cr, e.parts[-1]
+    own = (ref2 != last[1]) if ref2 else (not last[1] and bool(vtype) and not TAX_LINE_RE.search(narr))
+    if own and vtype.lower() == e.vtype.lower() and not ROUND_OFF_RE.search(narr) and net * e.parts[0][2] > 0 \
+            and (vtype or abs(net) >= 100):
+        e.parts.append([r + 1, ref2, net])
+    else:
+        last[2] += net
+
+
 def _new_entry(sheet: Sheet, r: int, t: Table, side: str, idx: int, date, dr: int, cr: int) -> Entry:
     e = Entry(side=side, idx=idx, rows=[r + 1], date=date, dr=dr, cr=cr)
     dd = _val(sheet, r, t, "doc_date")
@@ -341,6 +363,7 @@ def _new_entry(sheet: Sheet, r: int, t: Table, side: str, idx: int, date, dr: in
     e.vtype = _txt(sheet, r, t, "vtype")
     e.ref = _txt(sheet, r, t, "ref")
     e.ref2 = _txt(sheet, r, t, "ref2")
+    e.parts = [[r + 1, e.ref2, dr - cr]]
     e.narration = _txt(sheet, r, t, "narration")
     if t.meta.get("invoice_no_column") is not None:            # our invoice number, beside two other numbers
         e.narration = " ".join(x for x in (e.narration, sheet.cell(r, t.meta["invoice_no_column"]).text) if x)
