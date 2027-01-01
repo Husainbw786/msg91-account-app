@@ -74,6 +74,7 @@ def overview(user: dict = Depends(user_)):
     conf, st, every = tickets.settings(), tickets.state(), tickets.all_tickets()
     return {"tickets": [tickets.public(t, conf) for t in every[:1000]], "skipped": st["skipped"],
             "mailboxes": [{k: b.get(k) for k in ("email", "checked_to", "error")} for b in st["mailboxes"]], "checking": sync.running(),
+            "companies": [{"id": k, "name": e["name"], "currency": rules.books_in(e), "ready": books.linked(k, conf)} for k, e in conf["entities"].items()],
             "totals": _totals(conf, every), "auto_reminders": conf["auto_reminders"], "ai": default_backend() is not None, "can_connect": mail.configured()}
 
 
@@ -91,7 +92,7 @@ def _totals(conf: dict, every: list[dict]) -> list[dict]:
         elif t.get("payment") and t["payment"]["received_on"][:7] == month:
             r["received"] += t["payment"]["amount"]
             r["received_count"] += 1
-    return [{"company": conf["entities"][e]["name"], **r, "waiting": rules.show(r["waiting"], c), "received": rules.show(r["received"], c)}
+    return [{"entity": e, "company": conf["entities"][e]["name"], **r, "waiting": rules.show(r["waiting"], c), "received": rules.show(r["received"], c)}
             for (e, c), r in sorted(rows.items(), key=lambda x: rules.ENTITIES.index(x[0][0])) if r["waiting_count"] or r["received_count"]]
 
 
@@ -138,7 +139,7 @@ class Details(BaseModel):
     country: str = Field("", max_length=80)
     state: str = Field("", max_length=80)
     address: str = Field("", max_length=500)
-    gstin: str = Field("", max_length=20)
+    gstin: str = Field("", max_length=30)
     currency: Literal["", "INR", "USD", "GBP", "AED", "EUR"] = ""
     amount: str = Field("", max_length=30)
     description: str = Field("", max_length=300)
@@ -149,18 +150,39 @@ class Details(BaseModel):
 @router.put("/api/billing/tickets/{tid}")
 def details(tid: str, body: Details, user: dict = Depends(user_)):
     f = {k: v.strip() if isinstance(v, str) else v for k, v in body.model_dump().items()}
-    f["email"], f["gstin"] = _addresses(f["email"], False), f["gstin"].upper()
+    f["email"] = _addresses(f["email"], False)
     f["amount"] = _amount(f["amount"]) if f["amount"] else None
     if f["country"] and f["country"] not in rules.COUNTRIES:
         raise HTTPException(400, "Choose the country from the list.")
-    if f["gstin"] and not rules.GSTIN.fullmatch(f["gstin"]):
-        raise HTTPException(400, "This GSTIN is not in the right format (15 characters).")
+    if f["gstin"]:
+        f["gstin"] = rules.tax_number(f["gstin"], f["country"])
+        if not f["gstin"]:
+            raise HTTPException(400, {rules.IN: "This GSTIN is not in the right format (15 characters).", rules.UK: "This is not a UK VAT number. It is GB and 9 digits.",
+                                      rules.UAE: "This is not a UAE tax number (TRN). It has 15 digits."}.get(f["country"], "This tax number is not in a format we know."))
     f["state"] = (rules.state_for(f["country"], f["gstin"]) or f["state"]) if f["country"] == rules.IN else ""
     if f["state"] and f["state"] not in rules.STATE_NAMES:
         raise HTTPException(400, "Choose the state from the list.")
     if f["link"] and not rules.is_link(f["link"]):
         raise HTTPException(400, "The payment link must be a full address starting with https://")
     return _do(tickets.set_details, tid, f, user["username"])
+
+
+class Sum(BaseModel):
+    use: Literal["expected", "total"]
+
+
+@router.post("/api/billing/tickets/{tid}/sum")
+def settle_sum(tid: str, body: Sum, user: dict = Depends(user_)):
+    return _do(tickets.settle_sum, tid, body.use, user["username"])
+
+
+class Offered(BaseModel):
+    use: bool
+
+
+@router.post("/api/billing/tickets/{tid}/offered")
+def offered(tid: str, body: Offered, user: dict = Depends(user_)):
+    return _do(tickets.take_offered, tid, body.use, user["username"])
 
 
 class Kyc(BaseModel):

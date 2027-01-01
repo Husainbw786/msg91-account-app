@@ -126,7 +126,7 @@ def create(tid: str, message: dict, source: Optional[dict], fields: dict, by: st
              "client_id": None, "kyc": None, "kyc_docs": False, "link": "", "messages": [message], "sources": [source] if source else [], "new_reply": False,
              "drafts": [], "payment": None, "invoice": {"number": "", "url": ""}, "giddh": None, "no_reminders": False,
              "billed_as": "", "rate": None, "maybe_same": "", "separate": False, "old": bool(source) and _age(message.get("date")) > OLD_DAYS, "billed_hint": False,
-             "reply_amounts": [], "history": []}
+             "reply_amounts": [], "sum_check": fields.get("sum_check"), "offered": None, "history": []}
         clients.link(t)
         t["maybe_same"] = same_as(t)
         t["link"] = suggest_link(t)
@@ -159,9 +159,10 @@ def suggest_link(t: dict) -> str:
     return next((x["url"] for x in links() if (x["entity"], x["currency"], x["amount"]) == (ent, t.get("currency"), t.get("amount"))), "")
 
 
-def set_details(tid: str, fields: dict, by: str) -> dict:
+def set_details(tid: str, fields: dict, by: str, confirm: bool = True) -> dict:
     """Saving also confirms what could not be checked against the email. A link belongs to one amount and company: when
-    those change, the old link goes, a saved one for the new amount is put in, and a link already sent no longer counts."""
+    those change, the old link goes, a saved one for the new amount is put in, and a link already sent no longer counts.
+    confirm=False: only these fields were looked at, the rest still has to be confirmed."""
     def fn(t):
         _open(t)
         old_link = t["link"]
@@ -184,13 +185,59 @@ def set_details(tid: str, fields: dict, by: str) -> dict:
         t["link"] = ("" if money and link == old_link else link) or suggest_link(t)
         if changed or t["link"] != old_link:        # unsent emails quote the old details
             t["drafts"] = [d for d in t["drafts"] if d["state"] not in ("draft", "failed")]
-        confirmed, t["unverified"] = t["unverified"], []
+        if "amount" in changed:
+            t["sum_check"] = None
+        confirmed = t["unverified"]
+        t["unverified"] = [] if confirm else [f for f in confirmed if f not in fields]
         what = [*changed, *(["payment link"] if t["link"] != old_link else [])]
         if money and t["status"] == "link_sent":
             t["status"] = "new"
             return "Changed " + ", ".join(what) + ". The payment link sent earlier was for the old details, so a new one has to go out"
         return "Changed " + ", ".join(what) if what else "Confirmed the details" if confirmed else None
     return change(tid, fn, by)
+
+
+def settle_sum(tid: str, use: str, by: str) -> dict:
+    """The amounts of the email did not add up: a person takes the worked-out total ("expected") or keeps the one it asks for."""
+    with _lock:
+        t = get(tid)
+        if t is None:
+            raise KeyError(tid)
+        if not t.get("sum_check"):
+            raise Refused("There is nothing to settle about the amount.")
+        if use == "expected":
+            return set_details(tid, {"amount": t["sum_check"]["expected"]}, by, confirm=False)
+        return change(tid, lambda x: x.update(sum_check=None, unverified=[f for f in x["unverified"] if f != "amount"]) or f"Confirmed the amount: {rules.show(x['amount'], x.get('currency') or '')}", by)
+
+
+def offered(t: dict) -> Optional[dict]:
+    """A payment link that our accounts team wrote in the conversation and that is not used here yet."""
+    o = t.get("offered")
+    if not o or t["status"] != "new" or o["url"] == t.get("link") or any(o["url"] in d["body"] for d in t["drafts"]):
+        return None
+    return {**o, "other": bool(o.get("amount")) and (o["amount"], o["currency"]) != (t.get("amount"), t.get("currency")),
+            "text": rules.show(o["amount"], o["currency"]) if o.get("amount") else ""}
+
+
+def take_offered(tid: str, use: bool, by: str) -> dict:
+    """Use the link of the email. It is for one amount, so the request follows that amount when it is another one."""
+    with _lock:
+        t = get(tid)
+        if t is None:
+            raise KeyError(tid)
+        o = offered(t)
+        if not o:
+            raise Refused("There is no payment link to take over.")
+        if use:
+            set_details(tid, {"link": o["url"], **({"amount": o["amount"], "currency": o["currency"]} if o["other"] else {})}, by, confirm=False)
+        seen = not any(not m.get("own") and (m.get("date") or "") > o["at"] for m in t["messages"])
+
+        def fn(x):
+            x["offered"] = None
+            if use and seen:                        # that email was the news
+                x.update(new_reply=False, reply_amounts=[])
+            return None if use else "The payment link in the email is not used"
+        return change(tid, fn, by)
 
 
 def set_kyc(tid: str, status: str, by: str) -> dict:
@@ -546,7 +593,7 @@ def public(t: dict, conf: dict, full: bool = False) -> dict:
     from . import books                             # books builds on this module
     g = books.view(t)
     out.update(giddh={k: g.get(k) for k in ("state", "step", "error", "uid", "account", "paid")}, giddh_ready=books.linked(ent, conf), invoice_emailed=invoice_emailed(t), receipt_due=receipt_due(t), can_pay=open_ and can_pay(t))
-    out["kyc_missing"] = not rules.kyc_ok(t)
+    out.update(kyc_missing=not rules.kyc_ok(t), sum_check=t.get("sum_check"), offered=offered(t) if open_ else None)
     if full:
         base, cur = conf["entities"].get(ent) or {}, t.get("currency")
         out.update(maybe_same=t.get("maybe_same") if not t.get("separate") else "", books_in=rules.books_in(base), needs_rate=bool(cur and t.get("billed_as") == "own" and rules.books_in(base) not in ("", cur)),
