@@ -117,7 +117,7 @@ button.tab { background: none; border: 0; border-bottom: 2px solid transparent; 
 button.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .tabs { overflow-x: auto; } .tabs .btab { flex: none; }
 .bmail { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; background: var(--bg); border-radius: 8px; padding: 12px; margin: 8px 0; max-height: 420px; overflow: auto; }
-#bdraft { scroll-margin-top: 64px; } #bdraft textarea { min-height: 240px; }
+#bdraft { scroll-margin-top: 64px; } #bdraft textarea { min-height: 230px; }
 .blinks select { min-width: 92px; } .blinks input { min-width: 110px; }
 .bstep { display: flex; gap: 12px; margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); } .bbody { flex: 1; min-width: 0; } .bbody h3 { margin: 2px 0 8px; }
 .bnum { flex: none; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; font-weight: 700; font-size: 13px; background: var(--chip); color: var(--muted); } .bnum.ok { background: var(--ok-bg); color: var(--ok); }
@@ -173,7 +173,7 @@ button.tab.active { color: var(--accent); border-bottom-color: var(--accent); }
 .bface { flex: none; width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; font-weight: 650; font-size: 13px; background: #e4ebfb; color: var(--accent); } .bwho { display: grid; min-width: 0; line-height: 1.35; }
 .btext { white-space: pre-wrap; overflow-wrap: anywhere; margin: 12px 0 0; max-height: 420px; overflow-y: auto; } .bopen { margin: 10px 0 0; }
 .bhist { color: var(--muted); margin: 4px 4px 0; } .bhist h3 { color: var(--text); } .bend { margin: 10px 4px; }
-#bdraft textarea { min-height: 250px; } #bdraft textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+#bdraft textarea { min-height: 230px; } #bdraft textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
 .bsmall { padding: 5px 10px; font-size: 13px; }
 .bside.writing #bdraft { border-color: var(--accent); box-shadow: 0 4px 16px rgba(31, 79, 209, .1); }
 .bswitch { display: inline-flex; align-items: center; gap: 8px; margin: 0; cursor: pointer; } .bswitch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
