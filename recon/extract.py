@@ -193,6 +193,8 @@ def tables_from_spec(sheet: Sheet, spec: dict) -> list[Table]:
             if f in ALL_ROLES and c is not None and c < sheet.ncols and f not in roles and c not in roles.values():
                 roles[f] = c
                 t.labels.setdefault(c, "")
+        if "date" not in roles and "doc_date" in roles:
+            roles["date"] = roles.pop("doc_date")          # the only date column ("Doc Date") is the entry date
         if "date" not in roles:
             continue
         if h >= 0 and sheet.cell(h, roles["date"]).kind == "date":

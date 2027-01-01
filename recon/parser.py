@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from .detect import Table, _decide_layout, detect
+from .detect import Table, _decide_layout, add_invoice_column, detect
 from .grid import EMPTY
 from .profiles import ProfileStore, apply_saved_roles, fingerprint
 from .grid import Sheet, load
@@ -85,6 +85,7 @@ def _parse_sheet(sheet: Sheet, side: str, path: str, store: Optional[ProfileStor
             detected = dict(t.roles), t.layout
             if apply_saved_roles(t, fmt):
                 known += 1
+                add_invoice_column(sheet, t)      # a layout saved before this column was looked for
                 t.meta["known_format"] = True
                 t.notes.append(f"Known format {fp} (seen {fmt.get('uses', 1)} time(s)); saved column roles reused.")
             else:
@@ -273,12 +274,14 @@ def parse_file(path: str | Path, side: str = "C", sheet: Optional[str] = None,
                 led = fresh
         if led is not None:
             rank = {"green": 2, "amber": 1, "red": 0}[led.confidence]
-            results.append((rank, len(led.entries), led))
-    results.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            # a sheet with real entry dates comes before an invoice list that has only "Invoice Date"
+            ledger_dates = not any(t.meta.get("date_from_doc_date") for t in led.tables)
+            results.append((ledger_dates, rank, len(led.entries), led))
+    results.sort(key=lambda x: x[:3], reverse=True)
     if not results:
         raise ValueError("No ledger table found: no sheet has rows with both a date and an amount.")
-    best = results[0][2]
-    best.other_sheets = [r[2].sheet for r in results[1:]]
+    best = results[0][-1]
+    best.other_sheets = [r[-1].sheet for r in results[1:]]
     if best.other_sheets:
         best.notes.append("Other sheets with ledger-like data (not used): " + ", ".join(best.other_sheets))
     if best.confidence == RED:

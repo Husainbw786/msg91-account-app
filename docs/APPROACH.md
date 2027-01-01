@@ -293,6 +293,11 @@ The page and the main Excel download are in the accounts team's own format, thre
    amount after TDS, received on, received, remaining, status. The TDS cut is what the customer actually deducted
    (booked net, or booked gross with its own TDS journal against the invoice); receipts are applied as in the
    payment check (exact receipts first). Every invoice is listed too, the paid ones included.
+   **Opening advance**: if the customer had an advance when the ledgers open, invoices it later paid short are
+   settled from it, oldest first ("Adjusted against advance", column "From advance"). The limit is the smaller of the
+   advances in the two books, less anything paid back. An invoice with no payment at all stays "Not paid". The
+   ledgers do not state this themselves, so a note asks to confirm it with the customer. Balances and reasons
+   (parts 1 and 2) are not changed by it.
 
 Numbers are shown plainly (a minus sign, not red): TDS on an invoice is how it was settled, not a mismatch. The
 green "Reconciled" box appears only when the reasons explain every rupee and the ledgers belong together.

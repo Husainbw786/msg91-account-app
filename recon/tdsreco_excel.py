@@ -332,6 +332,12 @@ def _styles() -> str:
               f'<cellXfs count="{len(xfs)}">{"".join(xfs)}</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>')
 
 
+def _absolute(ref: str) -> str:
+    """A1:H20 -> $A$1:$H$20. Kept out of the f-string that uses it: before Python 3.12 an f-string expression cannot
+    hold a backslash, and the whole app then fails to start."""
+    return re.sub(r"([A-Z]+)([0-9]+)", r"$\1$\2", ref)
+
+
 def _write(sheets: list) -> bytes:
     ct = "application/vnd.openxmlformats-officedocument.spreadsheetml."
     ids = range(1, len(sheets) + 1)
@@ -342,7 +348,7 @@ def _write(sheets: list) -> bytes:
                    f'<Override PartName="/xl/styles.xml" ContentType="{ct}styles+xml"/>'
                    + "".join(f'<Override PartName="/xl/worksheets/sheet{i}.xml" ContentType="{ct}worksheet+xml"/>' for i in ids) + "</Types>")
         z.writestr("_rels/.rels", f'{_XML}<Relationships xmlns="{_PK}/relationships"><Relationship Id="rId1" Type="{_RN}/officeDocument" Target="xl/workbook.xml"/></Relationships>')
-        names = "".join(f'<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">\'{_esc(s[0])}\'!{re.sub(r"([A-Z]+)([0-9]+)", r"$\1$\2", s[3])}</definedName>'
+        names = "".join(f'<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">\'{_esc(s[0])}\'!{_absolute(s[3])}</definedName>'
                         for i, s in enumerate(sheets) if s[3])
         z.writestr("xl/workbook.xml", f'{_XML}<workbook {_NS} xmlns:r="{_RN}"><sheets>' + "".join(f'<sheet name="{_esc(s[0])}" sheetId="{i}" r:id="rId{i}"/>' for i, s in zip(ids, sheets))
                    + "</sheets>" + (f"<definedNames>{names}</definedNames>" if names else "") + '<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>')
