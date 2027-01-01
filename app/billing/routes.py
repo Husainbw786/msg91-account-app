@@ -167,6 +167,16 @@ def details(tid: str, body: Details, user: dict = Depends(user_)):
     return _do(tickets.set_details, tid, f, user["username"])
 
 
+class InvoiceFirst(BaseModel):
+    on: bool
+    link: str = Field("", max_length=1000)
+
+
+@router.post("/api/billing/tickets/{tid}/invoice-first")
+def invoice_first(tid: str, body: InvoiceFirst, user: dict = Depends(user_)):
+    return _do(tickets.set_invoice_first, tid, body.on, body.link.strip(), user["username"])
+
+
 class Sum(BaseModel):
     use: Literal["expected", "total"]
 

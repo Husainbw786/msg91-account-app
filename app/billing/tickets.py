@@ -197,6 +197,22 @@ def set_details(tid: str, fields: dict, by: str, confirm: bool = True) -> dict:
     return change(tid, fn, by)
 
 
+def set_invoice_first(tid: str, on: bool, link: str, by: str) -> dict:
+    """The client needs the invoice before paying, or does not. link: what stands in the box, so that it is not lost."""
+    def fn(t):
+        _open(t)
+        if not on and t["invoice"].get("number"):
+            raise Refused("The invoice is already made, so it goes out before the payment.")
+        if rules.is_link(link):
+            t["link"] = link
+        if bool(t.get("invoice_first")) == on:
+            return None
+        t["invoice_first"] = on
+        t["drafts"] = [d for d in t["drafts"] if d["state"] not in ("draft", "failed") or d["kind"] not in ("payment_link", "invoice")]
+        return "The client needs the invoice before paying" if on else "The invoice follows after the payment"
+    return change(tid, fn, by)
+
+
 def settle_sum(tid: str, use: str, by: str) -> dict:
     """The amounts of the email did not add up: a person takes the worked-out total ("expected") or keeps the one it asks for."""
     with _lock:

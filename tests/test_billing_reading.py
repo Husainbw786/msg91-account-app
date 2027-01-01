@@ -165,3 +165,25 @@ def test_giddh_gets_a_uk_vat_number_without_the_letters():
 def test_every_company_is_named_for_the_first_page(client, gmail):  # noqa: F811
     c = client.get("/api/billing").json()["companies"]
     assert [x["id"] for x in c] == ["IN", "UK", "UAE", "INTL"] and all({"name", "currency", "ready"} <= set(x) for x in c)
+
+
+# ------------------------------------------------------------------------ the switch "Invoice before payment"
+def test_the_invoice_can_be_asked_for_before_the_payment_with_one_switch(client, gmail):  # noqa: F811
+    from tests.test_billing import first
+    t = first(client, gmail)
+    client.tickets.change(t["id"], lambda x: x.update(unverified=["country"]), "test")
+    do(client, t, "/kyc", status="missing")
+    do(client, t, "/drafts", kind="kyc_request")
+    t = do(client, t, "/invoice-first", on=True, link="https://pay.example/typed")
+    assert t["invoice_first"] and t["link"] == "https://pay.example/typed" and t["unverified"] == ["country"]        # nothing else is confirmed
+    assert [d["kind"] for d in t["drafts"]] == ["kyc_request"]                                                       # the KYC email being written stays
+    t = do(client, t, "/invoice-first", on=True, link="not a link")
+    assert t["link"] == "https://pay.example/typed"
+    assert not do(client, t, "/invoice-first", on=False)["invoice_first"]
+
+
+def test_an_invoice_that_is_made_goes_out_before_the_payment(client, gmail):  # noqa: F811
+    from tests.test_billing import first
+    t = first(client, gmail)
+    client.tickets.change(t["id"], lambda x: x.update(invoice_first=True, invoice={"number": "A-1", "url": "https://x.example/a"}), "test")
+    assert "already made" in do(client, t, "/invoice-first", 409, on=False)["detail"]

@@ -319,13 +319,14 @@ async function renderBillTicket(id, given) {
           <div><label for="bf-currency">Currency${check("currency")}</label><select id="bf-currency" data-k="currency" ${dis}>${sel(O.currencies, t.currency, "Choose")}</select></div>
           ${field("description", "For")}${field("gstin", tax)}${t.country === "India" ? `<div><label for="bf-state">State</label><select id="bf-state" data-k="state" ${dis}>${sel(O.states, t.state, "Choose")}</select></div>` : ""}</div>
         ${field("address", "Billing address")}${out || t.old ? field("link", "Payment link", 'placeholder="https://"') : ""}
-        <label style="font-weight:400"><input type="checkbox" id="bf-first" ${t.invoice_first ? "checked" : ""} ${dis}> The client needs the invoice before paying</label>
+        ${out ? `<label style="font-weight:400"><input type="checkbox" id="bf-first" ${t.invoice_first ? "checked" : ""} ${dis}> The client needs the invoice before paying</label>` : ""}
         <div class="row" style="margin-top:12px">${open ? `<button type="submit">${t.unverified.length ? "Confirm and save" : "Save details"}</button><span id="bfmsg"></span>` : ""}<span class="muted small">${t.read_by === "ai" ? "Read by AI and checked against the email." : "Read from the labelled lines of the email."}</span></div></form></section>`;
   const kyc = open && !t.old ? billBox("KYC", kycDone ? "done" : "now", `${kycDone || t.kyc_docs ? "" : '<button class="blinkbtn" data-kyc="received">Documents received</button>'}${billKycSwitch(t, asked)}`, kycDone ? (t.kyc.status === "received" ? `Received ${esc(billWhen(t.kyc.at))}, counts for every request of this client` : "This request continues without it")
     : `<p class="muted">${t.kyc_docs ? "An email with attachments came in after you asked. Open it in Gmail and check the documents." : asked ? "The client was asked for the documents. The payment link can go out once they are here." : kycOn ? "The KYC email is ready on the right. Check it and send it." : "Needed once for each client. Turn on the switch to ask for the documents by email."}</p>${t.kyc_docs || asked ? `<div class="row">${t.kyc_docs ? '<button data-kyc="received">Documents received</button>' : ""}${asked ? `<button class="blinkbtn" data-draft="kyc_request" ${t.email ? 'data-customer="1"' : ""}>Ask again</button>` : ""}</div>` : ""}`) : "";
-  const link = open && !t.old ? billBox("Payment link", out ? "done" : "now", out && t.status === "link_sent" && !first ? '<button class="blinkbtn" data-draft="payment_link">Send again</button>' : "", out ? `${linkSent ? `Sent ${esc(billWhen(linkSent.sent_at))} to ${esc(linkSent.to)}` : "Sent with the invoice"}${t.link ? `<br><a href="${esc(t.link)}" target="_blank" rel="noopener">${esc(t.link)}</a>` : ""}`
+  const firstSwitch = `<label class="bswitch" title="${t.invoice.number ? "The invoice is already made" : "For a client who pays only against an invoice"}"><input type="checkbox" role="switch" id="bfirst" ${t.invoice_first ? "checked" : ""} ${t.invoice.number ? "disabled" : ""}><span class="btrack" aria-hidden="true"></span>Invoice before payment</label>`;
+  const link = open && !t.old ? billBox("Payment link", out ? "done" : "now", !out ? firstSwitch : t.status === "link_sent" && !first ? '<button class="blinkbtn" data-draft="payment_link">Send again</button>' : "", out ? `${linkSent ? `Sent ${esc(billWhen(linkSent.sent_at))} to ${esc(linkSent.to)}` : "Sent with the invoice"}${t.link ? `<br><a href="${esc(t.link)}" target="_blank" rel="noopener">${esc(t.link)}</a>` : ""}`
       : `<label for="bqlink">${t.country === "India" ? "Razorpay" : "Stripe or PayPal"} link${t.amount_text ? ` for ${esc(t.amount_text)}` : ""}</label><div class="blinkrow"><input type="text" id="bqlink" placeholder="https://" value="${esc(t.link || "")}">${t.invoice_first ? '<button class="secondary" id="bqsave">Save link</button>' : `<button data-main data-draft="payment_link" ${linkWaits ? "disabled" : ""}>Write the email</button>`}</div>
-        <p class="small muted">${t.invoice_first ? "This client needs the invoice before paying, so the link goes out in the invoice email." : linkWaits || "You can check the email on the right before it goes out."}</p>`) : "";
+        <p class="small muted">${t.invoice_first ? "The link goes out together with the invoice, in one email." : linkWaits || "You can check the email on the right before it goes out."}</p>`) : "";
   const next = composer && !all.length ? `Send the ${draft.kind === "invoice" && t.receipt && t.receipt.url ? "invoice and receipt" : { kyc_request: "KYC", payment_link: "payment link", invoice: "invoice", receipt: "receipt", reminder: "reminder" }[draft.kind]} email` : billNext(t), noKyc = !open && t.status !== "closed" && t.kyc_missing && t.payment && !t.before;
   const steps = (t.invoice_first ? [kyc, link, papers, pay] : [kyc, link, pay, papers]).filter(Boolean), now = steps.filter(x => !x.done), over = steps.filter(x => x.done);
   $app.innerHTML = `<a href="${back[0]}" class="small">← ${esc(back[1])}</a>
@@ -344,6 +345,7 @@ async function renderBillTicket(id, given) {
       ${t.email && !draft.to.split(", ").includes(t.email.toLowerCase()) ? `<p class="small muted">This goes to the person who asked for it. <button class="blinkbtn" data-draft="${draft.kind}" data-customer="1">Write to ${esc(t.email)} instead</button></p>` : ""}
       <label for="bdbody" class="sr">Message</label><textarea id="bdbody" rows="11">${esc(draft.body)}</textarea>
       ${billFiles(t, draft)}
+      ${draft.kind === "invoice" && open && !t.link ? '<p class="bnolink" role="note"><strong>This email has no payment link.</strong> Paste it under Payment link and save it, unless the client pays another way.</p>' : ""}
       <div class="row" style="margin-top:12px">${t.send_from ? '<button data-send="send">Send</button>' : ""}<button class="${t.send_from ? "blinkbtn" : "secondary"}" id="bcopy">Copy message</button><button class="${t.send_from ? "blinkbtn" : "secondary"}" data-send="sent-by-hand">I sent it myself</button><span id="bdmsg"></span></div>
       <p class="small muted">${t.send_from ? `Goes out from ${esc(t.send_from)} as a reply in the same conversation.` : 'No connected mailbox received this request. Copy the message, send it from your email, then click "I sent it myself".'}</p></div>` : ""}
     ${editDetails ? "" : details}<section class="panel bconv" aria-label="Emails of this request"><h2>Emails</h2>${t.messages.map((m, i) => { const [who, mail] = billSender(m.from); return `<details class="bmsgs" ${i === t.messages.length - 1 ? "open" : ""}><summary><span class="bface" aria-hidden="true">${esc((m.own ? "A" : who[0] || "?").toUpperCase())}</span><span class="bwho"><strong title="${esc(mail)}">${m.own ? "Accounts team" : esc(who)}</strong><span class="muted small">${esc(billWhen(m.date))}</span></span></summary><div class="btext">${esc(m.text)}</div>${m.files || m.url ? `<p class="small bopen">${m.url ? `<a href="${esc(m.url)}" target="_blank" rel="noopener">Open in Gmail</a>` : ""}${m.files ? ` <span class="badge grey">${m.files} attachment${m.files === 1 ? "" : "s"}</span>` : ""}</p>` : ""}</details>`; }).reverse().join("")}</section></aside></div>`;
@@ -410,10 +412,22 @@ function bindBillTicket(t) {
     if (!ok && document.body.contains(box)) { box.checked = !box.checked; box.disabled = false; }
     if (ok && $("bdbody")) $("bdbody").focus({ preventScroll: true });
   };
-  if ($("bqsave")) $("bqsave").onclick = ev => act("", details({ link: $("bqlink").value.trim() }), null, ev.target, "PUT");
+  const typed = () => $("bqlink") ? $("bqlink").value.trim() : "";
+  // What stands in the link box is saved on the way, so that it cannot be forgotten.
+  const keepLink = async btn => !typed() || typed() === t.link || act("", details({ link: typed() }), null, btn, "PUT");
+  if ($("bqsave")) $("bqsave").onclick = async ev => {
+    const mail = t.drafts.find(d => d.kind === "invoice" && d.state === "draft");       // the email is written again, now with the link
+    if (await act("", details({ link: typed() }), null, ev.target, "PUT") && mail && typed() !== t.link) act("/drafts", { kind: "invoice", to_customer: !!t.email && mail.to.split(", ").includes(t.email.toLowerCase()) });
+  };
+  if ($("bfirst")) $("bfirst").onchange = async ev => {
+    const box = ev.target, form = [...document.querySelectorAll("#bdetails [data-k]")].map(x => [x.id, x.value]), shown = !$("bdetails").hidden;
+    box.disabled = true;
+    if (!await act("/invoice-first", { on: box.checked, link: typed() })) { box.checked = !box.checked; box.disabled = false; return; }
+    if (shown) form.forEach(([id, v]) => { if ($(id)) $(id).value = v; });                // details being typed stay
+  };
   on("[data-discard]", b => act(`/drafts/${b.dataset.discard}`, null, null, b, "DELETE"));
   if ($("bsameclose")) $("bsameclose").onclick = () => act("/close", { reason: "The same request came twice" });
-  on("[data-giddh]", b => { b.textContent = "Asking Giddh…"; const was = b.dataset.giddh; act("/giddh/" + was, {}, null, b).then(ok => { if (!ok) renderBillTicketButton(b, was); }); });
+  on("[data-giddh]", async b => { const was = b.dataset.giddh; if (was === "invoice" && !await keepLink(b)) return; b.textContent = "Asking Giddh…"; act("/giddh/" + was, {}, null, b).then(ok => { if (!ok) renderBillTicketButton(b, was); }); });
   if ($("bedit")) $("bedit").onclick = ev => { const show = $("bdetails").hidden; $("bdetails").hidden = !show; $("bfactlist").hidden = show; ev.target.setAttribute("aria-expanded", show); ev.target.textContent = show ? "Close" : billOpen(t) ? "Edit" : "Show all"; };
   on("[data-sum]", b => act("/sum", { use: b.dataset.sum }, null, b));
   on("[data-offered]", b => act("/offered", { use: !!b.dataset.offered }, null, b));
@@ -425,18 +439,20 @@ function bindBillTicket(t) {
   if ($("brate")) $("brate").onsubmit = ev => { ev.preventDefault(); act("/rate", { rate: +$("brv").value.replace(",", ".") || 0 }, $("brmsg"), ev.submitter); };
   if ($("brem")) $("brem").onchange = ev => act("/reminders", { on: ev.target.checked });
   on("[data-settle]", b => act(`/settle/${b.dataset.settle}`, { went_out: !!b.dataset.out }, null, b));
-  const details = more => { const f = { invoice_first: $("bf-first").checked }; document.querySelectorAll("#bdetails [data-k]").forEach(x => f[x.dataset.k] = x.value); return { link: $("bqlink") ? $("bqlink").value.trim() : t.link || "", ...f, ...more }; };
+  const details = more => { const f = { invoice_first: $("bf-first") ? $("bf-first").checked : !!t.invoice_first }; document.querySelectorAll("#bdetails [data-k]").forEach(x => f[x.dataset.k] = x.value); return { link: $("bqlink") ? $("bqlink").value.trim() : t.link || "", ...f, ...more }; };
   on("[data-draft]", async b => {
-    const typed = b.dataset.draft === "payment_link" && $("bqlink") ? $("bqlink").value.trim() : null;
-    if (typed === "") { $("bqlink").focus(); return billError($("bmsg"), { message: "Add the payment link first. It must start with https://" }); }
-    if (typed !== null && t.kyc.status === "missing" && !confirm("KYC has not been asked for. Send the payment link without KYC?")) return;
-    if (typed !== null && typed !== t.link && !await act("", details({ link: typed }), null, b, "PUT")) return;
-    if (typed !== null && t.kyc.status === "missing" && !await act("/kyc", { status: "waived" }, null, b)) return;
+    const link = b.dataset.draft === "payment_link" && $("bqlink") ? typed() : null;
+    if (b.dataset.draft === "invoice" && !await keepLink(b)) return;
+    if (link === "") { $("bqlink").focus(); return billError($("bmsg"), { message: "Add the payment link first. It must start with https://" }); }
+    if (link !== null && t.kyc.status === "missing" && !confirm("KYC has not been asked for. Send the payment link without KYC?")) return;
+    if (link !== null && link !== t.link && !await act("", details({ link }), null, b, "PUT")) return;
+    if (link !== null && t.kyc.status === "missing" && !await act("/kyc", { status: "waived" }, null, b)) return;
     if (await act("/drafts", { kind: b.dataset.draft, to_customer: !!b.dataset.customer }, null, b)) { const d = $("bdraft"); if (d) { if (innerWidth < 1100) d.scrollIntoView({ block: "start" }); $("bdbody").focus({ preventScroll: true }); } }
   });
   const d = t.drafts.find(x => x.state === "draft") || t.drafts.find(x => x.state === "failed");
   on("[data-send]", async b => {
     const all = document.querySelectorAll("[data-send]");
+    if (d.kind === "invoice" && billOpen(t) && !(t.link && $("bdbody").value.includes(t.link)) && !confirm("This invoice email has no payment link, so the client cannot pay from it. Send it anyway?")) return;
     all.forEach(x => x.disabled = true);
     if (b.dataset.send === "send") $("bdmsg").innerHTML = '<span class="spinner"></span>Sending…';
     if (!await act(`/drafts/${d.id}/${b.dataset.send}`, { to: $("bdto").value, cc: $("bdcc").value, body: $("bdbody").value }, $("bdmsg"))) all.forEach(x => x.disabled = false);
