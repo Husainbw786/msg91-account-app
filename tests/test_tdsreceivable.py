@@ -1,12 +1,15 @@
-"""The TDS receivable sheet made from the Government 26AS and the Giddh sheet (recon/tdsreceivable.py). Every company, TAN and amount is made up."""
+"""The two uploads against the books in Giddh (recon/tdsbooks.py, app/tds_giddh.py). Every company, TAN and amount is made up, and so is Giddh."""
 import datetime as dt
+import importlib
 import io
 import json
 
 import pytest
 from openpyxl import Workbook, load_workbook
 
-from recon import tdsreceivable as T
+from app import tds_giddh
+from recon import tdsbooks as T
+from recon import tdsreceivable
 from recon.tdsreco_read import UnreadableFile
 from tests.test_tds import client, csv, f  # noqa: F401  (client is a fixture)
 
@@ -45,121 +48,146 @@ def two(gov=None, giddh=None):
     return [f("ats.xlsx", gov or statement(ROWS), "gov"), f("giddh.csv", csv(*(giddh or GIDDH)), "giddh")]
 
 
+BOOKED = [("30-06-2026", "Alpha Foods Pvt Ltd", "alpha_sms", 1000), ("30-06-2026", "Bravo Steel Ltd", "ops@bravo.test", 20005), ("31-10-2026", "Zulu Motors Ltd", "zulu", 75.5)]   # Bravo: a zero too many
+
+
+class Giddh:
+    """Giddh's API as documented, for one login. It refuses anything that is not a GET."""
+
+    def __init__(self, booked=BOOKED, company="Acme Consulting LLP", accounts=(("tdsrec2627", "TDS RECEIVABLE 2026-27"), ("tdsrec2526", "TDS RECEIVABLE 2025-26")), opening=0.0, page=200):
+        self.booked, self.company, self.accounts, self.opening, self.page, self.asked, self.lose = list(booked), company, accounts, opening, page, [], 0
+
+    def __call__(self, conn, method, path, params=None, body=None):
+        assert method == "GET" and body is None, "TDS must never change anything in Giddh"
+        self.asked.append((path, dict(params or {})))
+        if path == "/state-details":
+            return {"companyUniqueName": "other1"}
+        if path == "/company/other1":
+            return {"uniqueName": "other1", "name": "Other Company", "userEntityRoles": [{"sharedWith": {"uniqueName": "someone@acme.test"}}]}
+        if path == "/users/someone%40acme.test/v2/companies":
+            return [{"uniqueName": "other1", "name": "Other Company"}, *([{"uniqueName": "acme9", "name": self.company}] if self.company else [])]
+        if path == "/company/acme9/v3/account-search":
+            return {"results": [{"type": "ACCOUNT", "uniqueName": u, "name": n, "parentGroups": []} for u, n in self.accounts] + [{"type": "ACCOUNT", "uniqueName": "tdspay", "name": "TDS payable", "parentGroups": []}]}
+        a = "/company/acme9/accounts/tdsrec2627"
+        rows = [{"particular": {"name": n, "uniqueName": u}, "amount": abs(v), "entryDate": d, "voucherNumber": "J-1"} for d, n, u, v in self.booked]
+        if path == a + "/giddh-ledger":
+            k, size = int(params["page"]), self.page
+            part = lambda x: x[(k - 1) * size:k * size]  # noqa: E731
+            dr, cr = [r for r, b in zip(rows, self.booked) if b[3] >= 0], [r for r, b in zip(rows, self.booked) if b[3] < 0]
+            if self.lose:
+                self.lose -= 1
+                dr = dr[1:]
+            return {"page": k, "totalPages": max(1, -(-max(len(dr), len(cr)) // size)), "debitTransactions": part(dr), "creditTransactions": part(cr)}
+        if path == "/v2" + a + "/balance":
+            dr, cr = sum(b[3] for b in self.booked if b[3] >= 0), -sum(b[3] for b in self.booked if b[3] < 0)
+            total = self.opening + dr - cr
+            return {"forwardedBalance": {"amount": abs(self.opening), "type": "DEBIT" if self.opening >= 0 else "CREDIT"}, "debitTotal": dr, "creditTotal": cr, "closingBalance": {"amount": abs(total), "type": "DEBIT" if total >= 0 else "CREDIT"}}
+        raise AssertionError(path)
+
+
+@pytest.fixture
+def books(monkeypatch):
+    def use(connected=True, **k):
+        g = Giddh(**k)
+        for reader in (tds_giddh, importlib.import_module("app.tds_giddh")):                 # the web tests load the app afresh
+            monkeypatch.setattr(reader.giddh, "request", g)
+            monkeypatch.setattr(reader, "_connections", lambda: ["ALL"] if connected else [])
+        return g
+    return use
+
+
 def run(*a, **k):
-    return json.loads(json.dumps(T.reconcile(two(*a, **k))))
+    return json.loads(json.dumps(T.reconcile(two(*a, **k), {}, {}, None, tds_giddh.fetch)))
 
 
-def sheet(R):
-    wb = load_workbook(io.BytesIO(T.workbook(R)))
-    assert wb.sheetnames == ["Ledger"]
-    return wb["Ledger"]
-
-
-def test_one_row_per_deductor_and_quarter():
+def test_equal_uploads_do_not_hide_what_is_not_booked(books):
+    books()
     R = run()
-    assert R["status"] == "done" and all(c["ok"] for c in R["checks"]) and R["differences"] == []
-    assert [(e["date"], e["particulars"], e["debit"], e["credit"], e["balance"]) for e in R["entries"]] == [
-        ("2026-06-30", "BRAVO STEEL LIMITED (ops@bravo.test)", 200050, 0, 200050), ("2026-06-30", "ALPHA FOODS PRIVATE LIMITED (alpha_sms)", 100000, 0, 300050),
-        ("2026-06-30", "CHARLIE TRADERS", 30000, 0, 330050), ("2026-06-30", "ECHO MEDIA PRIVATE LIMITED (echo)", 70000, 0, 400050),
-        ("2026-09-30", "ALPHA FOODS PRIVATE LIMITED (alpha_sms)", 25025, 0, 425075), ("2026-09-30", "DELTA LABS LLP (delta)", 0, 4000, 421075)]
-    t = R["totals"]
-    assert (t["gov"], t["giddh"], t["closing"], t["debit"], t["credit"]) == (421075, 421075, 421075, 425075, 4000)              # the two sheets are not added
-    assert R["no_user"] == ["CHARLIE TRADERS"] and R["nil"] == ["NIL PRIVATE LIMITED"]
-    assert {(n["kind"], n["count"], n["amount"]) for n in T.report(R)["notes"]} == {("Credit not final", 1, 25025), ("Reversed by deductor", 1, -4000)}
+    P, t = T.report(R), R["totals"]
+    assert R["status"] == "done" and all(c["ok"] for c in R["checks"]) and R["cross"]["differ"] == 0                  # the two uploads agree
+    assert (t["tax"], t["books"], P["difference"]) == (421075, 2108050, 421075 - 2108050)                              # and the books do not
+    items = {x["key"]: (x["count"], x["amount"]) for x in P["items"]}
+    assert items["excess"] == (1, 1800450) and items["not_booked"][0] == 3 and items["waiting"] == (1, 7550)
+    assert {x["party"]: x["group"] for x in P["mismatches"]}["BRAVO STEEL LIMITED"] == "excess"
 
 
-def test_the_layout_is_the_giddh_ledger_export():
-    ws = sheet(run())
-    assert ws["A1"].value == "\nACME CONSULTING LLP\n\n\nTDS RECEIVABLE 2026-27\nLedger Account\n\nApr 01 2026 to Sep 30 2026"
-    v = [[c.value for c in r] for r in ws.iter_rows(min_row=10)]
-    day = dt.datetime
-    assert v == [[None] * 5, ["Date", "Particulars", "Debit", "Credit", "Balance"], ["Opening Balance", None, "0.00 Dr.", None, None],
-                 [day(2026, 6, 30), "BRAVO STEEL LIMITED (ops@bravo.test)", 2000.5, None, "2000.50 Dr."], [day(2026, 6, 30), "ALPHA FOODS PRIVATE LIMITED (alpha_sms)", 1000, None, "3000.50 Dr."],
-                 [day(2026, 6, 30), "CHARLIE TRADERS", 300, None, "3300.50 Dr."], [day(2026, 6, 30), "ECHO MEDIA PRIVATE LIMITED (echo)", 700, None, "4000.50 Dr."],
-                 [day(2026, 9, 30), "ALPHA FOODS PRIVATE LIMITED (alpha_sms)", 250.25, None, "4250.75 Dr."], [day(2026, 9, 30), "DELTA LABS LLP (delta)", None, 40, "4210.75 Dr."],
-                 ["Total", None, 4250.75, 40, None], [None] * 5, ["Closing Balance", None, "4,210.75 Dr.", None, None], [None] * 5, ["Reckoning", None, 8461.5, 8461.5, None]]
-    assert {str(m) for m in ws.merged_cells.ranges} == {"A1:E9", "A10:E10", "A12:B12", "C12:E12", "A19:B19", "A20:E20", "A21:B21", "C21:E21", "A22:E22", "A23:B23"}
+def test_sheet_has_booked_entries_then_marked_suggestions_in_the_giddh_layout(books):
+    books()
+    R = run()
+    wb = load_workbook(io.BytesIO(T.workbook(R)))
+    ws, day = wb["Ledger"], dt.datetime
+    assert wb.sheetnames == ["Ledger", "Reconciliation"] and ws["A1"].value.startswith("\nACME CONSULTING LLP\n\n\nTDS RECEIVABLE 2026-27\nLedger Account\n\nApr 01 2026 to ")
+    v = [[c.value for c in r] for r in ws.iter_rows(min_row=11, max_col=5)]
+    assert v[:5] == [["Date", "Particulars", "Debit", "Credit", "Balance"], ["Opening Balance", None, "0.00 Dr.", None, None],
+                     [day(2026, 6, 30), "Alpha Foods Pvt Ltd (alpha_sms)", 1000, None, "1000.00 Dr."], [day(2026, 6, 30), "Bravo Steel Ltd (ops@bravo.test)", 20005, None, "21005.00 Dr."],
+                     [day(2026, 10, 31), "Zulu Motors Ltd (zulu)", 75.5, None, "21080.50 Dr."]]
+    more = v[5:-5]
+    assert more and all("[Suggested: " in r[1] for r in more) and [day(2026, 6, 30), f"BRAVO STEEL LIMITED (ops@bravo.test) {T.REVERSE}", None, 18004.5] in [r[:4] for r in more]
+    assert [day(2026, 6, 30), f"CHARLIE TRADERS {T.NOT_BOOKED}", 300, None] in [r[:4] for r in more]
+    dr, cr = sum(r[2] or 0 for r in v[2:-5]), sum(r[3] or 0 for r in v[2:-5])
+    close = f"{R['totals']['adjusted'] / 100:,.2f} Dr."
+    assert v[-5:] == [["Total", None, dr, cr, None], [None] * 5, ["Closing Balance", None, close, None, None], [None] * 5, ["Reckoning", None, round(dr + dr - cr, 2), round(dr + dr - cr, 2), None]]
+    n = ws.max_row - 4
+    assert {str(m) for m in ws.merged_cells.ranges} == {"A1:E9", "A10:E10", "A12:B12", "C12:E12", f"A{n}:B{n}", f"A{n + 1}:E{n + 1}", f"A{n + 2}:B{n + 2}", f"C{n + 2}:E{n + 2}", f"A{n + 3}:E{n + 3}", f"A{n + 4}:B{n + 4}"}
     assert [round(ws.column_dimensions[c].width, 2) for c in "ABCDE"] == [11.72, 29.3, 15.62, 15.62, 15.62]
+    look = lambda r: (bool(ws[r].font.b), ws[r].number_format, ws[r].alignment.horizontal, bool(ws[r].alignment.wrap_text))  # noqa: E731
+    assert (look("A1"), look("A11"), look("A12"), look("A13"), look("B13"), look("C13")) == (
+        (False, "@", None, True), (True, "General", None, False), (True, "General", "right", False), (False, "dd-mm-yyyy", None, False), (False, "General", None, True), (False, "General", None, False))
     m = ws.page_margins
     assert (m.left, m.right, m.top, m.bottom, m.header, m.footer) == (0.7, 0.7, 0.75, 0.75, 0.3, 0.3)
-    look = lambda r: (ws[r].font.name, ws[r].font.sz, bool(ws[r].font.b), ws[r].number_format, ws[r].alignment.horizontal, bool(ws[r].alignment.wrap_text))  # noqa: E731
-    assert {r: look(r)[2:] for r in ("A1", "A11", "E11", "A12", "C12", "A13", "B13", "C13", "E13", "A19", "C19", "A21", "C21", "A23", "D23")} == {
-        "A1": (False, "@", None, True), "A11": (True, "General", None, False), "E11": (True, "General", None, False), "A12": (True, "General", "right", False), "C12": (True, "General", "right", False),
-        "A13": (False, "dd-mm-yyyy", None, False), "B13": (False, "General", None, True), "C13": (False, "General", None, False), "E13": (False, "General", None, False), "A19": (False, "General", "right", False),
-        "C19": (False, "General", None, False), "A21": (True, "General", "right", False), "C21": (True, "General", "right", False), "A23": (False, "General", "right", False), "D23": (False, "General", None, False)}
-    assert all(c.font.name == "Calibri" and c.font.sz == 11 for r in ws.iter_rows() for c in r if c.value is not None)
+    flat = [r for r in wb["Reconciliation"].iter_rows(values_only=True)]
+    assert ("Difference", None, None, 4210.75 - 21080.5) in [(r[0], r[1] or None, r[2] or None, r[3]) for r in flat]
 
 
-def test_the_government_amount_is_used_and_every_difference_is_shown():
-    other = [GIDDH[0], GIDDH[1].replace("1250.25,1250.25", "1300.25,1300.25"), GIDDH[2], GIDDH[4], GIDDH[5], GIDDH[6], "OSCAR LIMITED,DELO00008O,oscar,45000,900,900"]        # Alpha +50, Charlie missing, Oscar extra
-    R = run(giddh=other)
-    assert [(d["kind"], d["party"], d["gov"], d["giddh"], d["diff"]) for d in R["differences"]] == [
-        ("differ", "ALPHA FOODS PRIVATE LIMITED", 125025, 130025, -5000), ("only_gov", "CHARLIE TRADERS", 30000, 0, 30000), ("only_giddh", "OSCAR LIMITED", 0, 90000, -90000)]
-    assert R["totals"]["closing"] == R["totals"]["gov"] == 421075 and R["totals"]["difference"] == 421075 - 486075 and all(c["ok"] for c in R["checks"])
-    assert [e["debit"] for e in R["entries"]] == [e["debit"] for e in run()["entries"]] and not any("OSCAR" in e["particulars"] for e in R["entries"])
+def test_everything_booked_right_is_the_only_way_to_zero(books):
+    books(booked=[("30-06-2026", "Bravo Steel Ltd", "ops@bravo.test", 2000.5), ("30-06-2026", "Charlie Traders", "charlie", 300), ("30-06-2026", "Echo Media Pvt Ltd", "echo", 700),
+                  ("30-06-2026", "Alpha Foods Pvt Ltd", "alpha_sms", 1250.25), ("30-06-2026", "Delta Labs LLP", "delta", -40)])
+    R = run()
+    assert T.report(R)["difference"] == 0 and R["suggested"] == [] and R["totals"]["adjusted"] == 421075 and T.report(R)["mismatches"] == []
 
 
-def test_one_rupee_or_one_paisa_is_a_difference():
-    R = run(giddh=[x.replace("300,300", "300.01,300.01") for x in GIDDH])
-    assert [(d["party"], d["diff"]) for d in R["differences"]] == [("CHARLIE TRADERS", -1)]
+def test_opening_balance_credits_and_pages_are_all_read(books):
+    g = books(booked=[*BOOKED, ("30-09-2026", "Alpha Foods Pvt Ltd", "alpha_sms", -25.25), *[("31-07-2026", f"Party {i} Ltd", f"p{i}", 1.1) for i in range(25)]], opening=-500.0, page=4)
+    b = tds_giddh.fetch("ACME CONSULTING LLP", "2026-27")
+    assert (b["opening"], b["debit"], b["credit"], b["closing"], len(b["entries"])) == (-50000, 2110800, 2525, 2058275, 29)
+    assert [p["page"] for path, p in g.asked if path.endswith("giddh-ledger")] == list(range(1, 8)) and b["from"] == "2026-04-01"
+    R = run()
+    assert R["totals"]["books"] == 2058275 and all(c["ok"] for c in R["checks"])
 
 
-def test_usernames_from_a_second_sheet_and_matching_without_a_tan():
-    wb = Workbook()
-    ws = wb.active
-    ws.append(["Name of Deductor", "User name", "Total Tax Deducted"])
-    for r in [("Alpha Foods Pvt Ltd", "alpha_sms", 1250.25), ("Bravo Steel Ltd", None, 2000.5), ("Charlie Traders", "User not found", 300), ("Delta Labs LLP", "delta", -40), ("Echo Media Pvt. Ltd.", "echo", 700), ("Nil Pvt Ltd", "nil", 0)]:
-        ws.append(r)
-    ws = wb.create_sheet("User name")
-    ws.append(["Name of Deductor", "Username", "TAN of Deductor"])
-    ws.append(["BRAVO STEEL LIMITED", "bravo_list", "DELB00002B"])
-    ws.append(["ALPHA FOODS PRIVATE LIMITED", "older_name", "DELA00001A"])
-    b = io.BytesIO()
-    wb.save(b)
-    R = T.reconcile([two()[0], f("giddh.xlsx", b.getvalue(), "giddh")])
-    assert R["differences"] == [] and {e["party"]: e["user"] for e in R["entries"]} == {
-        "BRAVO STEEL LIMITED": "bravo_list", "ALPHA FOODS PRIVATE LIMITED": "alpha_sms", "CHARLIE TRADERS": "", "DELTA LABS LLP": "delta", "ECHO MEDIA PRIVATE LIMITED": "echo"}
+def test_entries_that_do_not_reach_giddhs_own_balance_are_refused(books):
+    books().lose = 1
+    assert tds_giddh.fetch("ACME CONSULTING LLP", "2026-27")["closing"] == 2108050                                      # posted in between: read once more
+    books().lose = 9
+    with pytest.raises(tds_giddh.NoBooks, match="do not add up to its closing balance"):
+        tds_giddh.fetch("ACME CONSULTING LLP", "2026-27")
 
 
-def test_a_username_is_not_borrowed_from_another_tan():
-    gov = csv("Name of Deductor,TAN of Deductor,Transaction Date,Tax Deducted", "ALPHA FOODS PRIVATE LIMITED,DELA00001A,05-05-2026,100", "ALPHA FOODS PRIVATE LIMITED,MUMA00001A,05-05-2026,200")
-    R = T.reconcile([f("gov.csv", gov, "gov"), f("giddh.csv", csv(GIDDH[0], "ALPHA FOODS PRIVATE LIMITED,DELA00001A,alpha_sms,1,100,100", "ALPHA FOODS PRIVATE LIMITED,MUMA00001A,#N/A,1,200,200"), "giddh")])
-    assert [e["particulars"] for e in R["entries"]] == ["ALPHA FOODS PRIVATE LIMITED (alpha_sms)", "ALPHA FOODS PRIVATE LIMITED"] and R["differences"] == []
+def test_the_company_and_account_are_never_guessed(books):
+    for k, text in (({"company": None}, "is for ACME CONSULTING LLP, but the connected Giddh login cannot open that company. It can open: Other Company"),
+                    ({"company": "Acme Consulting Private Limited"}, "cannot open that company"),                       # another legal form
+                    ({"accounts": (("x", "TDS RECEIVABLE 2025-26"),)}, "no TDS receivable account for 2026-27. It has: TDS RECEIVABLE 2025-26"),
+                    ({"accounts": ()}, "no TDS receivable account for 2026-27."),
+                    ({"accounts": (("x", "TDS RECEIVABLE 2026-27"), ("y", "TDS Receivable FY 26-27 (old)"))}, "more than one TDS receivable account")):
+        books(**k)
+        with pytest.raises(tds_giddh.NoBooks) as e:
+            run()
+        assert text in str(e.value)
+    books(booked=[])
+    with pytest.raises(UnreadableFile, match="has no entries from 2026-04-01"):
+        run()
+    with pytest.raises(tds_giddh.NoBooks, match="Name of Assessee"):
+        tds_giddh.fetch("", "2026-27")
+    books(connected=False)
+    with pytest.raises(tds_giddh.NoBooks, match="Giddh is not connected"):
+        run()
 
 
-def test_the_order_of_the_files_does_not_matter():
-    a, b = T.reconcile(two()), T.reconcile(two()[::-1])
-    assert a["entries"] == b["entries"] and a["totals"] == b["totals"] and a["head"] == b["head"]
-
-
-def test_undated_sheets_leave_the_date_blank_instead_of_guessing():
-    gov = csv("Name of Deductor,TAN of Deductor,Total Tax Deducted", "ALPHA FOODS PRIVATE LIMITED,DELA00001A,1250.25")
-    R = T.reconcile([f("gov.csv", gov, "gov"), f("giddh.csv", csv(*GIDDH[:2]), "giddh")])
-    assert [(e["date"], e["debit"]) for e in R["entries"]] == [("", 125025)] and T.report(R)["undated"]
-    ws = sheet(R)
-    assert ws["A13"].value is None and ws["C13"].value == 1250.25 and ws["A1"].value == "\n\n\n\nTDS RECEIVABLE\nLedger Account\n\n" and T.filename(R) == "TDS_Receivable.xlsx"
-
-
-def test_lines_that_do_not_add_up_are_reported_and_the_deductor_total_is_kept():
-    gov = csv("Name of Deductor,TAN of Deductor,Transaction Date,Tax Deducted", "ALPHA FOODS PRIVATE LIMITED,DELA00001A,05-05-2026,1000", "Total,,,1500")
-    R = T.reconcile([f("gov.csv", gov, "gov"), f("giddh.csv", csv(*GIDDH[:2]), "giddh")])
-    assert R["totals"]["closing"] == 100000 and not T.report(R)["checks"]["ok"] and T.report(R)["checks"]["failed"][0]["b"] == 150000
-
-
-def test_two_financial_years_and_a_name_that_looks_like_a_formula():
-    gov = statement([("=ALPHA FOODS", "DELA00001A", [("10-Feb-2026", 10), ("10-Apr-2026", 20)])])
-    R = T.reconcile([f("gov.xlsx", gov, "gov"), f("giddh.csv", csv(GIDDH[0], "=ALPHA FOODS,DELA00001A,=1+1,1500,30,30"), "giddh")])
-    ws = sheet(R)
-    assert [(e["date"], e["debit"]) for e in R["entries"]] == [("2026-03-31", 1000), ("2026-06-30", 2000)]
-    assert "TDS RECEIVABLE 2025-26 to 2026-27" in ws["A1"].value and "Apr 01 2025 to Jun 30 2026" in ws["A1"].value and ws["B13"].data_type == "s"
-
-
-def test_files_in_the_wrong_field():
+def test_swapped_files(books):
+    books()
     a, b = two()
     with pytest.raises(UnreadableFile, match="look swapped"):
-        T.reconcile([{**a, "role": "giddh"}, {**b, "role": "gov"}])
-    ledger = csv("Date,Particulars,Debit,Credit", "30-06-2026,Alpha Foods Pvt Ltd,1000,")
-    assert "looks like a ledger" in T.report(T.reconcile([a, f("ledger.csv", ledger, "giddh")]))["warnings"][0]
+        T.reconcile([{**a, "role": "giddh"}, {**b, "role": "gov"}], {}, {}, None, tds_giddh.fetch)
 
 
 # ------------------------------------------------------------------------------------------------ through the API
@@ -167,40 +195,71 @@ def send(client, *fs):  # noqa: F811
     return client.post("/api/tds", data={"meta": json.dumps({"roles": [x["role"] for x in fs]})}, files=[("files", (x["name"], x["data"])) for x in fs])
 
 
-def test_api_two_files_to_a_sheet(client):  # noqa: F811
+def test_api_two_files_against_the_books(client, books):  # noqa: F811
+    books()
     i = send(client, *two()).json()["id"]
     d = client.get(f"/api/tds/{i}").json()
     P = d["result"]["report"]
-    assert d["status"] == "done" and d["seconds"] < 5 and P["ai"] is False and [(x["label"], x["rows"], x["lines"]) for x in P["read"]] == [("Government 26AS", 6, 8), ("Giddh TDS working sheet", 6, 0)]
-    assert d["summary"]["tax"] == d["summary"]["giddh"] == d["summary"]["final"] == 421075 and P["entries"][-1] == {"date": "2026-09-30", "particulars": "DELTA LABS LLP (delta)", "debit": 0, "credit": 4000, "balance": "4210.75 Dr."}
+    assert d["status"] == "done" and d["result"]["kind"] == "books" and d["summary"]["tax"] == 421075 and d["summary"]["books"] == 2108050 and P["difference"] == -1686975
+    assert P["books"]["account"] == "TDS RECEIVABLE 2026-27" and P["books"]["entries"] == 3 and P["sheet"][-1]["balance"] == T.side(P["closing"])
     r = client.get(f"/api/tds/{i}/report.xlsx")
     assert r.status_code == 200 and 'filename="TDS_Receivable_2026-27.xlsx"' in r.headers["content-disposition"]
     ws = load_workbook(io.BytesIO(r.content))["Ledger"]
-    assert [ws.cell(n, 2).value for n in range(13, 19)] == [e["particulars"] for e in P["entries"]]
-    assert [x["id"] for x in client.get("/api/tds").json()] == [i]
+    assert [ws.cell(n, 2).value for n in range(13, 13 + len(P["sheet"]))] == [e["particulars"] for e in P["sheet"]]
+
+
+def test_api_without_giddh_gives_the_reason_and_can_be_tried_again(client, books):  # noqa: F811
+    books(connected=False)
+    i = send(client, *two()).json()["id"]
+    d = client.get(f"/api/tds/{i}").json()
+    assert d["status"] == "failed" and d["retry"] and "Giddh is not connected" in d["error"] and d["result"] is None and d["summary"] is None
+    books()
+    assert client.post(f"/api/tds/{i}/settings", json={}).status_code == 200
+    d = client.get(f"/api/tds/{i}").json()
+    assert d["status"] == "done" and not d["retry"] and d["error"] is None and d["summary"]["books"] == 2108050
+
+
+def test_api_a_decision_is_applied_and_the_books_are_read_again(client, books):  # noqa: F811
+    books(booked=[*BOOKED, ("31-10-2026", "Echo Media Pvt Ltd", "echo", 700)])
+    i = send(client, *two()).json()["id"]
+    T1 = client.get(f"/api/tds/{i}").json()["result"]["reviews"]["timing"]
+    assert [(t["deductor"], t["decision"]) for t in T1] == [("ECHO MEDIA PRIVATE LIMITED", "")]
+    assert client.post(f"/api/tds/{i}/decisions", json={"timing": {T1[0]["key"]: "includes"}}).status_code == 200
+    d = client.get(f"/api/tds/{i}").json()
+    assert d["status"] == "done" and d["result"]["reviews"]["timing"][0]["decision"] == "includes" and d["summary"]["to_confirm"] == 0
+
+
+def test_api_a_result_of_only_the_two_uploads_still_opens_and_can_be_reconciled(client, books):  # noqa: F811
+    old = {"kind": "receivable", "status": "done", "tables": [], "head": {"company": "ACME CONSULTING LLP", "year": "2026-27", "from": "2026-04-01", "to": "2026-06-30"}, "differences": [], "flags": [], "checks": [], "nil": [], "no_user": [],
+           "groups": {k: {"count": 0, "gov": 0, "giddh": 0} for k in tdsreceivable.LABELS}, "entries": [{"date": "2026-06-30", "particulars": "CHARLIE TRADERS", "party": "CHARLIE TRADERS", "tan": "", "user": "", "debit": 30000, "credit": 0, "balance": 30000}],
+           "totals": {"gov": 30000, "giddh": 30000, "difference": 0, "gov_parties": 1, "giddh_parties": 1, "differ": 0, "debit": 30000, "credit": 0, "closing": 30000}}
+    tds = importlib.import_module("app.tds")
+    doc = tds.create("Q1", "admin", [(x["data"], {"name": x["name"], "ext": x["name"][-4:], "role": x["role"], "url": None}) for x in two()], {})
+    tds.put_json(f"tds/{doc['id']}/result.json", old)
+    tds.update(doc["id"], status="done", has_result=True, summary={"tax": 30000, "giddh": 30000, "final": 30000, "difference": 0, "checks_ok": True, "sheets_differ": 0, "to_confirm": 0})
+    d = client.get(f"/api/tds/{doc['id']}").json()
+    assert d["result"]["kind"] == "receivable" and d["result"]["report"]["entries"][0]["balance"] == "300.00 Dr."
+    ws = load_workbook(io.BytesIO(client.get(f"/api/tds/{doc['id']}/report.xlsx").content)).active
+    assert ws["C15"].value is None and ws["C16"].value == "300.00 Dr."
+    books()
+    client.post(f"/api/tds/{doc['id']}/settings", json={})
+    assert client.get(f"/api/tds/{doc['id']}").json()["result"]["kind"] == "books"
 
 
 def test_api_needs_exactly_the_two_files(client):  # noqa: F811
-    gov, giddh = two()
+    gov, work = two()
     book = f("ledger.csv", b"Date,Particulars,Debit\n30-06-2026,Alpha,5\n", "books")
-    for fs, text in (((gov,), "Add the Giddh TDS working sheet."), ((giddh,), "Add the Government 26AS."), ((gov, giddh, book), "Only two files are needed"), ((gov, giddh, giddh), "Only two files are needed"),
-                     ((gov, {**gov, "role": "giddh"}), "The same file is in two fields")):
+    for fs, text in (((gov,), "Add the Giddh TDS working sheet."), ((work,), "Add the Government 26AS."), ((gov, work, book), "Only two files are needed"), ((gov, {**gov, "role": "giddh"}), "The same file is in two fields")):
         r = send(client, *fs)
         assert r.status_code == 400 and text in r.json()["detail"], r.text
 
 
-@pytest.mark.parametrize("slot,label", [("gov", "Government 26AS"), ("giddh", "Giddh TDS working sheet")])
-def test_api_an_unreadable_sheet_is_named(client, slot, label):  # noqa: F811
-    d = client.get(f"/api/tds/{send(client, *[{**x, 'data': b'alpha,beta', 'name': 'odd.csv'} if x['role'] == slot else x for x in two()]).json()['id']}").json()
-    assert (d["status"] == "needs_columns" and d["result"]["missing"] == [f"any TDS amounts in the {label} (odd.csv)"]) or "odd.csv" in (d["error"] or "")
-
-
-def test_api_choosing_the_columns_of_a_sheet(client):  # noqa: F811
+def test_api_choosing_the_columns_of_a_sheet(client, books):  # noqa: F811
+    books()
     odd = csv("Aaa,Bbb,Ccc", *(",".join([x.split(",")[0], x.split(",")[2], x.split(",")[4]]) for x in GIDDH[1:]))
     i = send(client, two()[0], f("odd.csv", odd, "giddh")).json()["id"]
     d = client.get(f"/api/tds/{i}").json()
-    assert d["status"] == "needs_columns"
+    assert d["status"] == "needs_columns" and d["result"]["missing"] == ["any TDS amounts in the Giddh TDS working sheet (odd.csv)"]
     t = next(x for x in d["result"]["tables"] if x["file"] == "odd.csv")
-    assert client.post(f"/api/tds/{i}/settings", json={"setup": {t["id"]: {"role": "tax_statement", "cols": {"party": 1, "user": 2, "tax": 3}}}}).status_code == 200
-    d = client.get(f"/api/tds/{i}").json()
-    assert d["status"] == "done" and d["result"]["report"]["differences"] == [] and d["result"]["report"]["no_user"] == ["CHARLIE TRADERS"]
+    client.post(f"/api/tds/{i}/settings", json={"setup": {t["id"]: {"role": "tax_statement", "cols": {"party": 1, "user": 2, "tax": 3}}}})
+    assert client.get(f"/api/tds/{i}").json()["status"] == "done"

@@ -14,9 +14,9 @@ A web app for Walkover's accounts team. It answers three questions and handles b
   year) is available for checking.
 - **Payment check.** Walkover's ledger only: each invoice against the payment received for it, at 2% or 10% TDS
   or in full, with Remaining filled in.
-- **TDS Reconciliation.** Upload two files (Government Form 26AS and the Giddh TDS working sheet) and click Reconcile; there is
-  nothing else to fill in. The two are compared deductor by deductor, never added, and the download is a TDS receivable ledger in the
-  layout of a Giddh ledger export. Records saved earlier with a ledger as a third file still open.
+- **TDS Reconciliation.** Upload two files (Government Form 26AS and the Giddh TDS working sheet) and click Reconcile. The booked
+  TDS is read from Giddh, which is connected in Billing settings, and compared with the 26AS party by party. The download is the
+  reconciled TDS receivable ledger in the layout of a Giddh export. Nothing is posted in Giddh. Older records still open.
 - **Billing.** Payment link and invoice requests that the sales team sends by email. See [Billing](#billing).
 
 **How it works, in one line.** The file is read by rules first (AI only when the reading is in doubt). Every amount
@@ -207,7 +207,9 @@ Embarko runs `python main.py` (binds `0.0.0.0:$PORT`) with dependencies from `re
 | `recon/paycheck.py` | Payment check (registers and ledgers) |
 | `app/tds.py` | TDS reconciliations: stored like payment checks (kind `tds` in the checks collection), so no new table or setting is needed |
 | `recon/tdsreco_read.py`, `recon/tdsreco.py`, `recon/tdsreco_excel.py` | TDS reconciliation: read sheets and find tables; match and balance; the workbook |
-| `recon/tdsreceivable.py` | The two-file flow of the page: compares the sheets and writes the TDS receivable ledger |
+| `recon/tdsbooks.py` | The two uploads against the books: reconciles and writes the TDS receivable sheet |
+| `app/tds_giddh.py` | Reads the TDS receivable ledger from Giddh (read only) and checks it against its closing balance |
+| `recon/tdsreceivable.py` | The layout of a Giddh ledger export; also opens results of the earlier two-file version |
 | `recon/tdsreco_ai.py` | Optional AI for TDS (unfamiliar headings, brand names), direct to Anthropic with `ANTHROPIC_API_KEY`; never viaSocket. Without the key the user picks columns and names |
 | `main.py`, `deploy/embarko_deploy.sh` | Hosting entry point and deploy script |
 

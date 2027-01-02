@@ -222,7 +222,7 @@ function renderSidebar(active) {
   $side.innerHTML = active === null ? "" :
     item("recon", "#/", "Two-party reconciliation", "Walkover's ledger against the counterparty's")
     + item("pay", "#/payments", "Payment check", "Walkover's ledger only: each invoice against the payment received")
-    + item("tds", "#/tds", "TDS Reconciliation", "Form 26AS and Giddh sheet to TDS receivable sheet")
+    + item("tds", "#/tds", "TDS Reconciliation", "Form 26AS against the TDS booked in Giddh")
     + (ME && (ME.user.is_admin || ME.user.billing) ? item("bill", "#/billing", "Billing", "Payment link and invoice requests from sales") : "");
 }
 function statusBadge(s) {
@@ -801,7 +801,7 @@ function tdsBadge(d) {
 async function renderTdsHome() {
   const slots = {};                                      // role -> File
   $app.innerHTML = `<h1>TDS Reconciliation</h1>
-  <p class="muted">Upload the two sheets and click Reconcile. You get the TDS receivable sheet to download. Excel or CSV.</p>
+  <p class="muted">Upload the two sheets and click Reconcile. The booked TDS entries are read from Giddh, and you get the reconciled TDS receivable sheet to download. Excel or CSV.</p>
   <div class="panel">
     <form id="tdsform">
       ${TDS_SLOTS.map(([k, title], i) => `<div class="slot" data-slot="${k}"><div class="slothead"><label for="tf-${k}">${i + 1}. ${title}</label><span class="badge grey" data-state></span></div>
@@ -848,9 +848,9 @@ async function renderTdsHome() {
     if (!list.length) { el.textContent = "No TDS reconciliations yet."; return; }
     el.classList.remove("muted");
     const money = (d, k) => d.summary && d.summary[k] != null ? rupees(d.summary[k]) : "";
-    el.innerHTML = `<div style="overflow-x:auto"><table><thead><tr><th>Started</th><th>Files</th><th>By</th><th>Result</th><th class="num">Government</th><th class="num">Giddh</th><th class="num">TDS receivable</th></tr></thead><tbody>
+    el.innerHTML = `<div style="overflow-x:auto"><table><thead><tr><th>Started</th><th>Files</th><th>By</th><th>Result</th><th class="num">Government</th><th class="num">Booked</th><th class="num">TDS receivable</th></tr></thead><tbody>
       ${list.map(d => `<tr><td><a href="#/tds/${esc(d.id)}">${esc((d.created_at || "").slice(0, 16).replace("T", " "))}</a></td><td class="small">${d.files.map(f => esc(f.name)).join("<br>")}</td>
-        <td class="small">${esc(d.created_by)}</td><td>${tdsBadge(d)}</td><td class="num">${money(d, "tax")}</td><td class="num">${money(d, "giddh")}</td><td class="num">${money(d, "final")}</td></tr>`).join("")}</tbody></table></div>`;
+        <td class="small">${esc(d.created_by)}</td><td>${tdsBadge(d)}</td><td class="num">${money(d, "tax")}</td><td class="num">${money(d, "books")}</td><td class="num">${money(d, "final")}</td></tr>`).join("")}</tbody></table></div>`;
   } catch (e) { /* handled */ }
 }
 
@@ -867,28 +867,28 @@ async function renderTds(id) {
   let d;
   try { d = await tdsApi(`/api/tds/${id}`, 30); } catch (e) { if (e.message !== "signin") $app.innerHTML = `<div class="error">${esc(e.message)} <a href="#/tds">Back to TDS Reconciliation</a></div>`; return; }
   if (location.hash !== `#/tds/${id}`) return;           // the user moved on while it loaded
-  const R = d.result, done = R && R.status === "done" && d.status === "done", two = R && R.kind === "receivable";
+  const R = d.result, done = R && R.status === "done" && d.status === "done", two = R && R.kind === "receivable", books = R && R.kind === "books";
   let html = `<div class="row"><div><a href="#/tds">← TDS Reconciliation</a><h1>TDS Reconciliation result</h1>
       <div class="muted small">${d.files.map(f => esc(f.name)).join(" · ")} · started ${esc((d.created_at || "").slice(0, 16).replace("T", " "))} by ${esc(d.created_by)}</div></div>
-      <div class="spacer"></div>${done ? `<a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">${two ? "Download TDS receivable sheet" : "Download Excel report"}</a>` : tdsBadge(d)}</div><div style="margin-top:16px"></div>`;
+      <div class="spacer"></div>${done ? `<a class="btn" href="/api/tds/${esc(d.id)}/report.xlsx">${two || books ? "Download TDS receivable sheet" : "Download Excel report"}</a>` : tdsBadge(d)}</div><div style="margin-top:16px"></div>`;
   if (d.status === "working") {
     if (TDS_WAIT.id !== id) { TDS_WAIT.id = id; TDS_WAIT.from = Date.now(); }
     const s = Math.round((Date.now() - TDS_WAIT.from) / 1000);
     if (s > 300) { TDS_WAIT.id = ""; $app.innerHTML = html + '<div class="error">This is taking too long. <a href="#/tds">Upload the files again</a>.</div>'; return; }
-    $app.innerHTML = html + `<div class="panel"><span class="spinner"></span>Reading the files and matching every entry… ${s} s</div>`;
+    $app.innerHTML = html + `<div class="panel"><span class="spinner"></span>Reading the files and the booked entries, and matching them… ${s} s</div>`;
     pollTimer = setTimeout(() => renderTds(id), 1200);
     return;
   }
   TDS_WAIT.id = "";
-  if (d.error) html += `<div class="error">${esc(d.error)} <a href="#/tds">Upload the files again</a></div>`;
+  if (d.error) html += `<div class="error">${esc(d.error)} ${d.retry ? "" : '<a href="#/tds">Upload the files again</a>'}</div>${d.retry ? `<div class="row"><button id="tagain">Try again</button><span class="muted small">Your files are kept. Nothing has to be uploaded again.</span><span id="tamsg"></span></div>` : ""}`;
   else if (R && R.status === "needs_columns") {
     html += `<div class="info">Could not find ${R.missing.map(esc).join(" and ")}. Say what each sheet is and which column holds what, then read it again.</div>${tdsSheets(d)}`;
-  } else if (done) html += two ? tdsReceivable(d) : tdsResult(d);
+  } else if (done) html += two ? tdsReceivable(d) : tdsResult(d, books);
   $app.innerHTML = html;
   bindTds(d);
 }
 
-// The result of the two uploads. Every figure is prepared by the server (recon/tdsreceivable.py).
+// A result saved when only the two uploads were compared: it says nothing about the books.
 function tdsReceivable(d) {
   const P = d.result.report, t = P.totals, c = P.checks, n = (x, one, many) => `${x} ${x === 1 ? one : many}`;
   const tile = (label, v, sub, cls = "") => `<div class="tile ${cls}"><div class="k">${label}</div><div class="v">${rupees(v)}</div><div class="small">${sub}</div></div>`;
@@ -899,6 +899,8 @@ function tdsReceivable(d) {
     P.undated ? "<strong>Some amounts have no date</strong> in the two sheets, so their Date is left blank." : "",
     ...P.notes.map(x => `<strong>${esc(x.kind)}: ${n(x.count, "deductor", "deductors")}, ${rupees(x.amount)}.</strong> ${esc(x.detail)}`)].filter(Boolean);
   return `
+  <div class="error"><strong>This is not a reconciliation with the books.</strong> It compared only the two uploads, which hold the same amounts. The booked entries were not read.
+    <div class="row" style="margin-top:8px"><button id="tagain">Reconcile with the books in Giddh</button><span id="tamsg"></span></div></div>
   ${c.ok ? "" : `<div class="error"><strong>The figures do not add up. Do not rely on this result.</strong> ${c.failed.map(f => `${esc(f.check)} (${esc(f.where)}): ${rupees(f.a)} against ${rupees(f.b)}`).join("; ")}</div>`}
   ${P.warnings.map(w => `<div class="error">${esc(w)}</div>`).join("")}
   <div class="tiles">
@@ -926,8 +928,9 @@ function tdsReceivable(d) {
     ${P.entries.length > TDS_ROWS ? `<p class="small muted">Showing ${TDS_ROWS} of ${P.entries.length} rows. The download has all of them.</p>` : ""}</div>`;
 }
 
-// Results saved before, when the TDS receivable ledger was a third upload. Prepared by the server (recon/tdsreco_report.py).
-function tdsResult(d) {
+// The 26AS against the books. books: read from Giddh (recon/tdsbooks.py); otherwise an older record with the ledger as a third upload.
+// Every figure is prepared by the server.
+function tdsResult(d, books) {
   const P = d.result.report, t = P.totals, c = P.checks;
   const tile = (label, v, sub, cls = "") => `<div class="tile ${cls}"><div class="k">${label}</div><div class="v">${v === null ? "Not uploaded" : rupees(v)}</div><div class="small">${sub}</div></div>`;
   const table = (head, rows, max = 320) => `<div class="scroll" style="max-height:${max}px"><table><thead><tr>${head}</tr></thead><tbody>${rows}</tbody></table></div>`;
@@ -938,28 +941,34 @@ function tdsResult(d) {
   ${P.warnings.map(w => `<div class="error">${esc(w)}</div>`).join("")}
   <div class="tiles">
     ${tile("TDS as per Government Portal", t.gov, `${t.gov_parties} deductors`)}
-    ${tile("TDS as per Giddh", t.giddh, t.giddh === null ? "No cross-check was done" : t.sheets_differ ? `${t.sheets_differ} deductor${t.sheets_differ === 1 ? " differs" : "s differ"} from Government` : "Agrees with Government", t.sheets_differ ? "warn" : "")}
-    ${tile("TDS booked in the ledger", t.ledger, "TDS Receivable balance")}
+    ${books ? "" : tile("TDS as per Giddh", t.giddh, t.giddh === null ? "No cross-check was done" : t.sheets_differ ? `${t.sheets_differ} deductor${t.sheets_differ === 1 ? " differs" : "s differ"} from Government` : "Agrees with Government", t.sheets_differ ? "warn" : "")}
+    ${books ? tile("TDS booked in Giddh", t.ledger, `${P.books.entries} entries in ${esc(P.books.account)}`) + tile("Difference", P.difference, "Government less booked", P.difference ? "warn" : "ok")
+      : tile("TDS booked in the ledger", t.ledger, "TDS Receivable balance")}
   </div>
   <div class="tile final ${t.provisional ? "warn" : "ok"}"><div class="k">Final reconciled TDS receivable${t.provisional ? " (provisional)" : ""}</div><div class="v">${rupees(t.final)}</div>
-    <div>Ledger ${rupees(t.ledger)} + to book ${rupees(t.book)} − to reverse ${rupees(t.reverse)}.${t.hold ? ` Includes ${rupees(t.hold)} on hold: booked, but not supported by the 26AS.` : ""} ${t.provisional ? `${t.to_confirm} uncertain item${t.to_confirm === 1 ? " is" : "s are"} flagged below, not assumed.` : "Nothing is left to confirm. An accountant should still approve the entries."}</div></div>
+    <div>${books ? "Booked" : "Ledger"} ${rupees(t.ledger)} + to book ${rupees(t.book)} − to reverse ${rupees(t.reverse)}.${t.hold ? ` Includes ${rupees(t.hold)} on hold: booked, but not supported by the 26AS.` : ""} ${t.provisional ? `${t.to_confirm} uncertain item${t.to_confirm === 1 ? " is" : "s are"} flagged below, not assumed.` : "Nothing is left to confirm. An accountant should still approve the entries."}</div></div>
   <div class="panel" id="tdsdiff"><h2>Differences</h2>
     <div style="overflow-x:auto"><table><thead><tr><th>Difference</th><th class="num">Count</th><th class="num">Amount</th><th>Meaning</th></tr></thead><tbody>
     ${P.items.map(x => `<tr class="${x.count ? "" : "muted"}"><td class="wrap">${esc(x.label)}</td><td class="num">${x.count}</td><td class="num">${rupees(x.amount)}</td><td class="wrap small">${esc(x.note)}</td></tr>`).join("")}</tbody></table></div>
-    <p class="small muted" id="tdsread">Read: ${P.read.map(f => `${esc(f.label)}, ${f.rows} row${f.rows === 1 ? "" : "s"}${f.lines ? ` (${f.lines} transactions)` : ""}`).join("; ")}.${d.seconds != null ? ` Processed in ${d.seconds} seconds. ${P.ai ? "AI helped to read a sheet with unfamiliar headings." : "No AI was used."}` : ""}</p>
+    <p class="small muted" id="tdsread">Read: ${P.read.map(f => `${esc(f.label)}, ${f.rows} row${f.rows === 1 ? "" : "s"}${f.lines ? ` (${f.lines} transactions)` : ""}`).join("; ")}.${d.seconds != null ? ` Processed in ${d.seconds} seconds. ${P.ai ? "AI helped to read a sheet with unfamiliar headings." : "No AI was used."}` : ""}
+      ${books ? `Books: ${esc(P.books.company)}, ${esc(P.books.account)}, ${dmy(P.books.from)} to ${dmy(P.books.to)}, read from Giddh on ${esc(P.books.read_at)}. Nothing was changed there.` : ""}</p>
     <p class="small muted">${P.period.to ? `The 26AS covers up to ${dmy(P.period.to)}, from ${esc(P.period.from)}.` : "The sheets are not dated, so all entries are compared."}
       ${c.ok ? `The figures add up (${c.passed} of ${c.total} checks). That does not prove that dates, party names or invoices are right.` : ""} Expected TDS is not checked: ${esc(P.expected)}</p></div>
   <div class="panel" id="tdsmismatch"><h2>Party-wise mismatches (${P.mismatches.length})</h2>
-    ${P.mismatches.length ? table('<th>Party</th><th>Reason</th><th class="num">Government</th><th class="num">Giddh</th><th class="num">Ledger</th><th class="num">Ledger less Government</th><th>Remark</th>',
+    ${P.mismatches.length ? table(`<th>Party</th><th>Reason</th><th class="num">Government</th>${books ? '<th class="num">Booked</th><th class="num">Booked less Government</th>' : '<th class="num">Giddh</th><th class="num">Ledger</th><th class="num">Ledger less Government</th>'}<th>Remark</th>`,
       P.mismatches.slice(0, TDS_ROWS).map(x => `<tr><td class="wrap">${esc(x.party)}<div class="small muted">${esc(x.tan)}</div></td><td><span class="badge ${["timing", "name", "sheets"].includes(x.group) ? "amber" : "red"}">${esc(P.groups[x.group])}</span></td>
-        <td class="num">${rupees(x.gov)}</td><td class="num">${t.giddh === null ? "" : rupees(x.giddh)}</td><td class="num">${rupees(x.booked)}</td><td class="num">${rupees(x.diff)}</td><td class="wrap small" style="min-width:240px">${esc(x.note)}</td></tr>`).join(""), 460)
+        <td class="num">${rupees(x.gov)}</td>${books ? "" : `<td class="num">${t.giddh === null ? "" : rupees(x.giddh)}</td>`}<td class="num">${rupees(x.booked)}</td><td class="num">${rupees(x.diff)}</td><td class="wrap small" style="min-width:240px">${esc(x.note)}</td></tr>`).join(""), 460)
       + (P.mismatches.length > TDS_ROWS ? `<p class="small muted">Showing ${TDS_ROWS} of ${P.mismatches.length}. The Excel report has all of them.</p>` : "") : '<p class="muted">Every party agrees.</p>'}</div>
   ${tdsReviews(d.result)}
   <div class="panel"><h2>Duplicate entries (${P.duplicates.length})</h2>${P.duplicates.length ? table(LIST, P.duplicates.map(listed).join("")) : '<p class="muted">No duplicate entries found.</p>'}</div>
   <div class="panel"><h2>Timing differences: waiting for the next 26AS (${P.waiting.length})</h2>
     ${P.waiting.length ? table('<th>Party</th><th class="num">Amount</th><th>Ledger entries</th>', P.waiting.map(x => `<tr><td class="wrap">${esc(x.party)}<div class="small muted">${esc(x.tan)}</div></td><td class="num">${rupees(x.amount)}</td>
         <td class="wrap small">${x.dates.slice(0, 6).map(e => `Row ${e[0]}, ${dmy(e[1])}: ${rupees(e[2])}`).join("; ")}</td></tr>`).join("")) : '<p class="muted">None.</p>'}</div>
-  ${P.other.length ? `<details class="panel"><summary><strong>Other points to check (${P.other.length})</strong></summary>${table(LIST, P.other.map(listed).join(""))}</details>` : ""}`;
+  ${P.other.length ? `<details class="panel"><summary><strong>Other points to check (${P.other.length})</strong></summary>${table(LIST, P.other.map(listed).join(""))}</details>` : ""}
+  ${books ? `<details class="panel" id="tdsledger"><summary><strong>TDS receivable sheet ${esc(P.year)}: ${P.books.entries} booked and ${P.suggested} suggested entries</strong></summary>
+    <p class="small muted">The download has the same rows. Suggested entries are not in Giddh. Check each one before it is posted.</p>
+    ${table('<th>Date</th><th>Particulars</th><th class="num">Debit</th><th class="num">Credit</th><th class="num">Balance</th>', P.sheet.slice(0, TDS_ROWS).map(e => `<tr><td>${dmy(e.date)}</td><td class="wrap">${esc(e.particulars)}</td><td class="num">${e.debit ? rupees(e.debit) : ""}</td><td class="num">${e.credit ? rupees(e.credit) : ""}</td><td class="num">${esc(e.balance)}</td></tr>`).join(""), 460)}
+    ${P.sheet.length > TDS_ROWS ? `<p class="small muted">Showing ${TDS_ROWS} of ${P.sheet.length} rows. The download has all of them.</p>` : ""}</details>` : ""}`;
 }
 
 // What only an accountant can decide. Nothing here is applied until it is answered and saved.
@@ -1007,6 +1016,8 @@ function bindTds(d) {
     try { await jpost(`/api/tds/${d.id}/settings`, body); renderTds(d.id); }
     catch (e) { if (e.message !== "signin") msg.innerHTML = `<span class="neg">${esc(e.message)}</span>`; }
   };
+  const again = document.getElementById("tagain");
+  if (again) again.onclick = () => { again.disabled = true; send({}, document.getElementById("tamsg")); };
   const decide = document.getElementById("tdecide"), picks = [...document.querySelectorAll("[data-review]")], changed = () => picks.filter(s => s.value !== s.dataset.was);
   picks.forEach(s => s.onchange = () => { const c = changed().length; decide.disabled = !c; document.getElementById("tdmsg").textContent = c ? `${c} change${c === 1 ? "" : "s"} not saved yet` : ""; });
   if (decide) decide.onclick = async () => {
