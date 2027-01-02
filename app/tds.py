@@ -1,5 +1,5 @@
-"""TDS reconciliations: the Government 26AS and the Giddh sheet, and the TDS receivable sheet made from them (recon/tdsreceivable.py).
-Records from before, with a TDS receivable ledger as a third file, still open and run as they did (recon/tdsreco.py).
+"""TDS reconciliations: the two uploads (Government 26AS and Giddh working sheet) against the entries booked in Giddh (recon/tdsbooks.py).
+Records from before still open: those that compared only the two uploads, and those with a ledger as a third file (recon/tdsreco.py).
 
 Kept like payment checks: a small document in the "checks" collection (kind "tds"), with the uploads and the result
 as blobs, so no new table or setting is needed. The Excel workbook is rebuilt from the saved result on download.
@@ -12,14 +12,16 @@ import threading
 import time
 import traceback
 import uuid
+from functools import partial
 from typing import Optional
 
-from recon import tdsreceivable, tdsreco
+from recon import tdsbooks, tdsreceivable, tdsreco
 from recon.tdsreco_ai import assistant
 from recon.tdsreco_excel import REVIEW_NOTE, build_workbook, review_items
 from recon.tdsreco_read import UnreadableFile
 from recon.tdsreco_report import report
 
+from . import tds_giddh
 from .store import get_json, get_store, put_json
 
 COLL = "checks"
@@ -79,7 +81,7 @@ def update(tds_id: str, **fields) -> dict:
 
 
 def public(doc: dict) -> dict:
-    return {**{k: doc.get(k) for k in ("id", "name", "status", "created_at", "created_by", "error", "summary", "seconds")},
+    return {**{k: doc.get(k) for k in ("id", "name", "status", "created_at", "created_by", "error", "retry", "summary", "seconds")},
             "files": [{k: f.get(k) for k in ("name", "role", "url")} for f in doc.get("files") or []]}
 
 
@@ -96,13 +98,13 @@ def two_sheets(files: list[dict]) -> bool:
 
 def _work(files: list[dict], rules, setup) -> dict:
     """Rules only. AI is asked once, and only when a sheet could not be read at all (and a key is set)."""
-    reconcile = tdsreceivable.reconcile if two_sheets(files) else tdsreco.reconcile
-    res = reconcile(files, rules, setup)
+    reconcile = partial(tdsbooks.reconcile, fetch=tds_giddh.fetch) if two_sheets(files) else tdsreco.reconcile
+    res = reconcile(files, rules, setup, None)
     helper = assistant() if res["status"] == "needs_columns" else None
     if helper:
         try:
             return {**reconcile(files, rules, setup, helper), "ai": True}
-        except UnreadableFile:
+        except (UnreadableFile, tds_giddh.NoBooks):
             raise
         except Exception:                      # no answer, or a slow one: the user picks the columns instead
             traceback.print_exc()
@@ -148,19 +150,18 @@ def run(tds_id: str) -> None:
         finally:
             _one_at_a_time.release()
         summary = None
-        if res["status"] == "done" and res.get("kind") == "receivable":
-            t = res["totals"]
-            summary = {"tax": t["gov"], "giddh": t["giddh"], "final": t["closing"], "difference": 0, "checks_ok": all(c["ok"] for c in res["checks"]), "sheets_differ": t["differ"], "to_confirm": 0}
-        elif res["status"] == "done":
+        if res["status"] == "done":
             t = res["totals"]
             summary = {"books": t["books"], "tax": t["tax"], "difference": t["difference"], "checks_ok": all(c["ok"] for c in res["checks"]),
                        "cutoff_ok": not any(f["kind"] == "Check the cutoff date" for f in res["flags"]), "final": t["adjusted"], "sheets_differ": (res["cross"] or {}).get("differ", 0),
                        "giddh": (res["cross"] or {}).get("giddh"),
                        "to_confirm": sum(1 for k in ("parties", "timing") for r in res["reviews"][k] if not r["decision"]),
                        "open": sum(c["parties"] for k, c in res["counts"].items() if not k.startswith("Matched"))}
-        update(tds_id, status=res["status"], error=None, has_result=True, summary=summary, seconds=seconds)
+        update(tds_id, status=res["status"], error=None, retry=False, has_result=True, summary=summary, seconds=seconds)
+    except tds_giddh.NoBooks as exc:           # the files are fine and stay stored: "Try again" is enough
+        update(tds_id, status="failed", error=str(exc), retry=True, summary=None)
     except (UnreadableFile, TimeoutError) as exc:
-        update(tds_id, status="failed", error=str(exc))
+        update(tds_id, status="failed", error=str(exc), retry=False, summary=None)
     except Exception as exc:                   # surfaced to the user, with the cause
         update(tds_id, status="failed", error=f"The TDS reconciliation failed: {exc}")
         traceback.print_exc()
@@ -205,12 +206,13 @@ def view(doc: dict) -> dict:
         if res["status"] == "done":
             out["result"]["report"] = tdsreceivable.report(res)
     elif res:
-        keep = ("status", "missing", "tables", "covered_to", "covered_by", "sources", "cross", "totals", "counts", "adjustments", "flags", "checks",
+        keep = ("kind", "status", "missing", "tables", "covered_to", "covered_by", "sources", "cross", "totals", "counts", "adjustments", "flags", "checks",
                 "reviews", "expected_tds", "unplaced", "unknown_pairs")
         out["result"] = {k: res[k] for k in keep if k in res}
         cols = ("status", "party", "tan", "ledger", "tax", "in_period", "later", "matched", "timing", "only_books", "excess", "only_tax", "short", "confirm_books", "confirm_tax", "alias_books", "alias_tax", "note")
         if res["status"] == "done":
-            out["result"].update(review_items=review_items(res), review_note=REVIEW_NOTE, report=report(res))
+            books = res.get("kind") == "books"
+            out["result"].update(review_items=review_items(res), review_note=REVIEW_NOTE, report=(tdsbooks.report if books else report)(res))
             if res.get("cross"):
                 out["result"]["cross"] = {k: v for k, v in res["cross"].items() if k != "by"}
         out["result"]["lines"] = [{k: x[k] for k in cols} for x in res.get("lines", [])]
@@ -224,5 +226,7 @@ def workbook(doc: dict) -> tuple[bytes, str]:
         raise FileNotFoundError("the result is no longer stored")
     if res.get("kind") == "receivable":
         return tdsreceivable.workbook(res), tdsreceivable.filename(res)
+    if res.get("kind") == "books":
+        return tdsbooks.workbook(res), tdsbooks.filename(res)
     fname = re.sub(r"[^A-Za-z0-9]+", "_", doc.get("name") or "").strip("_") or "result"
     return build_workbook(res), f"TDS_Reconciliation_{fname}.xlsx"

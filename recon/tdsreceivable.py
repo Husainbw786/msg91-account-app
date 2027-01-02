@@ -1,13 +1,7 @@
-"""The TDS receivable ledger, made from two sheets: the Government Form 26AS and the Giddh TDS working sheet.
+"""The TDS receivable sheet in the layout of a Giddh ledger export, cell for cell, and what it needs from the two uploads.
 
-  - Amounts come from the Government sheet. The Giddh sheet is compared with it, deductor by deductor, and never added.
-  - The Giddh sheet gives each deductor's username, so that Particulars reads "Name (username)".
-  - One row per deductor and quarter, dated the last day of the quarter of its 26AS transactions, in integer paise.
-  - Nothing is invented: a deductor without a username gets its name only, and one that is only in the Giddh sheet gets no row.
-
-reconcile() returns a JSON-ready result and workbook() writes it in the layout of a Giddh ledger export (one sheet, "Ledger").
-Reading the files and matching deductors (TAN first, then the same company name) are shared with recon/tdsreco.py.
-"""
+ledger_sheet() writes one sheet. recon/tdsbooks.py uses it for the reconciliation with the books. report() and workbook() are for
+results saved earlier, when only the two uploads were compared."""
 from __future__ import annotations
 
 import datetime as dt
@@ -19,8 +13,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font
 from openpyxl.worksheet.page import PageMargins
 
-from .tdsreco import SLOTS, _flags, _quarter_end, load, match_parties, name_key, same_company
-from .tdsreco_read import UnreadableFile
+from .tdsreco import SLOTS, name_key, same_company
 
 FIELDS = ("gov", "giddh")
 AGREE, DIFFER, ONLY_GOV, ONLY_GIDDH = "agree", "differ", "only_gov", "only_giddh"
@@ -80,85 +73,9 @@ def _username(rec: dict):
     return find
 
 
-# ------------------------------------------------------------------------------------------------ reconcile
-def reconcile(files: list[dict], rules: Optional[dict] = None, setup: Optional[dict] = None, assist: Any = None) -> dict:
-    """files: [{name, data (bytes), role ('gov' or 'giddh')}]. rules is not used: there is nothing to set.
-    status 'needs_columns' when one of the two sheets could not be recognised."""
-    read, rec = load(files, setup, assist)
-    out = {"kind": "receivable", "tables": rec["tables"]}
-    got = {x["slot"] for x in rec["tax"]}
-    missing = [f"any TDS amounts in the {SLOTS[f['role']]} ({f['name']})" for f in files if f["role"] not in got]
-    if missing:
-        return {**out, "status": "needs_columns", "missing": missing}
-    mine = {k: [x for x in rec["tax"] if x["slot"] == k] for k in FIELDS}
-    if any(x["user"] for x in mine["gov"]) and any(x["txns"] for x in mine["giddh"]) and not any(x["user"] for x in mine["giddh"]):
-        raise UnreadableFile("The two files look swapped: usernames are in the first and the 26AS transactions are in the second. Put each file in its own field and try again.")
-
-    m = match_parties({**rec, "books": []}, {"tolerance": 0})
-    parties, cross, username = m["parties"], m["cross"], _username(rec)
-    giddh = cross["by"]
-
-    # 1. compare, deductor by deductor
-    groups = {k: {"count": 0, "gov": 0, "giddh": 0} for k in LABELS}
-    differences = []
-    for k in dict.fromkeys([*parties, *giddh]):
-        a, b = parties.get(k), giddh.get(k)
-        gov, gid = a["tax"] if a else 0, b["tax"] if b else 0
-        kind = ONLY_GIDDH if not a else ONLY_GOV if not b else AGREE if gov == gid else DIFFER
-        g = groups[kind]
-        g["count"], g["gov"], g["giddh"] = g["count"] + 1, g["gov"] + gov, g["giddh"] + gid
-        if kind != AGREE:
-            differences.append({"kind": kind, "party": (a or b)["name"], "tan": (a or b)["tan"], "gov": gov, "giddh": gid, "diff": gov - gid})
-    differences.sort(key=lambda d: (list(LABELS).index(d["kind"]), -abs(d["diff"])))
-
-    # 2. the ledger rows: one per deductor and quarter, in the order of the Government sheet
-    entries, no_user, nil = [], [], []
-    for p in parties.values():
-        per_q: dict = {}
-        for t in p["txns"]:
-            q = _quarter_end(t["date"])
-            per_q[q] = per_q.get(q, 0) + t["tax"]
-        rest = p["tax"] - sum(per_q.values())
-        if rest:                                                   # no dated lines, or lines that do not add up to the deductor total
-            q = max(per_q) if per_q else m["covered_to"] or ""
-            per_q[q] = per_q.get(q, 0) + rest
-        user = username(p)
-        rows = [(q, v) for q, v in per_q.items() if v]
-        if not rows:
-            nil.append(p["name"])
-            continue
-        if not user:
-            no_user.append(p["name"])
-        for q, v in rows:
-            entries.append({"date": q, "party": p["name"], "tan": p["tan"], "user": user, "particulars": f"{p['name']} ({user})" if user else p["name"],
-                            "debit": max(v, 0), "credit": max(-v, 0)})
-    entries.sort(key=lambda e: e["date"] or "9999")                # stable: the Government order stays within a date
-    balance = 0
-    for e in entries:
-        balance += e["debit"] - e["credit"]
-        e["balance"] = balance
-    debit, credit = sum(e["debit"] for e in entries), sum(e["credit"] for e in entries)
-
-    # 3. the heading and the arithmetic
-    dates = [e["date"] for e in entries if e["date"]]
-    start, year = _years(min(dates), max(dates)) if dates else ("", "")
-    head = {"company": _company([s for r in read if r["role"] == "gov" for s in r["sheets"]]), "year": year, "from": start, "to": max(dates, default="")}
-    checks = [dict(c) for c in rec["controls"]] + [
-        {"check": "Rows of the receivable sheet add up to the Government total", "where": "Receivable sheet", "a": balance, "b": cross["gov"]},
-        {"check": "Every deductor of the Government sheet is counted once", "where": "Government 26AS", "a": sum(g["gov"] for g in groups.values()), "b": sum(x["tax"] for x in mine["gov"])},
-        {"check": "Every deductor of the Giddh sheet is compared once", "where": "Giddh TDS working sheet", "a": sum(g["giddh"] for g in groups.values()), "b": sum(x["tax"] for x in mine["giddh"])}]
-    for c in checks:
-        c["ok"] = abs(c["a"] - c["b"]) <= (100 if c in checks[:len(rec["controls"])] else 0)
-    flags: list = []
-    _flags(parties, [], {**m, "sheet_diffs": []}, flags, 0, None)
-    return {**out, "status": "done", "head": head, "entries": entries, "differences": differences, "groups": groups, "checks": checks, "flags": flags,
-            "no_user": no_user, "nil": nil,
-            "totals": {"gov": cross["gov"], "giddh": cross["giddh"], "difference": cross["gov"] - cross["giddh"], "gov_parties": cross["gov_parties"],
-                       "giddh_parties": cross["giddh_parties"], "differ": len(differences), "debit": debit, "credit": credit, "closing": balance}}
-
-
+# ------------------------------------------------------------------------------------------------ results saved before
 def report(R: dict) -> dict:
-    """What the page shows, worked out here so that the page only displays it."""
+    """What the page shows for a result saved when the page compared only the two uploads. New ones come from recon/tdsbooks.py."""
     rows: dict = {}
     for q in R["tables"]:
         if q["role"] == "tax_statement":
@@ -199,10 +116,21 @@ def filename(R: dict) -> str:
     return "_".join(filter(None, ["TDS_Receivable", re.sub(r"[^0-9A-Za-z-]+", "_", R["head"]["year"])])) + ".xlsx"
 
 
+def to_bytes(wb: Workbook) -> bytes:
+    b = io.BytesIO()
+    wb.save(b)
+    return b.getvalue()
+
+
 def workbook(R: dict) -> bytes:
-    """The layout of a Giddh ledger export, cell for cell: headings, order, widths, fonts, number formats and merged cells."""
     wb = Workbook()
-    ws = wb.active
+    ledger_sheet(wb.active, R["head"], R["entries"])
+    return to_bytes(wb)
+
+
+def ledger_sheet(ws, head: dict, rows: list[dict], opening: int = 0) -> int:
+    """The layout of a Giddh ledger export: headings, order, widths, fonts, number formats and merged cells.
+    rows: [{date, particulars, debit, credit}] in paise. Returns the closing balance, worked out from the rows."""
     ws.title = "Ledger"
     plain, bold = Font(name="Calibri", size=11), Font(name="Calibri", size=11, bold=True)
     right, wrap, date, money = Alignment(horizontal="right"), Alignment(wrap_text=True), "dd-mm-yyyy", "[>=10000000]##\\,##\\,##\\,##0.00;[>=100000] ##\\,##\\,##0.00;##,##0.00"
@@ -225,37 +153,37 @@ def workbook(R: dict) -> bytes:
         if align:
             c.alignment = align
 
-    put("A1", title(R["head"]), align=wrap, fmt="@")
+    put("A1", title(head), align=wrap, fmt="@")
     for c, v in zip("ABCDE", ("Date", "Particulars", "Debit", "Credit", "Balance")):
         put(f"{c}11", v, bold)
     put("A12", "Opening Balance", bold, right)
-    put("C12", side(0), bold, right)
-    n = 13
-    for e in R["entries"]:
+    put("C12", side(opening), bold, right)
+    n, balance = 13, opening
+    for e in rows:
+        balance += e["debit"] - e["credit"]
         put(f"A{n}", dt.datetime.fromisoformat(e["date"]) if e["date"] else None, fmt=date)
         put(f"B{n}", e["particulars"], align=wrap)
         put(f"C{n}", e["debit"] / 100 if e["debit"] else None)
         put(f"D{n}", e["credit"] / 100 if e["credit"] else None)
-        put(f"E{n}", side(e["balance"]))
+        put(f"E{n}", side(balance))
         n += 1
-    t = R["totals"]
+    debit, credit = sum(e["debit"] for e in rows), sum(e["credit"] for e in rows)
+
     def bare(ref: str, v: Any):                                    # the export gives these cells no style of their own
         ws[ref].value = v
         if isinstance(v, str):
             ws[ref].alignment = right
 
     bare(f"A{n}", "Total")
-    bare(f"C{n}", t["debit"] / 100)
-    bare(f"D{n}", t["credit"] / 100)
+    bare(f"C{n}", debit / 100)
+    bare(f"D{n}", credit / 100)
     put(f"A{n + 2}", "Closing Balance", bold, right)
-    put(f"C{n + 2}", side(t["closing"], True), bold, right)
+    put(f"C{n + 2}", side(balance, True), bold, right)
     bare(f"A{n + 4}", "Reckoning")
     for c in "CD":                                                 # both sides show debits plus closing balance, as in the Giddh export
-        bare(f"{c}{n + 4}", (t["debit"] + t["closing"]) / 100)
+        bare(f"{c}{n + 4}", (debit + balance) / 100)
     for r in (12, n + 2):
         ws.row_dimensions[r].font, ws.row_dimensions[r].alignment = bold, right
     for ref in ("A1:E9", "A10:E10", "A12:B12", "C12:E12", f"A{n}:B{n}", f"A{n + 1}:E{n + 1}", f"A{n + 2}:B{n + 2}", f"C{n + 2}:E{n + 2}", f"A{n + 3}:E{n + 3}", f"A{n + 4}:B{n + 4}"):
         ws.merge_cells(ref)
-    b = io.BytesIO()
-    wb.save(b)
-    return b.getvalue()
+    return balance

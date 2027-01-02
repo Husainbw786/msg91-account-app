@@ -465,21 +465,21 @@ never committed (keep them in `private-samples/`, which git ignores).
   ledgers in 8 formats; every outcome (2%, 10%, full, part payments, combined, short, unpaid, credit note).
 - Unit tests for each tier, the payment check, sign-in and the reading regressions from real files.
 
-## TDS Reconciliation (26AS and the Giddh sheet to the TDS receivable sheet)
+## TDS Reconciliation (26AS against the books in Giddh)
 
-Code: `recon/tdsreceivable.py`. The page has two required file fields and no other input. Reading and TAN matching are shared with the
-section below.
+Code: `recon/tdsbooks.py`, `app/tds_giddh.py`. The page has two required file fields and no other input.
 
-1. **Compare.** Deductor by deductor, by TAN, or by the same company name when a sheet has no TAN. Any difference is shown, even 0.01.
-2. **Amounts** are the Government's tax deducted. The Giddh sheet is never added. A deductor that is only in the Giddh sheet gets no row.
-3. **Rows.** One per deductor and quarter, dated the last day of the quarter of its 26AS transactions, as the accounts team books them. A
-   negative quarter goes in Credit. A deductor with no TDS gets no row. Undated amounts keep a blank Date.
-4. **Particulars** is `Name (username)`: the name in the 26AS, and the username in the Giddh sheet or its username list. Without one it is
-   the name only. A username is not taken from another TAN or from a different legal form (Limited / Private Limited).
-5. **Layout.** One sheet, "Ledger", the same as a Giddh ledger export: heading, columns, widths, fonts, merged cells, text balances with
-   "Dr." / "Cr.", Total, Closing Balance and Reckoning (debits plus closing balance on both sides, as in the export). The opening balance is
-   0.00, because the two sheets have none. Company and dates come from the statement.
-6. **Checks.** Printed totals, transaction lines against deductor totals, and rows against the Government total. A failed check is shown in red.
+1. **Why Giddh is read.** The Giddh working sheet repeats the 26AS amounts and adds usernames. Comparing the two uploads always gives zero and
+   proves nothing. What is booked is only in Giddh, so without it there is no result, only the reason and a "Try again" button.
+2. **Reading the books.** Through the connection made in Billing settings, with GET requests only. The company is the one whose name is the
+   "Name of Assessee" of the 26AS. The account is its "TDS RECEIVABLE" account of that financial year. If either is missing or not unique, the
+   page says so instead of choosing. The entries must add up to the debit total, credit total and closing balance that Giddh gives separately.
+3. **Comparing.** The ledger is written in the layout of its export and read by the engine described in the next section: matched, not booked,
+   not reported, excess, short, timing, names to confirm. The working sheet only links deductors to usernames.
+4. **The sheet.** "Ledger" has the layout of a Giddh ledger export: first the booked entries as they are, then the entries the
+   reconciliation suggests, each marked "[Suggested: ...]" in Particulars. Uncertain items are not in it. "Reconciliation" shows the
+   difference and every party that does not agree. Row numbers on the page are rows of "Ledger".
+5. **Older results** that compared only the two uploads still open, with a note and a button to reconcile with the books.
 
 ## TDS records saved with a ledger as a third file (26AS against the TDS receivable ledger)
 
