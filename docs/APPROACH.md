@@ -471,7 +471,8 @@ Code: `recon/tdsbooks.py`, `app/tds_giddh.py`. The page has two required file fi
 
 1. **Why Giddh is read.** The Giddh working sheet repeats the 26AS amounts and adds usernames. Comparing the two uploads always gives zero and
    proves nothing. What is booked is only in Giddh, so without it there is no result, only the reason and a "Try again" button.
-2. **Reading the books.** Through the connection made in Billing settings, with GET requests only. The company is the one whose name is the
+2. **Reading the books.** With GET requests only. When `GIDDH_AUTH_KEY_TDS` is set on the server (the Auth-Key of a Giddh user who may view
+   the books), straight from Giddh's API and without Billing's connection. Otherwise through the connection made in Billing settings. The company is the one whose name is the
    "Name of Assessee" of the 26AS. The account is its "TDS RECEIVABLE" account of that financial year. If either is missing or not unique, the
    page says so instead of choosing. The entries must add up to the debit total, credit total and closing balance that Giddh gives separately.
 3. **Comparing.** The ledger is written in the layout of its export and read by the engine described in the next section: matched, not booked,

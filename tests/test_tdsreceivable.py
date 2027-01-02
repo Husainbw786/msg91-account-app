@@ -263,3 +263,62 @@ def test_api_choosing_the_columns_of_a_sheet(client, books):  # noqa: F811
     t = next(x for x in d["result"]["tables"] if x["file"] == "odd.csv")
     client.post(f"/api/tds/{i}/settings", json={"setup": {t["id"]: {"role": "tax_statement", "cols": {"party": 1, "user": 2, "tax": 3}}}})
     assert client.get(f"/api/tds/{i}").json()["status"] == "done"
+
+
+# ------------------------------------------------------------------------------------------------ ways into Giddh
+@pytest.fixture
+def key(monkeypatch):
+    """TDS with a key of its own: a made-up api.giddh.com behind it, and Billing's connection must not be touched."""
+    g, seen = Giddh(), []
+
+    def answer(request):
+        import httpx
+        seen.append(request)
+        if request.headers["auth-key"] != "k3y":
+            return httpx.Response(401, json={"status": "error", "message": "Provided auth key is not valid", "code": "INVALID_AUTH_KEY"})
+        return httpx.Response(200, json={"status": "success", "body": g("TDS", request.method, request.url.raw_path.decode().split("?")[0], dict(request.url.params))})
+
+    import httpx
+    real = httpx.Client
+    monkeypatch.setattr(tds_giddh.httpx, "Client", lambda **k: real(transport=httpx.MockTransport(answer), **k))
+    monkeypatch.setattr(tds_giddh.giddh, "request", lambda *a, **k: pytest.fail("Billing's connection was used"))
+    monkeypatch.setenv("GIDDH_AUTH_KEY_TDS", " k3y ")
+    return seen
+
+
+def test_a_key_of_its_own_goes_straight_to_giddh_and_only_reads(key, monkeypatch):
+    R = run()
+    assert R["totals"]["books"] == 2108050 and all(c["ok"] for c in R["checks"])
+    assert {(r.method, r.url.host, r.url.scheme) for r in key} == {("GET", "api.giddh.com", "https")} and not any("k3y" in str(r.url) for r in key)
+    assert "k3y" not in json.dumps(R)
+    monkeypatch.setenv("GIDDH_AUTH_KEY_TDS", "old")
+    with pytest.raises(tds_giddh.NoBooks, match="the key in GIDDH_AUTH_KEY_TDS is not valid") as e:
+        run()
+    assert "old" not in str(e.value)
+
+
+def test_a_refusal_behind_the_mcp_server_is_explained(books, monkeypatch):
+    books()
+    said = "Giddh's MCP server: Error: this tool's API refused the request as unauthorized (https://flow.example/func/x?mode=read reported 401). The user is signed in and their sign-in is still valid, so signing in again"
+
+    def refuse(*a, **k):
+        raise tds_giddh.giddh.Refused(said)
+    monkeypatch.setattr(tds_giddh.giddh, "request", refuse)
+    with pytest.raises(tds_giddh.NoBooks, match="This is on Giddh's side") as e:
+        run()
+    assert "flow.example" not in str(e.value)
+
+
+def test_the_company_list_is_asked_for_the_right_user(books):
+    g = books()
+    plain = g.__call__
+
+    def shared(conn, method, path, params=None, body=None):
+        if path == "/users/first%40acme.test/v2/companies":
+            raise tds_giddh.giddh.Refused("no permission (401)", 401)
+        got = plain(conn, method, path, params, body)
+        if path == "/company/other1":
+            got = {**got, "userEntityRoles": [{"sharedWith": {"uniqueName": "first@acme.test"}}, *got["userEntityRoles"]]}
+        return got
+    tds_giddh.giddh.request = shared                                # the fixture puts the real one back
+    assert tds_giddh.fetch("ACME CONSULTING LLP", "2026-27")["closing"] == 2108050

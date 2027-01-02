@@ -1,6 +1,8 @@
 """The TDS receivable ledger as booked in Giddh. It only reads: nothing is ever posted or changed there.
 
-Nothing has to be set. Giddh is connected in Billing settings; the company is the one named on the Government statement, and the
+There are two ways in. GIDDH_AUTH_KEY_TDS, when it is set on the server, is the Auth-Key of a Giddh user who may view the books: it goes
+straight to Giddh's API, is used for this alone, and leaves Billing's connection out of it. Without it, the connection made in Billing
+settings is used, which goes through Giddh's MCP server. Nothing else has to be set: the company is the one named on the Government statement, and the
 account is its "TDS RECEIVABLE" account of that financial year. When either is not certain the reason is given instead of a guess.
 The entries are used only when they add up to the totals and the closing balance that Giddh itself gives for the account."""
 from __future__ import annotations
@@ -11,11 +13,14 @@ import re
 from decimal import Decimal
 from urllib.parse import quote
 
+import httpx
+
 from recon.tdsreco import inr, name_key, same_company
 
 from .billing import giddh, giddh_mcp, tickets
 
 CONNECTIONS = ("ALL", "IN", "UK", "UAE", "INTL")
+OWN, OWN_KEY, API = "TDS", "GIDDH_AUTH_KEY_TDS", "https://api.giddh.com"
 PAGE, PAGES = 200, 100
 IST = dt.timezone(dt.timedelta(hours=5, minutes=30))
 CONNECT = "An administrator connects it in Billing, Settings, with a Giddh login that can open the company's books."
@@ -27,9 +32,29 @@ class NoBooks(RuntimeError):
 
 def _get(conn: str, path: str, **params):
     try:
-        return giddh.request(conn, "GET", path, params or None) or {}
+        return (_direct(path, params) if conn == OWN else giddh.request(conn, "GET", path, params or None)) or {}
     except (giddh.Refused, giddh.Unclear) as exc:
+        if conn != OWN and "401" in str(exc):                       # the MCP server took our sign-in, and was refused itself behind it
+            raise NoBooks("Giddh is connected, but its MCP server was refused the data (401). This is on Giddh's side: our sign-in was accepted, so connecting again does not help. "
+                          f"Try again later, or an administrator sets {OWN_KEY} on the server so that the books are read from Giddh directly.") from exc
         raise NoBooks(f"Giddh: {exc}") from exc
+
+
+def _direct(path: str, params: dict):
+    """One GET to Giddh's own API with the key that is only for this."""
+    query = {k: str(v).lower() if isinstance(v, bool) else v for k, v in params.items()}
+    try:
+        with httpx.Client(timeout=60) as c:
+            r = c.get(API + path, params=query, headers={"Auth-Key": os.environ[OWN_KEY].strip(), "Accept": "application/json", "User-Agent": "accounts-tds/1.0"})
+    except httpx.HTTPError as exc:
+        raise giddh.Unclear("no answer in time. Try again.") from exc
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if isinstance(data, dict) and data.get("code") == "INVALID_AUTH_KEY":
+        raise giddh.Refused(f"the key in {OWN_KEY} is not valid. Copy the Auth-Key again from the Giddh profile of that user.", 401)
+    return giddh._answer(r.status_code, data if isinstance(data, dict) else {}, False)
 
 
 def _paise(v) -> int:
@@ -43,7 +68,9 @@ def _signed(b: dict | None) -> int:
 
 
 def _connections() -> list[str]:
-    """Each Giddh login once: the shared one, and those of single companies."""
+    """Each Giddh login once: the key for TDS alone when there is one; otherwise the shared login and those of single companies."""
+    if os.environ.get(OWN_KEY, "").strip():
+        return [OWN]
     signed = giddh_mcp.public()
     return [c for c in CONNECTIONS if (c in signed and not signed[c]["ended"]) or os.environ.get("GIDDH_AUTH_KEY" + ("" if c == "ALL" else f"_{c}"))]
 
@@ -55,10 +82,14 @@ def _companies(conn: str) -> dict[str, str]:
     if last:
         co = _get(conn, "/company/" + quote(last, safe=""))
         out[co.get("uniqueName") or last] = co.get("name") or ""
-        login = next((r["sharedWith"]["uniqueName"] for r in co.get("userEntityRoles") or [] if (r.get("sharedWith") or {}).get("uniqueName")), "")
-        if login:
-            rows = _get(conn, f"/users/{quote(login, safe='')}/v2/companies")
+        # Giddh answers 401 for the list of anybody but the user who asks, and a shared company names several users
+        for login in dict.fromkeys(r["sharedWith"]["uniqueName"] for r in co.get("userEntityRoles") or [] if (r.get("sharedWith") or {}).get("uniqueName")):
+            try:
+                rows = _get(conn, f"/users/{quote(login, safe='')}/v2/companies")
+            except NoBooks:
+                continue
             out |= {c["uniqueName"]: c.get("name") or "" for c in (rows if isinstance(rows, list) else []) if isinstance(c, dict) and c.get("uniqueName")}
+            break
     chosen = ((tickets.settings()["entities"].get(conn) or {}).get("giddh") or {}).get("company")
     if chosen and chosen not in out:
         out[chosen] = giddh.company(conn, chosen)["name"]
